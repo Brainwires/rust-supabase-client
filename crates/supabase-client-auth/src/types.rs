@@ -1,9 +1,9 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::fmt;
 use std::sync::Weak;
 use std::time::Duration;
+use time::OffsetDateTime;
 use tokio::sync::broadcast;
 
 use crate::client::AuthClientInner;
@@ -64,20 +64,20 @@ pub struct User {
     pub email: Option<String>,
     #[serde(default)]
     pub phone: Option<String>,
-    #[serde(default)]
-    pub email_confirmed_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub phone_confirmed_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub confirmation_sent_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub recovery_sent_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub last_sign_in_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub created_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub updated_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub email_confirmed_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub phone_confirmed_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub confirmation_sent_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub recovery_sent_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub last_sign_in_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub created_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub updated_at: Option<OffsetDateTime>,
     #[serde(default)]
     pub user_metadata: Option<JsonValue>,
     #[serde(default)]
@@ -100,12 +100,12 @@ pub struct Identity {
     pub provider: String,
     #[serde(default)]
     pub identity_id: Option<String>,
-    #[serde(default)]
-    pub last_sign_in_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub created_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub updated_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub last_sign_in_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub created_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub updated_at: Option<OffsetDateTime>,
 }
 
 /// An MFA factor.
@@ -118,12 +118,12 @@ pub struct Factor {
     pub status: String,
     #[serde(default)]
     pub phone: Option<String>,
-    #[serde(default)]
-    pub last_challenged_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub created_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub updated_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub last_challenged_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub created_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub updated_at: Option<OffsetDateTime>,
 }
 
 /// MFA factor type.
@@ -1688,5 +1688,70 @@ mod tests {
         let r: AuthResponse = serde_json::from_value(json).unwrap();
         let back: AuthResponse = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
         assert_eq!(back.user.unwrap().id, "u1");
+    }
+
+    // GoTrue sends RFC 3339 timestamps with and without a fractional part,
+    // and `null` or nothing for unset ones. All must deserialize.
+    #[test]
+    fn user_timestamps_parse_gotrue_formats() {
+        use time::macros::datetime;
+        let user: User = serde_json::from_value(serde_json::json!({
+            "id": "u1",
+            "email_confirmed_at": "2024-01-15T10:30:00.123456Z",
+            "created_at": "2024-01-15T10:30:00Z",
+            "updated_at": "2024-01-15T12:30:00+02:00",
+            "last_sign_in_at": null,
+            "identities": [{
+                "id": "i1",
+                "user_id": "u1",
+                "provider": "email",
+                "created_at": "2024-01-15T10:30:00.5Z",
+                "last_sign_in_at": null
+            }],
+            "factors": [{
+                "id": "f1",
+                "factor_type": "totp",
+                "status": "verified",
+                "created_at": "2024-01-15T10:30:00.123456789Z"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            user.email_confirmed_at,
+            Some(datetime!(2024-01-15 10:30:00.123456 UTC))
+        );
+        assert_eq!(user.created_at, Some(datetime!(2024-01-15 10:30:00 UTC)));
+        // Same instant, different offset: OffsetDateTime equality is by instant.
+        assert_eq!(user.updated_at, Some(datetime!(2024-01-15 10:30:00 UTC)));
+        assert_eq!(user.last_sign_in_at, None); // null
+        assert_eq!(user.phone_confirmed_at, None); // missing
+        let identity = &user.identities.as_ref().unwrap()[0];
+        assert_eq!(
+            identity.created_at,
+            Some(datetime!(2024-01-15 10:30:00.5 UTC))
+        );
+        assert_eq!(identity.last_sign_in_at, None);
+        assert_eq!(identity.updated_at, None);
+        let factor = &user.factors.as_ref().unwrap()[0];
+        assert_eq!(
+            factor.created_at,
+            Some(datetime!(2024-01-15 10:30:00.123456789 UTC))
+        );
+        assert_eq!(factor.last_challenged_at, None);
+
+        // Round-trips through serde (sessions are persisted by stores).
+        let back: User = serde_json::from_value(serde_json::to_value(&user).unwrap()).unwrap();
+        assert_eq!(back.email_confirmed_at, user.email_confirmed_at);
+        assert_eq!(back.created_at, user.created_at);
+        assert_eq!(back.last_sign_in_at, None);
+    }
+
+    #[test]
+    fn user_timestamp_rejects_non_rfc3339() {
+        let err = serde_json::from_value::<User>(serde_json::json!({
+            "id": "u1",
+            "created_at": "not a date"
+        }));
+        assert!(err.is_err());
     }
 }

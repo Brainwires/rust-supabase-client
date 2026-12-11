@@ -21,9 +21,9 @@ default = ["rustls"]
 rustls = ["reqwest/rustls", "sqlx?/tls-rustls-aws-lc-rs"]
 ## TLS via the platform library (OpenSSL on Linux, SChannel, Secure Transport).
 native-tls = ["reqwest/native-tls", "sqlx?/tls-native-tls"]
-## Direct PostgreSQL access through sqlx (native only). Pulls in `chrono` and
+## Direct PostgreSQL access through sqlx (native only). Pulls in `time` and
 ## `uuid` for the row value conversions.
-direct-sql = ["dep:sqlx", "dep:chrono", "dep:uuid"]
+direct-sql = ["dep:sqlx", "dep:time", "dep:uuid"]
 
 [dependencies]
 tokio = { workspace = true }
@@ -31,7 +31,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-chrono = { workspace = true, optional = true }
+time = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 reqwest.workspace = true
 http.workspace = true

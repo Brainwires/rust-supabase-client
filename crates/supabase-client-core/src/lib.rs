@@ -44,6 +44,8 @@ compile_error!(
 pub mod auth_token;
 pub mod client;
 pub mod config;
+#[doc(hidden)]
+pub mod datetime_fmt;
 pub mod error;
 pub mod extensions;
 pub mod http;

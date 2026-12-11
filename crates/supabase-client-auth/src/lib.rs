@@ -63,6 +63,10 @@ pub use store::FileStore;
 pub use store::{MaybeSendSync, MemoryStore, SessionStore, StoreFuture};
 pub use types::*;
 
+/// The `time` crate used by the timestamp fields of [`User`], [`Identity`]
+/// and [`Factor`], re-exported so callers need not match its version.
+pub use time;
+
 use supabase_client_core::{ClientBuilder, SupabaseClient};
 
 /// Extension trait to create an [`AuthClient`] from a [`SupabaseClient`].

@@ -1,5 +1,5 @@
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use serde_json::Value as JsonValue;
+use time::{Date, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
 use uuid::Uuid;
 
 /// Type-erased SQL parameter for dynamic query building.
@@ -14,10 +14,12 @@ pub enum SqlParam {
     F64(f64),
     Text(String),
     Uuid(Uuid),
-    Timestamp(NaiveDateTime),
-    TimestampTz(chrono::DateTime<chrono::Utc>),
-    Date(NaiveDate),
-    Time(NaiveTime),
+    /// `timestamp` (without time zone).
+    Timestamp(PrimitiveDateTime),
+    /// `timestamptz`. Sent to PostgREST in UTC (`+00:00`).
+    TimestampTz(OffsetDateTime),
+    Date(Date),
+    Time(Time),
     Json(JsonValue),
     ByteArray(Vec<u8>),
     TextArray(Vec<String>),
@@ -92,25 +94,25 @@ impl IntoSqlParam for Uuid {
     }
 }
 
-impl IntoSqlParam for NaiveDateTime {
+impl IntoSqlParam for PrimitiveDateTime {
     fn into_sql_param(self) -> SqlParam {
         SqlParam::Timestamp(self)
     }
 }
 
-impl IntoSqlParam for chrono::DateTime<chrono::Utc> {
+impl IntoSqlParam for OffsetDateTime {
     fn into_sql_param(self) -> SqlParam {
         SqlParam::TimestampTz(self)
     }
 }
 
-impl IntoSqlParam for NaiveDate {
+impl IntoSqlParam for Date {
     fn into_sql_param(self) -> SqlParam {
         SqlParam::Date(self)
     }
 }
 
-impl IntoSqlParam for NaiveTime {
+impl IntoSqlParam for Time {
     fn into_sql_param(self) -> SqlParam {
         SqlParam::Time(self)
     }
@@ -153,6 +155,59 @@ impl<T: IntoSqlParam> IntoSqlParam for Option<T> {
             None => SqlParam::Null,
         }
     }
+}
+
+// ---- Date/time text forms ----
+//
+// PostgREST receives date/time parameters as text (filter values and JSON
+// bodies). These keep the exact text the crate sent when it used chrono
+// (`NaiveDate` / `NaiveTime` / `NaiveDateTime` Display and
+// `DateTime<Utc>::to_rfc3339()`); `time`'s own Display differs. See
+// `supabase_client_core::datetime_fmt` for the format rules.
+
+/// `YYYY-MM-DD`.
+pub(crate) fn format_date(d: Date) -> String {
+    supabase_client_core::datetime_fmt::date(d.year(), d.month().into(), d.day())
+}
+
+/// `HH:MM:SS[.fff|.ffffff|.fffffffff]`.
+pub(crate) fn format_time(t: Time) -> String {
+    supabase_client_core::datetime_fmt::time(t.hour(), t.minute(), t.second(), t.nanosecond())
+}
+
+/// `YYYY-MM-DD HH:MM:SS[.fraction]`.
+pub(crate) fn format_timestamp(dt: PrimitiveDateTime) -> String {
+    use supabase_client_core::datetime_fmt::{write_date, write_time};
+    let mut out = String::with_capacity(29);
+    write_date(&mut out, dt.year(), dt.month().into(), dt.day());
+    out.push(' ');
+    write_time(
+        &mut out,
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
+        dt.nanosecond(),
+    );
+    out
+}
+
+/// RFC 3339 in UTC: `YYYY-MM-DDTHH:MM:SS[.fraction]+00:00`. A value whose
+/// UTC form is out of `time`'s range keeps its own offset instead.
+pub(crate) fn format_timestamptz(dt: OffsetDateTime) -> String {
+    use supabase_client_core::datetime_fmt::{write_date, write_offset, write_time};
+    let dt = dt.checked_to_offset(UtcOffset::UTC).unwrap_or(dt);
+    let mut out = String::with_capacity(35);
+    write_date(&mut out, dt.year(), dt.month().into(), dt.day());
+    out.push('T');
+    write_time(
+        &mut out,
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
+        dt.nanosecond(),
+    );
+    write_offset(&mut out, dt.offset().whole_seconds());
+    out
 }
 
 /// Store for collecting parameters during query building.
@@ -829,8 +884,8 @@ pub fn validate_identifier(
 #[allow(clippy::approx_constant)]
 mod tests {
     use super::*;
-    use chrono::{NaiveDate, NaiveTime, Utc};
     use serde_json::json;
+    use time::macros::{date, datetime, time};
     use uuid::Uuid;
 
     // ---- IntoSqlParam conversions ----
@@ -909,31 +964,28 @@ mod tests {
 
     #[test]
     fn test_naive_datetime_into_sql_param() {
-        let dt = NaiveDate::from_ymd_opt(2024, 1, 15)
-            .unwrap()
-            .and_hms_opt(10, 30, 0)
-            .unwrap();
+        let dt = datetime!(2024-01-15 10:30:00);
         let param = dt.into_sql_param();
         assert!(matches!(param, SqlParam::Timestamp(_)));
     }
 
     #[test]
     fn test_datetime_utc_into_sql_param() {
-        let dt = Utc::now();
+        let dt = OffsetDateTime::now_utc();
         let param = dt.into_sql_param();
         assert!(matches!(param, SqlParam::TimestampTz(_)));
     }
 
     #[test]
     fn test_naive_date_into_sql_param() {
-        let d = NaiveDate::from_ymd_opt(2024, 6, 15).unwrap();
+        let d = date!(2024 - 06 - 15);
         let param = d.into_sql_param();
         assert!(matches!(param, SqlParam::Date(_)));
     }
 
     #[test]
     fn test_naive_time_into_sql_param() {
-        let t = NaiveTime::from_hms_opt(14, 30, 0).unwrap();
+        let t = time!(14:30:00);
         let param = t.into_sql_param();
         assert!(matches!(param, SqlParam::Time(_)));
     }
@@ -1294,5 +1346,70 @@ mod tests {
         assert_eq!(CountOption::Planned, CountOption::Planned);
         assert_eq!(CountOption::Estimated, CountOption::Estimated);
         assert_ne!(CountOption::None, CountOption::Exact);
+    }
+
+    // ---- Date/time text forms (byte-identical to the chrono-based output) ----
+    //
+    // Expected strings are what chrono 0.4 printed for the same values:
+    // `NaiveDate`/`NaiveTime`/`NaiveDateTime` Display and
+    // `DateTime<Utc>::to_rfc3339()`.
+
+    #[test]
+    fn test_format_date_matches_chrono() {
+        assert_eq!(format_date(date!(2024 - 06 - 15)), "2024-06-15");
+        assert_eq!(format_date(date!(0099 - 01 - 02)), "0099-01-02");
+        assert_eq!(format_date(date!(-0001 - 12 - 31)), "-0001-12-31");
+    }
+
+    #[test]
+    fn test_format_time_matches_chrono() {
+        assert_eq!(format_time(time!(14:30:00)), "14:30:00");
+        assert_eq!(format_time(time!(14:30:00.5)), "14:30:00.500");
+        assert_eq!(format_time(time!(14:30:00.123)), "14:30:00.123");
+        assert_eq!(format_time(time!(14:30:00.1234)), "14:30:00.123400");
+        assert_eq!(format_time(time!(14:30:00.123456)), "14:30:00.123456");
+        assert_eq!(format_time(time!(14:30:00.1234567)), "14:30:00.123456700");
+        assert_eq!(format_time(time!(23:59:59.999999999)), "23:59:59.999999999");
+    }
+
+    #[test]
+    fn test_format_timestamp_matches_chrono() {
+        assert_eq!(
+            format_timestamp(datetime!(2024-01-15 10:30:00)),
+            "2024-01-15 10:30:00"
+        );
+        assert_eq!(
+            format_timestamp(datetime!(2024-01-15 10:30:00.000001)),
+            "2024-01-15 10:30:00.000001"
+        );
+        assert_eq!(
+            format_timestamp(datetime!(2024-01-15 10:30:00.25)),
+            "2024-01-15 10:30:00.250"
+        );
+    }
+
+    #[test]
+    fn test_format_timestamptz_matches_chrono_to_rfc3339() {
+        assert_eq!(
+            format_timestamptz(datetime!(2024-01-15 10:30:00 UTC)),
+            "2024-01-15T10:30:00+00:00"
+        );
+        assert_eq!(
+            format_timestamptz(datetime!(2024-01-15 10:30:00.123 UTC)),
+            "2024-01-15T10:30:00.123+00:00"
+        );
+        assert_eq!(
+            format_timestamptz(datetime!(2024-01-15 10:30:00.123456 UTC)),
+            "2024-01-15T10:30:00.123456+00:00"
+        );
+        assert_eq!(
+            format_timestamptz(datetime!(2024-01-15 10:30:00.123456789 UTC)),
+            "2024-01-15T10:30:00.123456789+00:00"
+        );
+        // A non-UTC offset is converted to UTC, as `DateTime<Utc>` always was.
+        assert_eq!(
+            format_timestamptz(datetime!(2024-01-15 05:30:00 -05:00)),
+            "2024-01-15T10:30:00+00:00"
+        );
     }
 }

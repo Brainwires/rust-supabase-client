@@ -695,10 +695,10 @@ pub fn render_param_value(param: &SqlParam) -> String {
         SqlParam::F64(n) => render_float(*n),
         SqlParam::Text(s) => s.clone(),
         SqlParam::Uuid(u) => u.to_string(),
-        SqlParam::Timestamp(t) => t.to_string(),
-        SqlParam::TimestampTz(t) => t.to_rfc3339(),
-        SqlParam::Date(d) => d.to_string(),
-        SqlParam::Time(t) => t.to_string(),
+        SqlParam::Timestamp(t) => crate::sql::format_timestamp(*t),
+        SqlParam::TimestampTz(t) => crate::sql::format_timestamptz(*t),
+        SqlParam::Date(d) => crate::sql::format_date(*d),
+        SqlParam::Time(t) => crate::sql::format_time(*t),
         SqlParam::Json(v) => v.to_string(),
         SqlParam::ByteArray(b) => format!("\\x{}", hex_encode(b)),
         SqlParam::TextArray(arr) => format!(
@@ -764,10 +764,10 @@ fn param_to_json(param: &SqlParam) -> Result<JsonValue, String> {
         SqlParam::F64(n) => float_to_json(*n)?,
         SqlParam::Text(s) => JsonValue::String(s.clone()),
         SqlParam::Uuid(u) => JsonValue::String(u.to_string()),
-        SqlParam::Timestamp(t) => JsonValue::String(t.to_string()),
-        SqlParam::TimestampTz(t) => JsonValue::String(t.to_rfc3339()),
-        SqlParam::Date(d) => JsonValue::String(d.to_string()),
-        SqlParam::Time(t) => JsonValue::String(t.to_string()),
+        SqlParam::Timestamp(t) => JsonValue::String(crate::sql::format_timestamp(*t)),
+        SqlParam::TimestampTz(t) => JsonValue::String(crate::sql::format_timestamptz(*t)),
+        SqlParam::Date(d) => JsonValue::String(crate::sql::format_date(*d)),
+        SqlParam::Time(t) => JsonValue::String(crate::sql::format_time(*t)),
         SqlParam::Json(v) => v.clone(),
         SqlParam::ByteArray(b) => JsonValue::String(format!("\\x{}", hex_encode(b))),
         SqlParam::TextArray(arr) => {
@@ -2714,5 +2714,60 @@ mod tests {
         let params = make_params(vec![SqlParam::F64(f64::NAN)]);
         let err = build_postgrest_insert("http://x", &parts, &params).unwrap_err();
         assert!(err.contains("non-finite"), "{err}");
+    }
+
+    // Date/time params reach PostgREST as the same text chrono produced
+    // (`NaiveDateTime`/`NaiveDate`/`NaiveTime` Display, `to_rfc3339()`), in
+    // both filter values and JSON bodies.
+    #[test]
+    fn test_date_time_params_render_like_chrono() {
+        use time::macros::{date, datetime, time};
+        let cases = [
+            (
+                SqlParam::Timestamp(datetime!(2024-01-15 10:30:00)),
+                "2024-01-15 10:30:00",
+            ),
+            (
+                SqlParam::Timestamp(datetime!(2024-01-15 10:30:00.123456)),
+                "2024-01-15 10:30:00.123456",
+            ),
+            (
+                SqlParam::TimestampTz(datetime!(2024-01-15 10:30:00 UTC)),
+                "2024-01-15T10:30:00+00:00",
+            ),
+            (
+                SqlParam::TimestampTz(datetime!(2024-01-15 10:30:00.5 UTC)),
+                "2024-01-15T10:30:00.500+00:00",
+            ),
+            (SqlParam::Date(date!(2024 - 06 - 15)), "2024-06-15"),
+            (SqlParam::Time(time!(14:30:00)), "14:30:00"),
+            (SqlParam::Time(time!(14:30:00.001)), "14:30:00.001"),
+        ];
+        for (param, expected) in cases {
+            assert_eq!(render_param_value(&param), expected);
+            assert_eq!(
+                param_to_json(&param).unwrap(),
+                JsonValue::String(expected.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn test_timestamptz_filter_value_is_encoded_rfc3339() {
+        use time::macros::datetime;
+        let mut parts = SqlParts::new(SqlOperation::Select, "public", "events");
+        parts.filters.push(FilterCondition::Comparison {
+            column: "at".to_string(),
+            operator: FilterOperator::Gte,
+            param_index: 1,
+        });
+        let params = make_params(vec![SqlParam::TimestampTz(
+            datetime!(2024-01-15 10:30:00.25 UTC),
+        )]);
+        let (url, _) = build_postgrest_select("http://x", &parts, &params).unwrap();
+        let expected = format!("at=gte.{}", encode_value("2024-01-15T10:30:00.250+00:00"));
+        assert!(url.ends_with(&expected), "{url}");
+        // `+` must not reach the URL raw (it would decode as a space).
+        assert!(!url.contains('+'), "{url}");
     }
 }

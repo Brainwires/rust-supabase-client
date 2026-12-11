@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **Dates and times use `time` 0.3 instead of `chrono`** (chrono is
+  unmaintained, RUSTSEC-2026-0543). `SqlParam::{Timestamp, TimestampTz,
+  Date, Time}` hold `time::{PrimitiveDateTime, OffsetDateTime, Date, Time}`,
+  and `IntoSqlParam` is implemented for those types instead of chrono's.
+  The timestamp fields of auth `User`, `Identity` and `Factor` are
+  `Option<time::OffsetDateTime>`. `direct-sql` builds sqlx with its `time`
+  feature, so `sqlx::FromRow` structs need `time` types for timestamp
+  columns. Migration: `Utc::now()` becomes `OffsetDateTime::now_utc()` and
+  `.timestamp()` becomes `.unix_timestamp()`; use
+  `#[serde(with = "time::serde::rfc3339::option")]` for RFC 3339 fields,
+  and the `supabase_client_sdk::time` re-export to match versions. The text
+  sent to PostgREST and returned in direct-SQL rows is unchanged.
 - **Core: one configured client, structured errors.** `SupabaseConfig`
   is `#[non_exhaustive]` with private fields: build it with
   `SupabaseConfig::new(url, key)` and the setters, read it with `url()`,
@@ -102,6 +114,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- `chrono` (unmaintained, RUSTSEC-2026-0543) is no longer a dependency;
+  `cargo deny check advisories` passes.
 - Logs no longer carry request data: the PostgREST URL (which held filter
   values), the functions error message and the realtime system payload were
   dropped from debug lines, and `reqwest` errors are stored without their
@@ -155,6 +169,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `pub use time` in supabase-client-query, supabase-client-auth and
+  supabase-client-sdk (with the `query` or `auth` feature).
 - **`SupabaseClient::builder(url, key)`** with `.schema()`, `.timeout()`,
   `.connect_timeout()`, `.header()` / `.global_headers()`,
   `.http_client(reqwest::Client)`, `.retry(RetryConfig)`, `.extension()`,
@@ -317,6 +333,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- All crates are versioned 0.4.0.
+- A non-UTC `OffsetDateTime` passed as a timestamptz parameter is converted
+  to UTC (`+00:00`) before it is sent. A serialized auth `User` writes
+  timestamps in `time`'s RFC 3339 form (`.5Z` where chrono wrote `.500Z`);
+  both forms deserialize.
 - Auth: `AutoRefreshConfig::max_retries` no longer signs the user out.
   After that many consecutive transient failures the loop backs off and
   retries every `max_retries`-th check instead of every check.

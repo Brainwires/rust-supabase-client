@@ -120,16 +120,40 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for Row {
                 map.set(name, JsonValue::Bool(v));
             } else if let Ok(v) = row.try_get::<uuid::Uuid, _>(name) {
                 map.set(name, JsonValue::String(v.to_string()));
-            } else if let Ok(v) = row.try_get::<chrono::NaiveDateTime, _>(name) {
-                map.set(name, JsonValue::String(v.to_string()));
-            } else if let Ok(v) = row.try_get::<chrono::DateTime<chrono::Utc>, _>(name) {
-                map.set(name, JsonValue::String(v.to_rfc3339()));
+            } else if let Ok(v) = row.try_get::<time::PrimitiveDateTime, _>(name) {
+                map.set(name, JsonValue::String(format_timestamp(v)));
+            } else if let Ok(v) = row.try_get::<time::OffsetDateTime, _>(name) {
+                map.set(name, JsonValue::String(format_timestamptz(v)));
             } else {
                 map.set(name, JsonValue::Null);
             }
         }
         Ok(map)
     }
+}
+
+/// `timestamp` column text: `YYYY-MM-DD HH:MM:SS[.fraction]` (see
+/// [`crate::datetime_fmt`]).
+#[cfg(feature = "direct-sql")]
+fn format_timestamp(v: time::PrimitiveDateTime) -> String {
+    let mut out = String::with_capacity(29);
+    crate::datetime_fmt::write_date(&mut out, v.year(), v.month().into(), v.day());
+    out.push(' ');
+    crate::datetime_fmt::write_time(&mut out, v.hour(), v.minute(), v.second(), v.nanosecond());
+    out
+}
+
+/// `timestamptz` column text: RFC 3339 in UTC with a `+00:00` offset (see
+/// [`crate::datetime_fmt`]).
+#[cfg(feature = "direct-sql")]
+fn format_timestamptz(v: time::OffsetDateTime) -> String {
+    let v = v.checked_to_offset(time::UtcOffset::UTC).unwrap_or(v);
+    let mut out = String::with_capacity(35);
+    crate::datetime_fmt::write_date(&mut out, v.year(), v.month().into(), v.day());
+    out.push('T');
+    crate::datetime_fmt::write_time(&mut out, v.hour(), v.minute(), v.second(), v.nanosecond());
+    crate::datetime_fmt::write_offset(&mut out, v.offset().whole_seconds());
+    out
 }
 
 /// Macro for constructing a `Row` with key-value pairs.
@@ -303,5 +327,49 @@ mod tests {
         let json = serde_json::to_string(&row).unwrap();
         let deserialized: Row = serde_json::from_str(&json).unwrap();
         assert_eq!(row, deserialized);
+    }
+
+    // The direct-SQL row text for timestamp / timestamptz columns must stay
+    // byte-identical to what chrono produced (`NaiveDateTime`'s Display and
+    // `DateTime<Utc>::to_rfc3339()`).
+    #[cfg(feature = "direct-sql")]
+    #[test]
+    fn timestamp_text_matches_chrono_display() {
+        use time::macros::datetime;
+        assert_eq!(
+            format_timestamp(datetime!(2024-01-15 10:30:00)),
+            "2024-01-15 10:30:00"
+        );
+        assert_eq!(
+            format_timestamp(datetime!(2024-01-15 10:30:00.5)),
+            "2024-01-15 10:30:00.500"
+        );
+        assert_eq!(
+            format_timestamp(datetime!(2024-01-15 10:30:00.123456)),
+            "2024-01-15 10:30:00.123456"
+        );
+        assert_eq!(
+            format_timestamp(datetime!(2024-01-15 10:30:00.123456789)),
+            "2024-01-15 10:30:00.123456789"
+        );
+    }
+
+    #[cfg(feature = "direct-sql")]
+    #[test]
+    fn timestamptz_text_matches_chrono_to_rfc3339() {
+        use time::macros::datetime;
+        assert_eq!(
+            format_timestamptz(datetime!(2024-01-15 10:30:00 UTC)),
+            "2024-01-15T10:30:00+00:00"
+        );
+        assert_eq!(
+            format_timestamptz(datetime!(2024-01-15 10:30:00.123456 UTC)),
+            "2024-01-15T10:30:00.123456+00:00"
+        );
+        // Non-UTC values are normalised to UTC, as `DateTime<Utc>` always was.
+        assert_eq!(
+            format_timestamptz(datetime!(2024-01-15 12:30:00.25 +02:00)),
+            "2024-01-15T10:30:00.250+00:00"
+        );
     }
 }

@@ -104,6 +104,19 @@ pub use supabase_client_core as core;
 #[cfg_attr(docsrs, doc(cfg(feature = "query")))]
 pub use supabase_client_query as query;
 
+/// The `time` crate used by the timestamp fields of the auth `User`,
+/// `Identity` and `Factor`, re-exported so callers need not match its version.
+#[cfg(all(feature = "auth", not(feature = "query")))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "query", feature = "auth"))))]
+pub use supabase_client_auth::time;
+/// The `time` crate used by the date/time types in this SDK's API
+/// ([`query::SqlParam`]'s date/time variants, the timestamp fields of the
+/// auth `User`, `Identity` and `Factor`), re-exported so callers need not
+/// match its version.
+#[cfg(feature = "query")]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "query", feature = "auth"))))]
+pub use supabase_client_query::time;
+
 /// `#[derive(Table)]`.
 #[cfg(feature = "derive")]
 #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]

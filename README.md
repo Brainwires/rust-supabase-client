@@ -80,16 +80,16 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-supabase-client-sdk = "0.3"
+supabase-client-sdk = "0.4"
 # Or with specific features:
-supabase-client-sdk = { version = "0.3", features = ["auth", "realtime"] }
+supabase-client-sdk = { version = "0.4", features = ["auth", "realtime"] }
 ```
 
 TLS uses rustls by default (aws-lc-rs crypto, certificates from the OS trust
 store), so no OpenSSL is needed. To use the platform TLS library instead:
 
 ```toml
-supabase-client-sdk = { version = "0.3", default-features = false, features = ["query", "derive", "native-tls"] }
+supabase-client-sdk = { version = "0.4", default-features = false, features = ["query", "derive", "native-tls"] }
 ```
 
 Building the default `rustls` backend compiles AWS-LC (`aws-lc-sys`), which
@@ -902,7 +902,7 @@ You can also use the SDK directly in Rust code compiled to WASM (without the JS 
 
 ```toml
 [dependencies]
-supabase-client-sdk = { version = "0.3", features = ["full"] }
+supabase-client-sdk = { version = "0.4", features = ["full"] }
 ```
 
 On wasm32, `SupabaseClient::new` (and `ClientBuilder::build`) refuses a `service_role` / `sb_secret_` key,

@@ -61,6 +61,10 @@ pub use table::Table;
 pub use update::UpdateBuilder;
 pub use upsert::UpsertBuilder;
 
+/// The `time` crate used by [`SqlParam`]'s date/time variants and their
+/// [`IntoSqlParam`] impls, re-exported so callers need not match its version.
+pub use time;
+
 // User-facing value and option types of the query builder. The rest of
 // `sql` (`SqlParts`, `ParamStore`, the filter enums, the validators) is an
 // implementation detail: reachable through `sql::` for tests, `#[doc(hidden)]`.

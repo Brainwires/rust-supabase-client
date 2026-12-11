@@ -52,7 +52,8 @@ struct City {
     #[column(skip)]
     pub metadata: Option<serde_json::Value>,
     #[column(skip)]
-    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub created_at: Option<time::OffsetDateTime>,
 }
 
 /// Typed struct for countries.

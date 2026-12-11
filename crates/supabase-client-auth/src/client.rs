@@ -2448,10 +2448,10 @@ fn build_url(base: &Url, segments: &[&str]) -> Url {
     url
 }
 
-/// Unix time in seconds. Uses chrono (which works on wasm32 through the
-/// `wasmbind` feature; `std::time::SystemTime::now()` panics there).
+/// Unix time in seconds. Uses `time` (which works on wasm32 through its
+/// `wasm-bindgen` feature; `std::time::SystemTime::now()` panics there).
 pub(crate) fn now_secs() -> i64 {
-    chrono::Utc::now().timestamp()
+    time::OffsetDateTime::now_utc().unix_timestamp()
 }
 
 /// GoTrue does not always send `expires_at`; derive it from `expires_in` so
