@@ -32,8 +32,19 @@ pub fn json_scalar<T: Serialize + ?Sized>(value: &T) -> Result<serde_json::Value
 #[derive(Debug, Clone, Deserialize)]
 pub struct GraphqlResponse<T> {
     pub data: Option<T>,
-    #[serde(default)]
+    /// Empty when the response has no `errors`, or `"errors": null`.
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub errors: Vec<GraphqlApiError>,
+}
+
+/// Some servers send `"errors": null` on success; treat it like an absent
+/// (or empty) list instead of failing to decode the whole response.
+fn null_as_empty<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// Relay-style connection returned by pg_graphql collection queries.
@@ -155,6 +166,16 @@ mod tests {
         let resp: GraphqlResponse<serde_json::Value> = serde_json::from_value(json).unwrap();
         assert!(resp.data.is_some());
         assert!(resp.errors.is_empty());
+    }
+
+    #[test]
+    fn null_or_empty_errors_mean_no_errors() {
+        for errors in [json!(null), json!([])] {
+            let resp: GraphqlResponse<serde_json::Value> =
+                serde_json::from_value(json!({"data": {"x": 1}, "errors": errors})).unwrap();
+            assert!(resp.errors.is_empty());
+            assert_eq!(resp.data.unwrap()["x"], 1);
+        }
     }
 
     #[test]

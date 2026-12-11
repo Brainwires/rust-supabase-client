@@ -508,18 +508,35 @@ async fn scalar_rpc_fallback_escapes_function_name() {
         .respond_with(ResponseTemplate::new(200).set_body_string("7"))
         .mount(&server)
         .await;
-    // `validate_identifier` allows a backslash; it must not break the JSON.
+    // A non-plain (but valid) name must not break the wrapping JSON.
     let resp = RpcBuilder::new(
         rest(&server.uri(), "public"),
         "public".into(),
-        "odd\\name".into(),
+        "odd name/é".into(),
         json!({}),
     )
     .unwrap()
     .execute()
     .await;
     assert!(resp.error.is_none(), "{:?}", resp.error);
-    assert_eq!(resp.data[0].get_value("odd\\name"), Some(&json!(7)));
+    assert_eq!(resp.data[0].get_value("odd name/é"), Some(&json!(7)));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+    // Since 0.4.1 a backslash (like `"`, control characters and comment
+    // markers) is rejected in identifiers before any request is built.
+    for name in ["odd\\name", "odd\"name", "odd\nname", "odd/*x*/name"] {
+        assert!(
+            RpcBuilder::new(
+                rest(&server.uri(), "public"),
+                "public".into(),
+                name.into(),
+                json!({}),
+            )
+            .is_err(),
+            "{name:?} accepted"
+        );
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
 #[tokio::test]

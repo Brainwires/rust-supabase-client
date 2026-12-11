@@ -380,6 +380,84 @@ mod tests {
     }
 
     #[test]
+    fn malformed_tokens_are_rejected_before_anything_else() {
+        let h = b64e(r#"{"alg":"ES256","kid":"k"}"#);
+        let p = b64e(r#"{"sub":"u1","exp":2000000000}"#);
+        let sig = b64e("sig");
+        for token in [
+            String::new(),
+            ".".to_string(),
+            "..".to_string(),
+            format!("{h}.{p}"),
+            format!("{h}.{p}.{sig}.{sig}"),
+            // Standard (not URL-safe) alphabet and stray characters.
+            format!("{h}.{p}.ab+/"),
+            format!("{h}.{p}.a b"),
+            format!("{h}!.{p}.{sig}"),
+            format!("{h}.{p}*.{sig}"),
+            // Header that is not a JSON object / not JSON.
+            format!("{}.{p}.{sig}", b64e("\"x\"")),
+            format!("{}.{p}.{sig}", b64e("[1]")),
+            format!("{}.{p}.{sig}", b64e("{")),
+            format!("{}.{p}.{sig}", b64e(r#"{"alg":1}"#)),
+            // Payload that is not a JSON object.
+            format!("{h}.{}.{sig}", b64e("null")),
+            format!("{h}.{}.{sig}", b64e("\"s\"")),
+            format!("{h}..{sig}"),
+        ] {
+            assert!(
+                matches!(decode_jwt(&token), Err(AuthError::InvalidToken(_))),
+                "accepted {token:?}"
+            );
+        }
+        // An empty signature segment decodes (to no bytes); verification,
+        // not decoding, is what rejects it.
+        let d = decode_jwt(&format!("{h}.{p}.")).unwrap();
+        assert!(d.signature.is_empty());
+        // Trailing base64 padding is tolerated.
+        let d = decode_jwt(&format!("{h}.{p}.{sig}==")).unwrap();
+        assert_eq!(d.signature, b"sig");
+    }
+
+    #[test]
+    fn exp_and_nbf_must_be_integers_and_are_checked_at_the_leeway_edges() {
+        let now = 1_000_000;
+        // A non-integer `exp` counts as missing: rejected, never "no expiry".
+        for exp in [
+            serde_json::json!("2000000000"),
+            serde_json::json!(2e9),
+            serde_json::json!(null),
+            serde_json::json!(true),
+        ] {
+            assert!(
+                matches!(
+                    validate_times(&serde_json::json!({"exp": exp}), now),
+                    Err(AuthError::InvalidToken(m)) if m.contains("exp")
+                ),
+                "exp {exp}"
+            );
+        }
+        // exp: valid up to (exclusive) now - leeway.
+        validate_times(&serde_json::json!({"exp": now - JWT_LEEWAY_SECS + 1}), now).unwrap();
+        assert!(validate_times(&serde_json::json!({"exp": now - JWT_LEEWAY_SECS}), now).is_err());
+        assert!(validate_times(&serde_json::json!({"exp": now - 3600}), now).is_err());
+        // nbf: valid from now + leeway (inclusive).
+        let exp = now + 600;
+        validate_times(
+            &serde_json::json!({"exp": exp, "nbf": now + JWT_LEEWAY_SECS}),
+            now,
+        )
+        .unwrap();
+        assert!(validate_times(
+            &serde_json::json!({"exp": exp, "nbf": now + JWT_LEEWAY_SECS + 1}),
+            now
+        )
+        .is_err());
+        assert!(validate_times(&serde_json::json!({"exp": exp, "nbf": now + 3600}), now).is_err());
+        validate_times(&serde_json::json!({"exp": exp, "nbf": now - 3600}), now).unwrap();
+    }
+
+    #[test]
     fn local_verification_algs() {
         assert!(is_locally_verifiable("RS256"));
         assert!(is_locally_verifiable("ES256"));

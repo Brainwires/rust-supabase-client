@@ -1,0 +1,5 @@
+error: expected `auto_generate`
+ --> tests/ui/fail/unknown_primary_key_arg.rs:5:19
+  |
+5 |     #[primary_key(auto)]
+  |                   ^^^^

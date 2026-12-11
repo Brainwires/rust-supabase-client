@@ -167,6 +167,85 @@ pub(crate) enum WsMessage {
     Close,
 }
 
+#[cfg(test)]
+mod connect_tests {
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    /// A listener that is bound but never accepts: the kernel completes the
+    /// TCP handshake, nobody answers the WebSocket upgrade.
+    async fn black_hole() -> (TcpListener, String) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let url = format!("ws://127.0.0.1:{port}/realtime/v1/websocket?apikey=k&vsn=1.0.0");
+        (l, url)
+    }
+
+    #[tokio::test]
+    async fn connect_times_out_against_a_black_hole() {
+        let (_l, url) = black_hole().await;
+        let config = RealtimeConfig::new("http://unused", "k")
+            .with_connect_timeout(Duration::from_millis(200));
+        let started = Instant::now();
+        let result = connect_ws(&config, &url).await;
+        let elapsed = started.elapsed();
+        match result {
+            Err(RealtimeError::WebSocket(tokio_tungstenite::tungstenite::Error::Io(e))) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
+                assert!(e.to_string().contains("200ms"), "{e}");
+            }
+            Err(other) => panic!("expected a timeout, got {other:?}"),
+            Ok(_) => panic!("handshake with a black hole succeeded"),
+        }
+        assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    }
+
+    /// An invalid custom header fails with `InvalidConfig` before any
+    /// connection is attempted (the listener sees nothing, and the 10s
+    /// connect timeout is not waited for).
+    async fn assert_rejected_before_connect(name: &str, value: &str, expected: &str) {
+        let (l, url) = black_hole().await;
+        let mut headers = HashMap::new();
+        headers.insert(name.to_string(), value.to_string());
+        let config = RealtimeConfig::new("http://unused", "k").with_headers(headers);
+        let started = Instant::now();
+        match connect_ws(&config, &url).await {
+            Err(RealtimeError::InvalidConfig(msg)) => {
+                assert!(msg.contains(expected), "{msg}")
+            }
+            Err(other) => panic!("expected InvalidConfig, got {other:?}"),
+            Ok(_) => panic!("connected with an invalid header"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let dialed = tokio::time::timeout(Duration::from_millis(50), l.accept()).await;
+        assert!(dialed.is_err(), "a connection was attempted");
+    }
+
+    #[tokio::test]
+    async fn invalid_header_name_fails_before_connect() {
+        assert_rejected_before_connect("bad header", "v", "Invalid header name").await;
+    }
+
+    #[tokio::test]
+    async fn invalid_header_value_fails_before_connect() {
+        assert_rejected_before_connect("x-ok", "line\nbreak", "Invalid header value").await;
+    }
+
+    #[tokio::test]
+    async fn invalid_url_fails_before_connect() {
+        let config = RealtimeConfig::new("http://unused", "k");
+        assert!(matches!(
+            connect_ws(&config, "not a url").await,
+            Err(RealtimeError::InvalidConfig(_))
+        ));
+    }
+}
+
 #[cfg(all(test, feature = "rustls"))]
 mod tests {
     use super::*;

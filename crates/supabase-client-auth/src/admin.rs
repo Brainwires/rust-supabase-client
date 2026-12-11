@@ -478,3 +478,364 @@ fn warn_if_not_privileged(key: &str) {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine;
+    use serde_json::{json, Value};
+    use wiremock::matchers::{body_json, header, method, path, query_param};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    use crate::params::{
+        AdminCreateUserParams, AdminUpdateUserParams, CreateOAuthClientParams,
+        UpdateOAuthClientParams,
+    };
+    use crate::test_support::LogCapture;
+    use crate::types::{OAuthClientGrantType, OAuthClientType};
+    use crate::AuthClient;
+
+    const ANON: &str = "anon-key";
+    const SERVICE: &str = "SERVICE-KEY";
+
+    /// A mock that only matches with the service key as bearer token and
+    /// the client's API key as `apikey`, and must be hit exactly once.
+    fn privileged(verb: &str, p: &str) -> wiremock::MockBuilder {
+        Mock::given(method(verb))
+            .and(path(p))
+            .and(header(
+                "authorization",
+                format!("Bearer {SERVICE}").as_str(),
+            ))
+            .and(header("apikey", ANON))
+    }
+
+    fn oauth_client_json(id: &str, secret: Option<&str>) -> Value {
+        json!({
+            "client_id": id, "client_name": "App", "client_secret": secret,
+            "client_type": "confidential", "token_endpoint_auth_method": "client_secret_basic",
+            "registration_type": "manual", "redirect_uris": ["https://app/cb"],
+            "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
+        })
+    }
+
+    fn body_of(r: &Request) -> Value {
+        if r.body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&r.body).unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn user_admin_calls_send_the_service_key_and_encoded_ids() {
+        let s = MockServer::start().await;
+        let user = json!({"id": "a/b c?", "email": "a@b.c"});
+        // `/`, ` ` and `?` in the id stay inside one percent-encoded segment.
+        let encoded = "/auth/v1/admin/users/a%2Fb%20c%3F";
+        privileged("GET", encoded)
+            .respond_with(ResponseTemplate::new(200).set_body_json(&user))
+            .expect(1)
+            .mount(&s)
+            .await;
+        privileged("POST", "/auth/v1/admin/users")
+            .and(body_json(json!({
+                "email": "new@b.c", "password": "pw-123456", "email_confirm": true,
+                "user_metadata": {"name": "N"}
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "u2"})))
+            .expect(1)
+            .mount(&s)
+            .await;
+        privileged("PUT", encoded)
+            .and(body_json(
+                json!({"ban_duration": "24h", "app_metadata": {"plan": "pro"}}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&user))
+            .expect(1)
+            .mount(&s)
+            .await;
+        privileged("DELETE", encoded)
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(2)
+            .mount(&s)
+            .await;
+        privileged("POST", "/auth/v1/invite")
+            .and(body_json(json!({"email": "inv@b.c"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "u3"})))
+            .expect(1)
+            .mount(&s)
+            .await;
+
+        let a = AuthClient::new(&s.uri(), ANON).unwrap();
+        let admin = a.admin_with_key(SERVICE);
+        let got = admin.get_user_by_id("a/b c?").await.unwrap();
+        assert_eq!(got.id, "a/b c?");
+        assert_eq!(got.email.as_deref(), Some("a@b.c"));
+        let created = admin
+            .create_user(AdminCreateUserParams {
+                email: Some("new@b.c".into()),
+                password: Some("pw-123456".into()),
+                email_confirm: Some(true),
+                user_metadata: Some(json!({"name": "N"})),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.id, "u2");
+        admin
+            .update_user_by_id(
+                "a/b c?",
+                AdminUpdateUserParams {
+                    ban_duration: Some("24h".into()),
+                    app_metadata: Some(json!({"plan": "pro"})),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        admin.delete_user("a/b c?").await.unwrap();
+        admin
+            .delete_user_with_options("a/b c?", true)
+            .await
+            .unwrap();
+        let invited = admin.invite_user_by_email("inv@b.c", None).await.unwrap();
+        assert_eq!(invited.id, "u3");
+        s.verify().await;
+
+        // Hard delete sends an empty object, soft delete the flag.
+        let deletes: Vec<Value> = s
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "DELETE")
+            .map(body_of)
+            .collect();
+        assert_eq!(
+            deletes,
+            vec![json!({}), json!({"should_soft_delete": true})]
+        );
+        // No query string sneaks in anywhere.
+        for r in s.received_requests().await.unwrap() {
+            assert!(r.url.query().is_none(), "{}", r.url);
+        }
+    }
+
+    #[tokio::test]
+    async fn list_users_paginates_with_query_parameters() {
+        let s = MockServer::start().await;
+        privileged("GET", "/auth/v1/admin/users")
+            .and(query_param("page", "2"))
+            .and(query_param("per_page", "50"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "users": [{"id": "u1"}, {"id": "u2"}], "aud": "authenticated",
+                "nextPage": 3, "lastPage": 5, "total": 250
+            })))
+            .expect(1)
+            .mount(&s)
+            .await;
+        privileged("GET", "/auth/v1/admin/users")
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"users": []})))
+            .mount(&s)
+            .await;
+        let a = AuthClient::new(&s.uri(), ANON).unwrap();
+        let admin = a.admin_with_key(SERVICE);
+        let page = admin.list_users(Some(2), Some(50)).await.unwrap();
+        assert_eq!(page.users.len(), 2);
+        assert_eq!(page.next_page, Some(3));
+        assert_eq!(page.last_page, Some(5));
+        assert_eq!(page.total, Some(250));
+        let first = admin.list_users(None, None).await.unwrap();
+        assert!(first.users.is_empty() && first.next_page.is_none());
+        let reqs = s.received_requests().await.unwrap();
+        assert_eq!(reqs[1].url.query_pairs().count(), 0, "{}", reqs[1].url);
+        s.verify().await;
+    }
+
+    #[tokio::test]
+    async fn mfa_admin_calls() {
+        let s = MockServer::start().await;
+        privileged("GET", "/auth/v1/admin/users/u%201/factors")
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"id": "f1", "factor_type": "totp", "status": "verified"},
+                {"id": "f2", "factor_type": "phone", "status": "unverified", "phone": "+1"}
+            ])))
+            .expect(1)
+            .mount(&s)
+            .await;
+        privileged("DELETE", "/auth/v1/admin/users/u%201/factors/f%2F2")
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "f/2"})))
+            .expect(1)
+            .mount(&s)
+            .await;
+        let a = AuthClient::new(&s.uri(), ANON).unwrap();
+        let admin = a.admin_with_key(SERVICE);
+        let factors = admin.mfa_list_factors("u 1").await.unwrap();
+        assert_eq!(factors.len(), 2);
+        assert_eq!(factors[0].factor_type, "totp");
+        assert_eq!(factors[1].phone.as_deref(), Some("+1"));
+        admin.mfa_delete_factor("u 1", "f/2").await.unwrap();
+        s.verify().await;
+    }
+
+    #[tokio::test]
+    async fn oauth_client_admin_crud_and_secret_rotation() {
+        let s = MockServer::start().await;
+        let base = "/auth/v1/admin/oauth/clients";
+        let one = "/auth/v1/admin/oauth/clients/c%2F1";
+        privileged("GET", base)
+            .and(query_param("page", "1"))
+            .and(query_param("per_page", "10"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "clients": [oauth_client_json("c/1", None)], "aud": "authenticated"
+            })))
+            .expect(1)
+            .mount(&s)
+            .await;
+        privileged("POST", base)
+            .and(body_json(json!({
+                "client_name": "App", "redirect_uris": ["https://app/cb"],
+                "grant_types": ["authorization_code"], "scope": "openid"
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(oauth_client_json("c/1", Some("S1"))),
+            )
+            .expect(1)
+            .mount(&s)
+            .await;
+        privileged("GET", one)
+            .respond_with(ResponseTemplate::new(200).set_body_json(oauth_client_json("c/1", None)))
+            .expect(1)
+            .mount(&s)
+            .await;
+        privileged("PUT", one)
+            .and(body_json(
+                json!({"client_name": "Renamed", "logo_uri": "https://app/l.png"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(oauth_client_json("c/1", None)))
+            .expect(1)
+            .mount(&s)
+            .await;
+        privileged(
+            "POST",
+            "/auth/v1/admin/oauth/clients/c%2F1/regenerate_secret",
+        )
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(oauth_client_json("c/1", Some("S2"))),
+        )
+        .expect(1)
+        .mount(&s)
+        .await;
+        privileged("DELETE", one)
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&s)
+            .await;
+
+        let a = AuthClient::new(&s.uri(), ANON).unwrap();
+        let admin = a.admin_with_key(SERVICE);
+        let list = admin.oauth_list_clients(Some(1), Some(10)).await.unwrap();
+        assert_eq!(list.clients[0].client_id, "c/1");
+        let created = admin
+            .oauth_create_client(
+                CreateOAuthClientParams::new("App", vec!["https://app/cb".into()])
+                    .grant_types(vec![OAuthClientGrantType::AuthorizationCode])
+                    .scope("openid"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.client_secret.as_deref(), Some("S1"));
+        assert_eq!(created.client_type, OAuthClientType::Confidential);
+        // The secret never shows up in Debug output.
+        assert!(!format!("{created:?}").contains("S1"));
+        admin.oauth_get_client("c/1").await.unwrap();
+        admin
+            .oauth_update_client(
+                "c/1",
+                UpdateOAuthClientParams::new()
+                    .client_name("Renamed")
+                    .logo_uri("https://app/l.png"),
+            )
+            .await
+            .unwrap();
+        let rotated = admin.oauth_regenerate_client_secret("c/1").await.unwrap();
+        assert_eq!(rotated.client_secret.as_deref(), Some("S2"));
+        admin.oauth_delete_client("c/1").await.unwrap();
+        s.verify().await;
+        // Bodiless calls send no body.
+        for r in s.received_requests().await.unwrap() {
+            if matches!(r.method.as_str(), "GET" | "DELETE") || r.url.path().ends_with("secret") {
+                assert_eq!(body_of(&r), Value::Null, "{} {}", r.method, r.url);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_without_explicit_key_uses_the_api_key_for_both_headers() {
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/auth/v1/admin/users/u1"))
+            .and(header(
+                "authorization",
+                format!("Bearer {SERVICE}").as_str(),
+            ))
+            .and(header("apikey", SERVICE))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "u1"})))
+            .expect(1)
+            .mount(&s)
+            .await;
+        let a = AuthClient::new(&s.uri(), SERVICE).unwrap();
+        a.admin().get_user_by_id("u1").await.unwrap();
+        s.verify().await;
+    }
+
+    fn jwt_with_role(role: &str) -> String {
+        let b64 = |v: Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
+        format!(
+            "{}.{}.sig",
+            b64(json!({"alg": "HS256", "typ": "JWT"})),
+            b64(json!({"role": role, "iss": "supabase"}))
+        )
+    }
+
+    const WARNING: &str = "non-privileged key";
+
+    #[test]
+    fn admin_warns_when_used_with_a_public_key() {
+        let anon_jwt = jwt_with_role("anon");
+        let service_jwt = jwt_with_role("service_role");
+        for (key, warns) in [
+            (anon_jwt.as_str(), true),
+            ("sb_publishable_abc", true),
+            (service_jwt.as_str(), false),
+            ("sb_secret_abc", false),
+            // Unrecognisable keys (placeholders, self-hosted) are left alone.
+            ("test-key", false),
+        ] {
+            let capture = LogCapture::new();
+            let _guard = capture.install();
+            let a = AuthClient::new("http://localhost:54321", key).unwrap();
+            let _ = a.admin();
+            let logged = capture.text();
+            assert_eq!(logged.contains(WARNING), warns, "{key}: {logged}");
+            if warns {
+                assert!(logged.contains("event WARN"), "{logged}");
+                // The key itself is never logged.
+                assert!(!logged.contains(key), "{logged}");
+            }
+        }
+
+        // An explicit key is what is checked, not the client's API key.
+        let capture = LogCapture::new();
+        let _guard = capture.install();
+        let a = AuthClient::new("http://localhost:54321", "sb_secret_abc").unwrap();
+        let _ = a.admin_with_key("sb_publishable_abc");
+        assert!(capture.text().contains(WARNING), "{}", capture.text());
+        let capture2 = LogCapture::new();
+        let _guard2 = capture2.install();
+        let a = AuthClient::new("http://localhost:54321", "sb_publishable_abc").unwrap();
+        let _ = a.admin_with_key("sb_secret_abc");
+        assert!(!capture2.text().contains(WARNING), "{}", capture2.text());
+    }
+}

@@ -338,6 +338,34 @@ impl RealtimeChannel {
         }
     }
 
+    /// Send a broadcast message on this channel over HTTP
+    /// (`POST /realtime/v1/api/broadcast`), even while the channel is joined.
+    ///
+    /// Mirrors realtime-js `channel.httpSend()`. The message uses the
+    /// channel name as its topic (without the `realtime:` prefix) and the
+    /// channel's [`private`](ChannelBuilder::private) flag, exactly like the
+    /// HTTP fallback of [`send_broadcast`](Self::send_broadcast). The request
+    /// carries the `apikey` header and `Authorization: Bearer <token>`, where
+    /// the token is the client's current access token (from
+    /// [`set_auth`](crate::RealtimeClient::set_auth) or the followed session)
+    /// or else the API key. It fails after the channel timeout with
+    /// [`RealtimeError::SendTimeout`], and with
+    /// [`RealtimeError::ServerError`] when the server answers with a
+    /// non-success status.
+    pub async fn http_send(&self, event: &str, payload: Value) -> Result<(), RealtimeError> {
+        let is_private = self.inner.join_payload.read().await.config.private;
+        self.inner
+            .client_sender
+            .send_broadcast_http(
+                &self.inner.name,
+                event,
+                payload,
+                is_private,
+                self.inner.timeout,
+            )
+            .await
+    }
+
     /// Track presence state on this channel.
     pub async fn track(&self, payload: Value) -> Result<(), RealtimeError> {
         let state = *self.inner.state.read().await;

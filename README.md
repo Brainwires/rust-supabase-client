@@ -950,13 +950,45 @@ All service clients created from the `SupabaseClient` (`client.from(..)`,
 `client.realtime()`) share its connection pool, timeout and global headers. The
 standalone constructors (`StorageClient::new(url, key)`, ...) build their own.
 
+### Global `apikey` / `Authorization` headers (third-party auth)
+
+As in supabase-js (`fetchWithAuth`), PostgREST queries (including RPC, CSV and
+GeoJSON), Storage and Edge Functions only add their own `apikey` and
+`Authorization` headers when no global header of that name is set:
+
+| Global `Authorization` | Signed-in user | `Authorization` sent |
+| --- | --- | --- |
+| set | any | the global value |
+| not set | yes | `Bearer <user access token>` |
+| not set | no | `Bearer <API key>` |
+
+`apikey` is the client's API key unless a global `apikey` header is set. So a
+third-party auth JWT (Clerk, Auth0, Firebase, ...) set once on the builder
+reaches every one of those requests, even when a Supabase Auth session is also
+present:
+
+```rust
+let client = SupabaseClient::builder(url, anon_key)
+    .header("Authorization", format!("Bearer {third_party_jwt}"))
+    .build()?;
+```
+
+Explicit overrides still win over a global `Authorization`: Storage and
+Functions `set_auth(..)`, and `InvokeOptions::authorization(..)`. GraphQL and
+Realtime HTTP broadcast requests keep sending their own `apikey` /
+`Authorization` (realtime-js does the same; supabase-js has no GraphQL client).
+
 ### Retries
 
-Idempotent PostgREST requests (`GET` / `HEAD`: selects, `count().head()`,
-`rpc_get`) are retried on a `503` or `520` response and on connect / timeout
-errors: 3 retries by default, with exponential backoff and jitter from a
-500 ms base delay capped at 10 s, honouring `Retry-After` (in seconds).
-Mutations and the other services are never retried.
+Idempotent PostgREST requests (`GET` / `HEAD` / `OPTIONS`: selects,
+`count().head()`, `rpc_get`) are retried on a `503` or `520` response and on
+network errors (connection refused or reset, DNS failure, ...), as in
+supabase-js: 3 retries by default, with exponential backoff from a 1 s base
+delay capped at 30 s, honouring `Retry-After` (in seconds), and an
+`X-Retry-Count` header on each retry. Unlike supabase-js, the backoff is
+jittered, a `Retry-After` delay is capped at the max delay, and a request that
+hits the client's timeout is not retried. Mutations and the other services are
+never retried.
 
 ```rust
 let client = SupabaseClient::builder(url, key)

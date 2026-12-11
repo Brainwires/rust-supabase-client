@@ -6,7 +6,7 @@
 //!
 //! 1. `POST /upload/resumable` with `Upload-Length` and `Upload-Metadata`
 //!    (`bucketName`, `objectName`, `contentType`, `cacheControl`,
-//!    `metadata`) creates the upload; the `Location` header is its URL.
+//!    `contentEncoding`, `metadata`) creates the upload; the `Location` header is its URL.
 //! 2. `PATCH <upload url>` sends each chunk at `Upload-Offset`.
 //! 3. After a transient failure, `HEAD <upload url>` reads the server's
 //!    `Upload-Offset` and the upload continues from there.
@@ -75,6 +75,7 @@ pub struct ResumableUpload {
     upsert: Option<bool>,
     content_type: Option<String>,
     cache_control: Option<String>,
+    content_encoding: Option<String>,
     metadata: Option<serde_json::Value>,
     on_progress: Option<ProgressFn>,
     on_upload_url: Option<UploadUrlFn>,
@@ -96,6 +97,7 @@ impl fmt::Debug for ResumableUpload {
             .field("upsert", &self.upsert)
             .field("content_type", &self.content_type)
             .field("cache_control", &self.cache_control)
+            .field("content_encoding", &self.content_encoding)
             .field("resume_url", &self.resume_url)
             .field("retry_delays", &self.retry_delays)
             .finish()
@@ -140,6 +142,7 @@ impl ResumableUpload {
             upsert: None,
             content_type: None,
             cache_control: None,
+            content_encoding: None,
             metadata: None,
             on_progress: None,
             on_upload_url: None,
@@ -183,6 +186,16 @@ impl ResumableUpload {
     /// `no-cache`.
     pub fn cache_control(mut self, cache_control: &str) -> Self {
         self.cache_control = Some(cache_control.to_string());
+        self
+    }
+
+    /// Content encoding of the uploaded bytes (`contentEncoding` upload
+    /// metadata), e.g. `"gzip"` for data that is already gzip-compressed.
+    /// The bytes are sent as-is; this only records the encoding, like
+    /// [`FileOptions::content_encoding`](crate::FileOptions::content_encoding)
+    /// does for regular uploads.
+    pub fn content_encoding(mut self, content_encoding: impl Into<String>) -> Self {
+        self.content_encoding = Some(content_encoding.into());
         self
     }
 
@@ -491,6 +504,9 @@ impl ResumableUpload {
                 .unwrap_or(cc);
             pairs.push(format!("cacheControl {}", b64(seconds)));
         }
+        if let Some(ce) = &self.content_encoding {
+            pairs.push(format!("contentEncoding {}", b64(ce)));
+        }
         if let Some(meta) = &self.metadata {
             pairs.push(format!("metadata {}", b64(&serde_json::to_string(meta)?)));
         }
@@ -704,6 +720,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn content_encoding_is_sent_in_upload_metadata() {
+        let server = MockServer::start().await;
+        mount_create(&server).await;
+        mount_patch(&server, 0).await;
+        let st = StorageClient::new(&server.uri(), "anon").unwrap();
+        st.from("b")
+            .resumable_upload("f.json.gz", b"gz".to_vec())
+            .content_type("application/json")
+            .content_encoding("gzip")
+            .send()
+            .await
+            .unwrap();
+        let reqs = server.received_requests().await.unwrap();
+        let create = reqs.iter().find(|r| r.method.as_str() == "POST").unwrap();
+        let raw = create
+            .headers
+            .get("upload-metadata")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        // base64("gzip") == "Z3ppcA=="
+        assert!(
+            raw.split(',').any(|p| p == "contentEncoding Z3ppcA=="),
+            "{raw}"
+        );
+        assert_eq!(
+            decode_metadata(raw),
+            vec![
+                ("bucketName".to_string(), "b".to_string()),
+                ("objectName".to_string(), "f.json.gz".to_string()),
+                ("contentType".to_string(), "application/json".to_string()),
+                ("contentEncoding".to_string(), "gzip".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn retries_transient_failure_and_resyncs_offset() {
         let server = MockServer::start().await;
         mount_create(&server).await;
@@ -872,5 +925,464 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, StorageError::InvalidPath(_)), "{err:?}");
+    }
+
+    // ─── Offset conflicts, bad offsets, HEAD resync, upload URLs ───
+
+    /// Serves `responses` in order (the last one repeats) and records the
+    /// `Upload-Offset` request header of each call.
+    struct Script {
+        responses: Vec<ResponseTemplate>,
+        calls: AtomicUsize,
+        offsets: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    impl Respond for Script {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.offsets.lock().unwrap().push(
+                req.headers
+                    .get("upload-offset")
+                    .map(|v| v.to_str().unwrap().to_string()),
+            );
+            self.responses[n.min(self.responses.len() - 1)].clone()
+        }
+    }
+
+    async fn mount_script(
+        server: &MockServer,
+        verb: &str,
+        responses: Vec<ResponseTemplate>,
+    ) -> Arc<Mutex<Vec<Option<String>>>> {
+        let offsets = Arc::new(Mutex::new(Vec::new()));
+        Mock::given(method(verb))
+            .and(path(UPLOAD_PATH))
+            .respond_with(Script {
+                responses,
+                calls: AtomicUsize::new(0),
+                offsets: offsets.clone(),
+            })
+            .mount(server)
+            .await;
+        offsets
+    }
+
+    fn offset_resp(status: u16, offset: &str) -> ResponseTemplate {
+        ResponseTemplate::new(status).insert_header("upload-offset", offset)
+    }
+
+    fn count(reqs: &[Request], verb: &str) -> usize {
+        reqs.iter().filter(|r| r.method.as_str() == verb).count()
+    }
+
+    #[tokio::test]
+    async fn offset_conflict_resyncs_from_head() {
+        let server = MockServer::start().await;
+        mount_create(&server).await;
+        // The first PATCH conflicts: the server already has bytes 0..3.
+        let patches = mount_script(
+            &server,
+            "PATCH",
+            vec![ResponseTemplate::new(409), offset_resp(204, "6")],
+        )
+        .await;
+        let heads = mount_script(
+            &server,
+            "HEAD",
+            vec![offset_resp(200, "3").insert_header("upload-length", "6")],
+        )
+        .await;
+        let st = StorageClient::new(&server.uri(), "k").unwrap();
+        let result = st
+            .from("b")
+            .resumable_upload("f.bin", b"abcdef".to_vec())
+            .chunk_size(3)
+            .retry_delays(vec![Duration::ZERO])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.size, 6);
+        assert_eq!(
+            *patches.lock().unwrap(),
+            vec![Some("0".to_string()), Some("3".to_string())]
+        );
+        assert_eq!(heads.lock().unwrap().len(), 1);
+        let reqs = server.received_requests().await.unwrap();
+        let bodies: Vec<&[u8]> = reqs
+            .iter()
+            .filter(|r| r.method.as_str() == "PATCH")
+            .map(|r| r.body.as_slice())
+            .collect();
+        assert_eq!(bodies, vec![&b"abc"[..], &b"def"[..]]);
+    }
+
+    #[tokio::test]
+    async fn offset_conflict_gives_up_after_budget() {
+        let server = MockServer::start().await;
+        mount_create(&server).await;
+        let patches = mount_script(&server, "PATCH", vec![ResponseTemplate::new(409)]).await;
+        mount_script(&server, "HEAD", vec![offset_resp(200, "0")]).await;
+        let st = StorageClient::new(&server.uri(), "k").unwrap();
+        let err = st
+            .from("b")
+            .resumable_upload("f.bin", b"abc".to_vec())
+            .retry_delays(vec![Duration::ZERO; 2])
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), Some(409));
+        assert_eq!(patches.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn patch_offset_beyond_total_or_not_advancing_is_an_error() {
+        for bad in ["999", "0"] {
+            let server = MockServer::start().await;
+            mount_create(&server).await;
+            let patches = mount_script(&server, "PATCH", vec![offset_resp(204, bad)]).await;
+            let st = StorageClient::new(&server.uri(), "k").unwrap();
+            let err = st
+                .from("b")
+                .resumable_upload("f.bin", b"abcdef".to_vec())
+                .chunk_size(3)
+                .send()
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("invalid Upload-Offset"),
+                "{bad}: {err}"
+            );
+            // Fails at once: no retry, no loop.
+            assert_eq!(patches.lock().unwrap().len(), 1, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn patch_missing_or_garbage_offset_header_is_an_error() {
+        let cases: Vec<ResponseTemplate> = vec![
+            ResponseTemplate::new(204),
+            offset_resp(204, "abc"),
+            offset_resp(204, "-1"),
+            offset_resp(204, "1.5"),
+            offset_resp(204, "0x3"),
+            // u64::MAX + 1
+            offset_resp(204, "18446744073709551616"),
+        ];
+        for (i, resp) in cases.into_iter().enumerate() {
+            let server = MockServer::start().await;
+            mount_create(&server).await;
+            let patches = mount_script(&server, "PATCH", vec![resp]).await;
+            let st = StorageClient::new(&server.uri(), "k").unwrap();
+            let err = st
+                .from("b")
+                .resumable_upload("f.bin", b"abc".to_vec())
+                .send()
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("PATCH response has no Upload-Offset"),
+                "case {i}: {err}"
+            );
+            assert_eq!(err.status(), Some(204), "case {i}");
+            assert_eq!(patches.lock().unwrap().len(), 1, "case {i}");
+        }
+    }
+
+    #[tokio::test]
+    async fn head_resync_offset_beyond_total_is_an_error() {
+        let server = MockServer::start().await;
+        mount_create(&server).await;
+        let patches = mount_script(&server, "PATCH", vec![ResponseTemplate::new(503)]).await;
+        mount_script(&server, "HEAD", vec![offset_resp(200, "99")]).await;
+        let st = StorageClient::new(&server.uri(), "k").unwrap();
+        let err = st
+            .from("b")
+            .resumable_upload("f.bin", b"abcdef".to_vec())
+            .retry_delays(vec![Duration::ZERO; 3])
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, StorageError::InvalidConfig(m) if m.contains("server offset 99 exceeds upload length 6")),
+            "{err:?}"
+        );
+        assert_eq!(patches.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn head_resync_retries_transient_head_failure() {
+        let server = MockServer::start().await;
+        mount_create(&server).await;
+        let patches = mount_script(
+            &server,
+            "PATCH",
+            vec![ResponseTemplate::new(503), offset_resp(204, "4")],
+        )
+        .await;
+        let heads = mount_script(
+            &server,
+            "HEAD",
+            vec![ResponseTemplate::new(502), offset_resp(200, "0")],
+        )
+        .await;
+        let st = StorageClient::new(&server.uri(), "k").unwrap();
+        st.from("b")
+            .resumable_upload("f.bin", b"abcd".to_vec())
+            .retry_delays(vec![Duration::ZERO; 2])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            *patches.lock().unwrap(),
+            vec![Some("0".to_string()), Some("0".to_string())]
+        );
+        assert_eq!(heads.lock().unwrap().len(), 2);
+
+        // The PATCH and HEAD failures share the budget: one retry is not
+        // enough for both.
+        let server = MockServer::start().await;
+        mount_create(&server).await;
+        mount_script(
+            &server,
+            "PATCH",
+            vec![ResponseTemplate::new(503), offset_resp(204, "4")],
+        )
+        .await;
+        mount_script(
+            &server,
+            "HEAD",
+            vec![ResponseTemplate::new(502), offset_resp(200, "0")],
+        )
+        .await;
+        let st = StorageClient::new(&server.uri(), "k").unwrap();
+        let err = st
+            .from("b")
+            .resumable_upload("f.bin", b"abcd".to_vec())
+            .retry_delays(vec![Duration::ZERO])
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), Some(502));
+    }
+
+    #[tokio::test]
+    async fn head_resync_fatal_responses() {
+        // A HEAD response has no body, so only the status is reported.
+        let cases: Vec<(ResponseTemplate, &str)> = vec![
+            (
+                ResponseTemplate::new(403),
+                "Storage API error (403): HTTP 403",
+            ),
+            (
+                ResponseTemplate::new(200),
+                "HEAD response has no Upload-Offset",
+            ),
+            (
+                offset_resp(200, "lots"),
+                "HEAD response has no Upload-Offset",
+            ),
+        ];
+        for (head, want) in cases {
+            let server = MockServer::start().await;
+            mount_create(&server).await;
+            let patches = mount_script(&server, "PATCH", vec![ResponseTemplate::new(500)]).await;
+            let heads = mount_script(&server, "HEAD", vec![head]).await;
+            let st = StorageClient::new(&server.uri(), "k").unwrap();
+            let err = st
+                .from("b")
+                .resumable_upload("f.bin", b"abcd".to_vec())
+                .retry_delays(vec![Duration::ZERO; 3])
+                .send()
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(want), "{want}: {err}");
+            assert_eq!(patches.lock().unwrap().len(), 1, "{want}");
+            assert_eq!(heads.lock().unwrap().len(), 1, "{want}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_from_gone_upload_creates_a_new_one() {
+        for gone in [404, 410] {
+            let server = MockServer::start().await;
+            mount_create(&server).await;
+            let patches = mount_patch(&server, 0).await;
+            Mock::given(method("HEAD"))
+                .and(path("/storage/v1/upload/resumable/old"))
+                .respond_with(ResponseTemplate::new(gone))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let st = StorageClient::new(&server.uri(), "k").unwrap();
+            let result = st
+                .from("b")
+                .resumable_upload("f.bin", b"abc".to_vec())
+                .resume_from("/storage/v1/upload/resumable/old")
+                .send()
+                .await
+                .unwrap();
+            assert!(result.upload_url.ends_with(UPLOAD_PATH));
+            let reqs = server.received_requests().await.unwrap();
+            assert_eq!(count(&reqs, "POST"), 1, "{gone}");
+            assert_eq!(*patches.lock().unwrap(), vec![(0, b"abc".to_vec())]);
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_from_rejects_inconsistent_server_state() {
+        // Offset beyond the source with no Upload-Length, and a length mismatch.
+        let cases = [
+            (
+                offset_resp(200, "10"),
+                "server offset 10 exceeds upload length 3",
+            ),
+            (
+                offset_resp(200, "0").insert_header("upload-length", "4"),
+                "server has 4 bytes, source has 3",
+            ),
+        ];
+        for (head, want) in cases {
+            let server = MockServer::start().await;
+            mount_script(&server, "HEAD", vec![head]).await;
+            let st = StorageClient::new(&server.uri(), "k").unwrap();
+            let err = st
+                .from("b")
+                .resumable_upload("f.bin", b"abc".to_vec())
+                .resume_from(UPLOAD_PATH)
+                .send()
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, StorageError::InvalidConfig(m) if m.contains(want)),
+                "{want}: {err:?}"
+            );
+            let reqs = server.received_requests().await.unwrap();
+            assert_eq!(count(&reqs, "PATCH") + count(&reqs, "POST"), 0, "{want}");
+        }
+    }
+
+    #[tokio::test]
+    async fn create_without_location_is_an_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let st = StorageClient::new(&server.uri(), "k").unwrap();
+        let err = st
+            .from("b")
+            .resumable_upload("f", b"x".to_vec())
+            .send()
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no Location header"), "{err}");
+    }
+
+    /// A `Location` on another origin (here: another port) is rejected
+    /// before any upload data or credentials are sent there.
+    #[tokio::test]
+    async fn cross_origin_location_receives_nothing() {
+        let other = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(offset_resp(204, "1"))
+            .mount(&other)
+            .await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(201).insert_header(
+                "location",
+                format!("{}/storage/v1/upload/resumable/x", other.uri()).as_str(),
+            ))
+            .mount(&server)
+            .await;
+        let st = StorageClient::new(&server.uri(), "k").unwrap();
+        let err = st
+            .from("b")
+            .resumable_upload("f", b"x".to_vec())
+            .send()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StorageError::InvalidConfig(_)), "{err:?}");
+        assert!(other.received_requests().await.unwrap().is_empty());
+        // Resuming from such a URL is rejected the same way.
+        let other_url = format!("{}{}", other.uri(), UPLOAD_PATH);
+        let err = st
+            .from("b")
+            .resumable_upload("f", b"x".to_vec())
+            .resume_from(&other_url)
+            .send()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StorageError::InvalidConfig(_)), "{err:?}");
+        assert!(other.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn validate_upload_url_cases() {
+        let st = StorageClient::new("https://x.supabase.co", "k").unwrap();
+        let upload = st.from("b").resumable_upload("f", b"x".to_vec());
+        let ok = [
+            (
+                "https://x.supabase.co/storage/v1/upload/resumable/abc",
+                "https://x.supabase.co/storage/v1/upload/resumable/abc",
+            ),
+            (
+                "/storage/v1/upload/resumable/abc",
+                "https://x.supabase.co/storage/v1/upload/resumable/abc",
+            ),
+            (
+                "/storage/v1/upload/resumable/abc?x=1",
+                "https://x.supabase.co/storage/v1/upload/resumable/abc?x=1",
+            ),
+            (
+                "https://X.SUPABASE.CO:443/storage/v1/upload/resumable/a%2Fb",
+                "https://x.supabase.co/storage/v1/upload/resumable/a%2Fb",
+            ),
+        ];
+        for (raw, want) in ok {
+            assert_eq!(
+                upload.validate_upload_url(raw).unwrap().as_str(),
+                want,
+                "{raw}"
+            );
+        }
+        let bad = [
+            // Other origins.
+            "https://evil.example/storage/v1/upload/resumable/x",
+            "//evil.example/storage/v1/upload/resumable/x",
+            "http://x.supabase.co/storage/v1/upload/resumable/x",
+            "https://x.supabase.co:8443/storage/v1/upload/resumable/x",
+            "https://x.supabase.co.evil.example/storage/v1/upload/resumable/x",
+            "https://x.supabase.co@evil.example/storage/v1/upload/resumable/x",
+            "javascript:alert(1)",
+            "data:text/plain,x",
+            // Same origin, outside the resumable endpoint.
+            "/storage/v1/object/b/x",
+            "/storage/v1/upload/resumableX/y",
+            "/storage/v1/upload/resumable",
+            "/storage/v1/upload/resumable/",
+            "/storage/v1/upload/resumable//x",
+            "",
+            // A bare id resolves next to `resumable`, not under it.
+            "abc",
+            // Traversal, raw, percent-encoded, backslashed or tab-split.
+            "/storage/v1/upload/resumable/x/../../../rest/v1/t",
+            "/storage/v1/upload/resumable/%2e%2e/%2e%2e/%2e%2e/rest/v1/t",
+            "/storage/v1/upload/resumable/%2E%2E/x",
+            "/storage/v1/upload/resumable/..\\..\\..\\rest\\v1\\t",
+            "/storage/v1/upload/resumable/.\t./.\t./.\t./rest/v1/t",
+        ];
+        for raw in bad {
+            assert!(
+                matches!(
+                    upload.validate_upload_url(raw),
+                    Err(StorageError::InvalidConfig(_))
+                ),
+                "{raw:?} -> {:?}",
+                upload.validate_upload_url(raw)
+            );
+        }
     }
 }

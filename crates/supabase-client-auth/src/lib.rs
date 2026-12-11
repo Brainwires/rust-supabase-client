@@ -51,6 +51,9 @@ pub mod params;
 pub mod store;
 pub mod types;
 
+#[cfg(test)]
+pub(crate) mod test_support;
+
 // Re-exports for convenient access
 pub use admin::AdminClient;
 pub use client::{AuthClient, AuthClientOptions};

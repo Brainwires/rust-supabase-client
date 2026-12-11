@@ -15,8 +15,8 @@
 //! Queries made through a `SupabaseClient` use its configured transport
 //! (`client.http()`: connection pool, global headers, timeout) and its
 //! `RetryConfig`: `GET` / `HEAD` requests are retried on `503` / `520` and
-//! connect / timeout errors unless the query calls `.no_retry()`. Mutations
-//! are sent once.
+//! network errors (but not timeouts) unless the query calls `.no_retry()`.
+//! Mutations are sent once.
 //!
 //! ## Features
 //!

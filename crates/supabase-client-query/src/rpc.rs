@@ -634,6 +634,63 @@ mod tests {
 
     #[cfg(feature = "direct-sql")]
     #[test]
+    fn test_rpc_named_params_are_indexed_before_filters() {
+        let args = json!({"zeta": "z", "alpha": 1, "mid": null, "big": 5_000_000_000i64});
+        let b = RpcBuilder::new(rest(), "public".into(), "f".into(), args.clone())
+            .unwrap()
+            .eq("col", "filter-value");
+        let call = &b.call;
+        // One param per argument, numbered 1..=n, then the filter's.
+        assert_eq!(call.named_params.len(), 4);
+        let mut idx: Vec<usize> = call.named_params.iter().map(|(_, i)| *i).collect();
+        idx.sort_unstable();
+        assert_eq!(idx, vec![1, 2, 3, 4]);
+        assert_eq!(call.params.params().len(), 5);
+        let sql = call.build_sql().unwrap();
+        for (name, i) in &call.named_params {
+            // Each placeholder carries its own argument's value.
+            let expected = json_value_to_param(args[name.as_str()].clone());
+            assert_eq!(
+                format!("{:?}", call.params.get(i - 1).unwrap()),
+                format!("{expected:?}"),
+                "{name}"
+            );
+            assert!(sql.contains(&format!("\"{name}\" := ${i}")), "{sql}");
+        }
+        assert!(sql.ends_with("WHERE \"col\" = $5"), "{sql}");
+        assert!(matches!(call.params.get(4), Some(SqlParam::Text(t)) if t == "filter-value"));
+        assert!(matches!(
+            json_value_to_param(json!(5_000_000_000i64)),
+            SqlParam::I64(5_000_000_000)
+        ));
+
+        // No / null arguments: no named params, filters start at $1.
+        let b = RpcBuilder::new(rest(), "public".into(), "f".into(), JsonValue::Null)
+            .unwrap()
+            .eq("col", 1);
+        assert!(b.call.named_params.is_empty());
+        assert_eq!(
+            b.call.build_sql().unwrap(),
+            "SELECT * FROM \"public\".\"f\"() WHERE \"col\" = $1"
+        );
+    }
+
+    #[test]
+    fn test_rpc_rejects_bad_names_and_non_object_args() {
+        assert!(RpcBuilder::new(rest(), "public".into(), "f".into(), json!({"a\"b": 1})).is_err());
+        assert!(RpcBuilder::new(rest(), "public".into(), "f".into(), json!({"a\nb": 1})).is_err());
+        assert!(RpcBuilder::new(rest(), "public".into(), "f;x".into(), json!({})).is_err());
+        assert!(RpcBuilder::new(rest(), "public".into(), "f/*x*/".into(), json!({})).is_err());
+        for args in [json!([1, 2]), json!("a"), json!(1), json!(true)] {
+            assert!(
+                RpcBuilder::new(rest(), "public".into(), "f".into(), args.clone()).is_err(),
+                "{args}"
+            );
+        }
+    }
+
+    #[cfg(feature = "direct-sql")]
+    #[test]
     fn test_rpc_direct_sql_applies_filters_after_args() {
         let b = RpcBuilder::new(rest(), "public".into(), "f".into(), json!({"a": 1}))
             .unwrap()

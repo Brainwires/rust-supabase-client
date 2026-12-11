@@ -69,3 +69,5 @@ supabase-client-core.workspace = true
 # depend on rustls picking a process-level provider. Not part of the normal
 # dependency tree: the default build has aws-lc-rs only.
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "aws_lc_rs"] }
+# Property tests: Phoenix frame encode/decode round trip, decoder robustness.
+proptest = "1"

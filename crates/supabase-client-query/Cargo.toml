@@ -38,6 +38,7 @@ percent-encoding.workspace = true
 sqlx = { workspace = true, optional = true }
 
 [dev-dependencies]
+proptest = "1"
 serial_test = "4"
 tokio = { workspace = true, features = ["rt", "macros"] }
 wiremock.workspace = true

@@ -20,7 +20,8 @@ pub enum QueryBackend {
         /// Access token (JWT) of the signed-in user. When set it is sent as
         /// `Authorization: Bearer <token>` instead of the API key, so
         /// PostgREST applies row level security as that user. `apikey` is
-        /// always the API key.
+        /// the API key. A global `apikey` / `Authorization` header on `http`
+        /// is sent instead of the corresponding value (supabase-js parity).
         access_token: Option<Arc<str>>,
         schema: String,
     },

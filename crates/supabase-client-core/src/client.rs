@@ -102,7 +102,9 @@ impl SupabaseClient {
 
     /// The headers every request sends (the `X-Client-Info` header and the
     /// ones set with [`ClientBuilder::header`]); a request's own headers take
-    /// precedence.
+    /// precedence, except that services do not set `apikey` or
+    /// `Authorization` themselves when a global one is present (see
+    /// [`ClientBuilder::header`]).
     pub fn global_headers(&self) -> &HeaderMap {
         self.http.default_headers()
     }
@@ -294,6 +296,24 @@ impl ClientBuilder {
     /// clients created from it. A header a request sets itself (such as a
     /// service's `Content-Type`) takes precedence. Invalid names or values
     /// make [`build`](Self::build) fail with [`SupabaseError::Config`].
+    ///
+    /// `apikey` and `Authorization` follow supabase-js (`fetchWithAuth`):
+    /// PostgREST queries (including RPC, CSV and GeoJSON), Storage and Edge
+    /// Functions add their own `apikey` and `Authorization: Bearer <user
+    /// access token, else API key>` only when no global header of that name
+    /// is set. A global `Authorization` (for example a Clerk, Auth0 or
+    /// Firebase JWT with third-party auth) therefore reaches those services
+    /// as is and wins over a signed-in user's access token too. An explicit
+    /// per-client or per-request override (Storage/Functions `set_auth`,
+    /// `InvokeOptions::authorization`) still wins over it.
+    ///
+    /// ```
+    /// # use supabase_client_core::SupabaseClient;
+    /// let client = SupabaseClient::builder("https://example.supabase.co", "anon-key")
+    ///     .header("Authorization", "Bearer <third-party JWT>")
+    ///     .build()?;
+    /// # Ok::<(), supabase_client_core::SupabaseError>(())
+    /// ```
     pub fn header(mut self, name: impl AsRef<str>, value: impl AsRef<str>) -> Self {
         let name = name.as_ref();
         let value = value.as_ref();
@@ -301,14 +321,19 @@ impl ClientBuilder {
             HeaderName::from_bytes(name.as_bytes()),
             HeaderValue::from_str(value),
         ) {
-            (Ok(n), Ok(v)) => {
+            (Ok(n), Ok(mut v)) => {
+                mark_if_secret(&n, &mut v);
                 self.headers.insert(n, v);
             }
             // Recorded as an invalid header so `build()` reports it.
             _ => {
+                let shown = match HeaderName::from_bytes(name.as_bytes()) {
+                    Ok(n) if is_secret_header(&n) => "(redacted)",
+                    _ => value,
+                };
                 self.headers.insert(
                     INVALID_HEADER_MARKER,
-                    HeaderValue::from_str(&format!("{name}: {value}"))
+                    HeaderValue::from_str(&format!("{name}: {shown}"))
                         .unwrap_or_else(|_| HeaderValue::from_static("(unprintable)")),
                 );
             }
@@ -319,7 +344,9 @@ impl ClientBuilder {
     /// Add `headers` to every request (see [`header`](Self::header)).
     pub fn global_headers(mut self, headers: HeaderMap) -> Self {
         for (name, value) in headers.iter() {
-            self.headers.insert(name.clone(), value.clone());
+            let mut value = value.clone();
+            mark_if_secret(name, &mut value);
+            self.headers.insert(name.clone(), value);
         }
         self
     }
@@ -500,6 +527,21 @@ fn check_privileged_key(config: &SupabaseConfig, is_wasm: bool) -> SupabaseResul
     Ok(())
 }
 
+/// Whether a global header carries a credential: its value is then marked
+/// sensitive so `Debug` output of the builder and client redacts it.
+fn is_secret_header(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "apikey" | "authorization" | "proxy-authorization" | "cookie"
+    )
+}
+
+fn mark_if_secret(name: &HeaderName, value: &mut HeaderValue) {
+    if is_secret_header(name) {
+        value.set_sensitive(true);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,6 +675,131 @@ mod tests {
         let req = client.http().get("http://localhost/x").build().unwrap();
         assert_eq!(req.headers().get("x-one").unwrap(), "1");
         assert_eq!(req.headers().get(X_CLIENT_INFO).unwrap(), CLIENT_INFO);
+    }
+
+    #[test]
+    fn test_global_secret_headers_are_redacted_in_debug() {
+        let mut extra = HeaderMap::new();
+        extra.insert("cookie", HeaderValue::from_static("sid=cookie-secret"));
+        let builder = SupabaseClient::builder("http://localhost:54321", "key")
+            .header("apikey", "global-apikey-secret")
+            .header("Authorization", "Bearer global-bearer-secret")
+            .header("x-plain", "visible")
+            .global_headers(extra);
+        let builder_dbg = format!("{builder:?}");
+        let client = builder.build().unwrap();
+        let client_dbg = format!("{client:?}");
+        for dbg in [&builder_dbg, &client_dbg] {
+            for secret in [
+                "global-apikey-secret",
+                "global-bearer-secret",
+                "cookie-secret",
+            ] {
+                assert!(!dbg.contains(secret), "{secret} leaked: {dbg}");
+            }
+        }
+        assert!(client_dbg.contains("visible"), "{client_dbg}");
+        // Still sent as configured.
+        let req = client.http().get("http://localhost/x").build().unwrap();
+        assert_eq!(req.headers().get("apikey").unwrap(), "global-apikey-secret");
+        assert_eq!(
+            req.headers().get("authorization").unwrap(),
+            "Bearer global-bearer-secret"
+        );
+    }
+
+    #[test]
+    fn test_invalid_secret_header_value_is_not_echoed_in_the_error() {
+        let err = SupabaseClient::builder("http://localhost:54321", "key")
+            .header("Authorization", "Bearer leaked-token\n")
+            .build()
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, SupabaseError::Config(_)), "{msg}");
+        assert!(!msg.contains("leaked-token"), "{msg}");
+        assert!(msg.contains("Authorization"), "{msg}");
+    }
+
+    /// The transport itself lets a header a request sets replace a global
+    /// one of the same name (a service's `Content-Type`, a per-request
+    /// override). The supabase-js `apikey` / `Authorization` precedence (a
+    /// global one wins over the API-key / session-token defaults) is applied
+    /// by the service crates, which do not set those headers when a global
+    /// one exists; this checks that such a request carries the global values
+    /// exactly once.
+    #[test]
+    fn test_request_headers_replace_global_ones_of_the_same_name() {
+        let client = SupabaseClient::builder("http://localhost:54321", "key")
+            .header("apikey", "global-key")
+            .header("Authorization", "Bearer global")
+            .build()
+            .unwrap();
+        let req = client
+            .http()
+            .get("http://localhost/x")
+            .header("apikey", "request-key")
+            .bearer_auth("request-token")
+            .build()
+            .unwrap();
+        let all = |name: &str| -> Vec<String> {
+            req.headers()
+                .get_all(name)
+                .iter()
+                .map(|v| v.to_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(all("apikey"), ["request-key"]);
+        assert_eq!(all("authorization"), ["Bearer request-token"]);
+        // A request that sets neither (what services send when a global
+        // `apikey` / `Authorization` is configured) gets the global values,
+        // once each.
+        let req = client.http().get("http://localhost/x").build().unwrap();
+        let all = |name: &str| -> Vec<String> {
+            req.headers()
+                .get_all(name)
+                .iter()
+                .map(|v| v.to_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(all("apikey"), ["global-key"]);
+        assert_eq!(all("authorization"), ["Bearer global"]);
+    }
+
+    #[cfg(all(feature = "direct-sql", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn test_connect_without_database_url_is_a_config_error() {
+        let err = SupabaseClient::builder("http://localhost:54321", "key")
+            .connect()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SupabaseError::Config(ref m) if m.contains("database_url")),
+            "{err}"
+        );
+    }
+
+    #[cfg(all(feature = "direct-sql", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn test_connect_to_unreachable_database_fails_fast() {
+        // Bind then drop a listener: its port now refuses connections.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let started = std::time::Instant::now();
+        let err = SupabaseClient::builder("http://localhost:54321", "key")
+            .database_url(format!("postgres://u:p@127.0.0.1:{port}/db"))
+            .pool_config(crate::config::PoolConfig {
+                acquire_timeout: Duration::from_millis(500),
+                ..Default::default()
+            })
+            .connect()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SupabaseError::Database(_)), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        // The password is not echoed in the error.
+        assert!(!err.to_string().contains("u:p@"), "{err}");
     }
 
     #[test]

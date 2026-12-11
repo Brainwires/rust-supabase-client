@@ -30,3 +30,4 @@ supabase-client-query.workspace = true
 serde.workspace = true
 reqwest.workspace = true
 tokio = { workspace = true, features = ["rt", "macros"] }
+trybuild = "1"

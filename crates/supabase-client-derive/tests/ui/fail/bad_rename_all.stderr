@@ -1,0 +1,5 @@
+error: unknown rename_all rule "camel_case", expected one of lowercase, UPPERCASE, PascalCase, camelCase, snake_case, SCREAMING_SNAKE_CASE, kebab-case, SCREAMING-KEBAB-CASE
+ --> tests/ui/fail/bad_rename_all.rs:4:22
+  |
+4 | #[table(rename_all = "camel_case")]
+  |                      ^^^^^^^^^^^^

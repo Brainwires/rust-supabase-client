@@ -45,8 +45,13 @@ pub struct FunctionsClient {
     auth_override: AccessToken,
     /// Session token shared with a `SupabaseClient`, if wired up.
     session_token: Option<AccessToken>,
+    /// The shared transport carries a global `Authorization` header, which
+    /// then wins over the session token (supabase-js parity).
+    global_authorization: bool,
     max_response_bytes: Option<u64>,
     timeout: Option<Duration>,
+    /// Client-wide default region (see [`FunctionsClient::with_region`]).
+    region: Option<FunctionRegion>,
 }
 
 impl fmt::Debug for FunctionsClient {
@@ -58,6 +63,7 @@ impl fmt::Debug for FunctionsClient {
             .field("session_token", &self.session_token)
             .field("max_response_bytes", &self.max_response_bytes)
             .field("timeout", &self.timeout)
+            .field("region", &self.region)
             .finish()
     }
 }
@@ -97,19 +103,34 @@ impl FunctionsClient {
         }
         supabase_client_core::keys::warn_if_privileged_on_wasm(api_key, "functions");
 
+        // supabase-js parity (`fetchWithAuth`): a global `apikey` or
+        // `Authorization` header of the shared transport is sent instead of
+        // the API-key defaults (and a global `Authorization` also wins over
+        // the session token, see `invoke`).
+        let (global_apikey, global_authorization) = http.as_ref().map_or((false, false), |h| {
+            let globals = h.default_headers();
+            (
+                globals.contains_key("apikey"),
+                globals.contains_key(AUTHORIZATION),
+            )
+        });
         let mut default_headers = HeaderMap::new();
-        default_headers.insert(
-            "apikey",
-            sensitive_header(api_key).map_err(|e| {
-                FunctionsError::InvalidConfig(format!("Invalid API key header: {}", e))
-            })?,
-        );
-        default_headers.insert(
-            AUTHORIZATION,
-            bearer_header(api_key).map_err(|e| {
-                FunctionsError::InvalidConfig(format!("Invalid auth header: {}", e))
-            })?,
-        );
+        if !global_apikey {
+            default_headers.insert(
+                "apikey",
+                sensitive_header(api_key).map_err(|e| {
+                    FunctionsError::InvalidConfig(format!("Invalid API key header: {}", e))
+                })?,
+            );
+        }
+        if !global_authorization {
+            default_headers.insert(
+                AUTHORIZATION,
+                bearer_header(api_key).map_err(|e| {
+                    FunctionsError::InvalidConfig(format!("Invalid auth header: {}", e))
+                })?,
+            );
+        }
 
         // Standalone: the crate family's defaults (same-origin redirects only,
         // so the `apikey` header is never sent to another origin, and a
@@ -126,12 +147,19 @@ impl FunctionsClient {
             api_key: api_key.to_string(),
             auth_override: AccessToken::new(),
             session_token: None,
+            global_authorization,
             max_response_bytes: None,
             timeout: None,
+            region: None,
         })
     }
 
     /// Follow a shared session token (see `SupabaseClient::access_token_handle`).
+    ///
+    /// While the slot holds a user JWT, invocations use it as the bearer
+    /// token, unless [`set_auth`](Self::set_auth) or a per-invocation
+    /// authorization overrides it, or the shared transport carries a global
+    /// `Authorization` header, which wins as in supabase-js.
     pub fn with_session_token(mut self, token: AccessToken) -> Self {
         self.session_token = Some(token);
         self
@@ -152,6 +180,18 @@ impl FunctionsClient {
     /// aborted through an `AbortController`.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
+        self
+    }
+
+    /// Set a default deployment region for every invocation made by this
+    /// client (supabase-js `new FunctionsClient(url, { region })`).
+    ///
+    /// A region set per call with [`InvokeOptions::region`] takes precedence
+    /// over this default. [`FunctionRegion::Any`] (whether set here or per
+    /// call) sends neither the `x-region` header nor the
+    /// `forceFunctionRegion` query parameter.
+    pub fn with_region(mut self, region: FunctionRegion) -> Self {
+        self.region = Some(region);
         self
     }
 
@@ -297,9 +337,9 @@ impl FunctionsClient {
         // headers (apikey, Authorization) for names not set here.
         let mut headers = HeaderMap::new();
 
-        // Region: `any` sends neither the header nor the query parameter
-        // (functions-js).
-        if let Some(ref region) = options.region {
+        // Region: per-call first, then the client default. `any` sends
+        // neither the header nor the query parameter (functions-js).
+        if let Some(region) = options.region.as_ref().or(self.region.as_ref()) {
             let region = region.to_string();
             if region != "any" {
                 headers.insert(
@@ -329,7 +369,10 @@ impl FunctionsClient {
         }
 
         // Authorization: per-request first, then client-level set_auth,
-        // then the shared session token, then default (from reqwest default headers)
+        // then a global `Authorization` header, then the shared session
+        // token, then the API key (the last two from the default headers).
+        // A global `Authorization` winning over the session token matches
+        // supabase-js (`fetchWithAuth` only adds one when none is set).
         if let Some(ref auth) = options.authorization {
             headers.insert(
                 AUTHORIZATION,
@@ -337,11 +380,13 @@ impl FunctionsClient {
                     FunctionsError::InvalidConfig(format!("Invalid authorization header: {}", e))
                 })?,
             );
-        } else if let Some(token) = self
-            .auth_override
-            .get()
-            .or_else(|| self.session_token.as_ref().and_then(|t| t.get()))
-        {
+        } else if let Some(token) = self.auth_override.get().or_else(|| {
+            if self.global_authorization {
+                None
+            } else {
+                self.session_token.as_ref().and_then(|t| t.get())
+            }
+        }) {
             headers.insert(
                 AUTHORIZATION,
                 bearer_header(&token).map_err(|e| {
@@ -951,6 +996,55 @@ mod tests {
         );
     }
 
+    /// supabase-js parity: a global `Authorization` / `apikey` header on the
+    /// shared transport wins over the API-key defaults and the session
+    /// token; `set_auth` and a per-invocation authorization still win.
+    #[tokio::test]
+    async fn global_authorization_wins_over_session_token() {
+        let s = catch_all().await;
+        let shared = supabase_client_core::SupabaseClient::builder(s.uri(), "anon")
+            .header("Authorization", "Bearer third-party-jwt")
+            .header("apikey", "global-key")
+            .build()
+            .unwrap();
+        let slot = supabase_client_core::AccessToken::new();
+        let f = FunctionsClient::with_http_client(&s.uri(), "anon", shared.http().clone())
+            .unwrap()
+            .with_session_token(slot.clone());
+        f.invoke("a", InvokeOptions::new()).await.unwrap();
+        slot.set("session-jwt");
+        f.invoke("a", InvokeOptions::new()).await.unwrap();
+        f.invoke(
+            "a",
+            InvokeOptions::new().authorization("Bearer per-request"),
+        )
+        .await
+        .unwrap();
+        f.set_auth("explicit");
+        f.invoke("a", InvokeOptions::new()).await.unwrap();
+        let reqs = s.received_requests().await.unwrap();
+        let all = |r: &wiremock::Request, name: &str| -> Vec<String> {
+            r.headers
+                .get_all(name)
+                .iter()
+                .map(|v| v.to_str().unwrap().to_owned())
+                .collect()
+        };
+        let auth: Vec<Vec<String>> = reqs.iter().map(|r| all(r, "authorization")).collect();
+        assert_eq!(
+            auth,
+            vec![
+                vec!["Bearer third-party-jwt"],
+                vec!["Bearer third-party-jwt"],
+                vec!["Bearer per-request"],
+                vec!["Bearer explicit"],
+            ]
+        );
+        for r in &reqs {
+            assert_eq!(all(r, "apikey"), ["global-key"]);
+        }
+    }
+
     #[tokio::test]
     async fn response_size_cap() {
         let server = MockServer::start().await;
@@ -1108,6 +1202,59 @@ mod tests {
             assert!(r.headers.get("x-region").is_none());
             assert!(r.url.query().is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn client_default_region_is_applied() {
+        let s = catch_all().await;
+        let f = mock_client(&s).with_region(FunctionRegion::ApSoutheast1);
+        f.invoke("r", InvokeOptions::new()).await.unwrap();
+        let reqs = s.received_requests().await.unwrap();
+        assert_eq!(reqs[0].headers.get("x-region").unwrap(), "ap-southeast-1");
+        assert_eq!(
+            reqs[0].url.query(),
+            Some("forceFunctionRegion=ap-southeast-1")
+        );
+    }
+
+    #[tokio::test]
+    async fn per_call_region_overrides_client_default() {
+        let s = catch_all().await;
+        let f = mock_client(&s).with_region(FunctionRegion::UsEast1);
+        f.invoke("r", InvokeOptions::new().region(FunctionRegion::EuWest2))
+            .await
+            .unwrap();
+        // A per-call `Any` also overrides the default: nothing is sent.
+        f.invoke("r", InvokeOptions::new().region(FunctionRegion::Any))
+            .await
+            .unwrap();
+        let reqs = s.received_requests().await.unwrap();
+        assert_eq!(reqs[0].headers.get("x-region").unwrap(), "eu-west-2");
+        assert_eq!(reqs[0].url.query(), Some("forceFunctionRegion=eu-west-2"));
+        assert!(reqs[1].headers.get("x-region").is_none());
+        assert!(reqs[1].url.query().is_none());
+    }
+
+    #[tokio::test]
+    async fn client_default_region_any_sends_nothing() {
+        let s = catch_all().await;
+        let f = mock_client(&s).with_region(FunctionRegion::Any);
+        f.invoke("r", InvokeOptions::new()).await.unwrap();
+        let reqs = s.received_requests().await.unwrap();
+        assert!(reqs[0].headers.get("x-region").is_none());
+        assert!(reqs[0].url.query().is_none());
+    }
+
+    #[tokio::test]
+    async fn no_region_sends_nothing() {
+        let s = catch_all().await;
+        mock_client(&s)
+            .invoke("r", InvokeOptions::new())
+            .await
+            .unwrap();
+        let reqs = s.received_requests().await.unwrap();
+        assert!(reqs[0].headers.get("x-region").is_none());
+        assert!(reqs[0].url.query().is_none());
     }
 
     #[tokio::test]
@@ -1286,6 +1433,195 @@ mod tests {
             .invoke("slow", InvokeOptions::new().timeout(Duration::from_secs(5)))
             .await
             .unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+
+    // ─── Streams that break mid-way ──────────────────────────
+
+    /// One-shot HTTP/1.1 server: reads the request, writes `response` and
+    /// closes the connection, whatever the response promised.
+    async fn raw_server(response: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Read the head and the body it announces, so closing the socket
+            // is a clean FIN (unread data would turn it into a reset).
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            let head_end = loop {
+                let n = sock.read(&mut buf).await.unwrap();
+                assert!(n > 0, "client hung up before sending a request");
+                req.extend_from_slice(&buf[..n]);
+                if let Some(i) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break i + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&req[..head_end]).to_ascii_lowercase();
+            let body_len = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .map(|v| v.trim().parse::<usize>().unwrap())
+                .unwrap_or(0);
+            while req.len() < head_end + body_len {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+            sock.write_all(&response).await.unwrap();
+            sock.flush().await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+        format!("http://{addr}")
+    }
+
+    /// A chunked `text/event-stream` response whose body is cut off after
+    /// `chunks` (no terminating zero-length chunk).
+    fn truncated_chunked_sse(chunks: &[&str]) -> Vec<u8> {
+        let mut out = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                        transfer-encoding: chunked\r\nconnection: close\r\n\r\n"
+            .to_vec();
+        for c in chunks {
+            out.extend_from_slice(format!("{:x}\r\n{}\r\n", c.len(), c).as_bytes());
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn sse_stream_that_breaks_after_an_event_yields_it_then_the_error_then_ends() {
+        use futures_util::StreamExt;
+        let url = raw_server(truncated_chunked_sse(&["data: one\n\n"])).await;
+        let mut events = FunctionsClient::new(&url, "k")
+            .unwrap()
+            .invoke_sse("events", InvokeOptions::new())
+            .await
+            .unwrap();
+        assert_eq!(events.next().await.unwrap().unwrap().data, "one");
+        let err = events.next().await.unwrap().unwrap_err();
+        assert!(matches!(err, FunctionsError::Http(_)), "{err:?}");
+        assert!(events.next().await.is_none());
+        assert!(events.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn sse_disconnect_mid_event_drops_the_partial_event() {
+        use futures_util::StreamExt;
+        // Cut off in the middle of the second event's data line.
+        let url = raw_server(truncated_chunked_sse(&[
+            "data: one\n\nid: 2\nda",
+            "ta: par",
+        ]))
+        .await;
+        let mut events = FunctionsClient::new(&url, "k")
+            .unwrap()
+            .invoke_sse("events", InvokeOptions::new())
+            .await
+            .unwrap();
+        let first = events.next().await.unwrap().unwrap();
+        assert_eq!((first.data.as_str(), first.id.as_deref()), ("one", None));
+        assert!(matches!(
+            events.next().await,
+            Some(Err(FunctionsError::Http(_)))
+        ));
+        assert!(events.next().await.is_none());
+
+        // A clean end of body mid-event: the partial event is dropped
+        // (WHATWG), without an error.
+        let body = "data: one\n\ndata: partial";
+        let url = raw_server(
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .into_bytes(),
+        )
+        .await;
+        let events: Vec<_> = FunctionsClient::new(&url, "k")
+            .unwrap()
+            .invoke_sse("events", InvokeOptions::new())
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].as_ref().unwrap().data, "one");
+    }
+
+    #[tokio::test]
+    async fn byte_stream_that_breaks_yields_the_data_then_one_error_then_ends() {
+        use futures_util::StreamExt;
+        let url = raw_server(truncated_chunked_sse(&["hello ", "world"])).await;
+        let mut stream = FunctionsClient::new(&url, "k")
+            .unwrap()
+            .invoke_stream("dl", InvokeOptions::new())
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        let err = loop {
+            match stream.next().await {
+                Some(Ok(chunk)) => got.extend_from_slice(&chunk),
+                Some(Err(e)) => break e,
+                None => panic!("stream ended without an error"),
+            }
+        };
+        assert_eq!(got, b"hello world");
+        assert!(matches!(err, FunctionsError::Http(_)), "{err:?}");
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn relay_error_header_wins_over_a_success_status() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/functions/v1/relayed"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-relay-error", "true")
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_json(serde_json::json!({"message": "worker failed"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/functions/v1/not-relayed"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-relay-error", "false")
+                    .set_body_string("ok"),
+            )
+            .mount(&server)
+            .await;
+        let f = mock_client(&server);
+        let check = |err: FunctionsError| match err {
+            FunctionsError::RelayError {
+                status,
+                message,
+                context,
+            } => {
+                assert_eq!(status, 200);
+                assert_eq!(message, "worker failed");
+                assert_eq!(context.header("x-relay-error"), Some("true"));
+            }
+            other => panic!("expected RelayError, got {other:?}"),
+        };
+        check(f.invoke("relayed", InvokeOptions::new()).await.unwrap_err());
+        check(
+            f.invoke_stream("relayed", InvokeOptions::new())
+                .await
+                .unwrap_err(),
+        );
+        check(
+            f.invoke_sse("relayed", InvokeOptions::new())
+                .await
+                .unwrap_err(),
+        );
+        // Anything but "true" is not a relay error.
+        let resp = f.invoke("not-relayed", InvokeOptions::new()).await.unwrap();
         assert_eq!(resp.status(), 200);
     }
 }

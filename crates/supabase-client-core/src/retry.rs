@@ -2,8 +2,8 @@
 //!
 //! [`RetryConfig`] is set on a [`SupabaseClient`](crate::SupabaseClient)
 //! through [`ClientBuilder::retry`](crate::ClientBuilder::retry) and applied by
-//! [`send_with_retry`], which the PostgREST query builder uses for `GET` and
-//! `HEAD` requests. Other services send each request once.
+//! [`send_with_retry`], which the PostgREST query builder uses for `GET`,
+//! `HEAD` and `OPTIONS` requests. Other services send each request once.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -15,23 +15,44 @@ use crate::platform;
 
 /// How transient failures of idempotent requests are retried.
 ///
-/// Only `GET` and `HEAD` requests are retried, and only on a `503`
-/// (service unavailable) or `520` (origin error) response or on a connect /
-/// timeout error. A `Retry-After` header given in seconds is honoured (capped
-/// at `max_delay`); otherwise the delay grows exponentially from `base_delay`
-/// with jitter, up to `max_delay`.
+/// The policy follows supabase-js (`postgrest-js` `fetchWithRetry`):
 ///
-/// The default is 3 retries from a 500 ms base delay, capped at 10 s. Build
-/// a config with `..RetryConfig::default()` or the setters.
+/// - only `GET`, `HEAD` and `OPTIONS` requests are retried;
+/// - only on a `503` (service unavailable) or `520` (origin error) response,
+///   or on a transport error raised while sending the request (connection
+///   refused or reset, DNS failure, ...);
+/// - up to 3 retries by default, the delay before retry `n` (0-based) being
+///   `base_delay * 2^n` capped at `max_delay` (defaults 1 s and 30 s, i.e.
+///   1 s, 2 s, 4 s, ...);
+/// - a `Retry-After` header given in whole seconds replaces the computed
+///   delay (an HTTP-date value is ignored and the backoff is used);
+/// - every retried attempt carries an `X-Retry-Count: <n>` header, `n`
+///   being 1 on the first retry; the first attempt has no such header.
+///
+/// Known differences from supabase-js, all deliberate:
+///
+/// - **Jitter.** The computed backoff uses "equal jitter": the delay is
+///   drawn uniformly from the upper half of `[0, base_delay * 2^n]`, so
+///   clients that failed together do not retry in lock-step. supabase-js
+///   waits exactly `base_delay * 2^n`.
+/// - **`Retry-After` cap.** A `Retry-After` delay is capped at `max_delay`
+///   as a safety bound against a server asking for a very long wait;
+///   supabase-js honours it uncapped.
+/// - **Timeouts are not retried.** A request that hits the client's
+///   configured timeout (or connect timeout) is returned as is: the timeout
+///   is the analogue of an aborted signal, which supabase-js does not retry
+///   either, and retrying it would multiply the caller's wait.
+///
+/// Build a config with `..RetryConfig::default()` or the setters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetryConfig {
     /// Retries after the first attempt (default 3). `0` disables retrying.
     pub max_retries: u32,
     /// Delay before the first retry; doubles on each further retry
-    /// (default 500 ms).
+    /// (default 1 s, as in supabase-js).
     pub base_delay: Duration,
     /// Upper bound for a single delay, including one from `Retry-After`
-    /// (default 10 s).
+    /// (default 30 s, as in supabase-js).
     pub max_delay: Duration,
     /// Master switch (default `true`). `false` sends every request once.
     pub enabled: bool,
@@ -41,8 +62,8 @@ impl Default for RetryConfig {
     fn default() -> Self {
         Self {
             max_retries: 3,
-            base_delay: Duration::from_millis(500),
-            max_delay: Duration::from_secs(10),
+            base_delay: Duration::from_secs(1),
+            max_delay: Duration::from_secs(30),
             enabled: true,
         }
     }
@@ -120,23 +141,36 @@ pub fn is_retryable_status(status: StatusCode) -> bool {
     status == StatusCode::SERVICE_UNAVAILABLE || status.as_u16() == 520
 }
 
-/// Whether a transport error is one the policy retries: a timeout, or (on
-/// native targets) a failure to connect.
+/// Whether a transport error is one the policy retries: a failure to
+/// connect or another error raised while sending the request, but not a
+/// timeout (see [`RetryConfig`]), nor a body, decode, redirect or builder
+/// error.
 pub fn is_retryable_error(err: &reqwest::Error) -> bool {
+    // reqwest reports a timeout as a request error too: exclude it first.
+    if err.is_timeout() {
+        return false;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     let connect = err.is_connect();
     #[cfg(target_arch = "wasm32")]
     let connect = false;
-    err.is_timeout() || connect
+    connect || err.is_request()
 }
 
-/// Whether `method` is one the policy retries (`GET` and `HEAD` only).
+/// Whether `method` is one the policy retries (`GET`, `HEAD` and `OPTIONS`).
 pub fn is_retryable_method(method: &reqwest::Method) -> bool {
-    *method == reqwest::Method::GET || *method == reqwest::Method::HEAD
+    *method == reqwest::Method::GET
+        || *method == reqwest::Method::HEAD
+        || *method == reqwest::Method::OPTIONS
 }
+
+/// Header sent on every retried attempt with the retry number (1 for the
+/// first retry), as supabase-js does.
+const X_RETRY_COUNT: &str = "x-retry-count";
 
 /// `Retry-After` in whole seconds, if the response carries one. An HTTP-date
-/// value is not parsed (the backoff schedule is used instead).
+/// value is not parsed (the backoff schedule is used instead). The caller
+/// caps the value at [`RetryConfig::max_delay`].
 pub fn retry_after(response: &reqwest::Response) -> Option<Duration> {
     response
         .headers()
@@ -149,8 +183,10 @@ pub fn retry_after(response: &reqwest::Response) -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
-/// Send `request`, retrying it according to `config` when it is a `GET` or
-/// `HEAD` request that fails with a retryable status or transport error.
+/// Send `request`, retrying it according to `config` when it is a `GET`,
+/// `HEAD` or `OPTIONS` request that fails with a retryable status or
+/// transport error. Each retried attempt carries an
+/// `X-Retry-Count` header.
 ///
 /// Requests with another method, or whose body cannot be cloned, are sent
 /// once. Delays use [`platform::sleep`], so this works on wasm32 too.
@@ -199,6 +235,10 @@ pub async fn send_with_retry(
         drop(result);
         platform::sleep(delay).await;
         request = next;
+        request.headers_mut().insert(
+            reqwest::header::HeaderName::from_static(X_RETRY_COUNT),
+            reqwest::header::HeaderValue::from(attempt),
+        );
     }
 }
 
@@ -233,8 +273,8 @@ mod tests {
     fn default_policy() {
         let c = RetryConfig::default();
         assert_eq!(c.max_retries, 3);
-        assert_eq!(c.base_delay, Duration::from_millis(500));
-        assert_eq!(c.max_delay, Duration::from_secs(10));
+        assert_eq!(c.base_delay, Duration::from_secs(1));
+        assert_eq!(c.max_delay, Duration::from_secs(30));
         assert!(c.enabled);
         assert!(c.is_active());
         assert!(!RetryConfig::disabled().is_active());
@@ -270,6 +310,27 @@ mod tests {
     }
 
     #[test]
+    fn backoff_never_panics_for_any_attempt_or_extreme_delays() {
+        let c = RetryConfig::new()
+            .base_delay(Duration::from_millis(1))
+            .max_delay(Duration::from_secs(30));
+        for attempt in [30, 31, 32, 33, 63, 64, 65, 1000, u32::MAX] {
+            assert!(c.backoff(attempt) <= Duration::from_secs(30), "{attempt}");
+        }
+        // base_delay * 2^31 overflows Duration: capped, not a panic.
+        let huge = RetryConfig::new()
+            .base_delay(Duration::MAX)
+            .max_delay(Duration::MAX);
+        for attempt in [0, 1, 31, 32, u32::MAX] {
+            let _ = huge.backoff(attempt);
+        }
+        let zero = RetryConfig::new()
+            .base_delay(Duration::ZERO)
+            .max_delay(Duration::ZERO);
+        assert_eq!(zero.backoff(u32::MAX), Duration::ZERO);
+    }
+
+    #[test]
     fn jitter_is_a_fraction() {
         for _ in 0..1000 {
             let j = jitter_fraction();
@@ -287,6 +348,8 @@ mod tests {
         assert!(!is_retryable_status(StatusCode::OK));
         assert!(is_retryable_method(&reqwest::Method::GET));
         assert!(is_retryable_method(&reqwest::Method::HEAD));
+        assert!(is_retryable_method(&reqwest::Method::OPTIONS));
+        assert!(!is_retryable_method(&reqwest::Method::PUT));
         assert!(!is_retryable_method(&reqwest::Method::POST));
         assert!(!is_retryable_method(&reqwest::Method::PATCH));
         assert!(!is_retryable_method(&reqwest::Method::DELETE));
@@ -344,6 +407,231 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status().as_u16(), 503);
             assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+
+        fn fast() -> RetryConfig {
+            RetryConfig::new()
+                .base_delay(Duration::from_millis(2))
+                .max_delay(Duration::from_millis(10))
+        }
+
+        async fn always_503() -> MockServer {
+            let server = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(503))
+                .mount(&server)
+                .await;
+            server
+        }
+
+        #[tokio::test]
+        async fn options_is_retried() {
+            let server = always_503().await;
+            let http = HttpClient::new(reqwest::Client::new());
+            let resp = send_with_retry(
+                http.request(reqwest::Method::OPTIONS, server.uri()),
+                &fast(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status().as_u16(), 503);
+            // 1 attempt + 3 retries.
+            assert_eq!(server.received_requests().await.unwrap().len(), 4);
+        }
+
+        #[tokio::test]
+        async fn post_is_never_retried() {
+            let server = always_503().await;
+            let http = HttpClient::new(reqwest::Client::new());
+            let resp = send_with_retry(http.post(server.uri()).body("x"), &fast())
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 503);
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn put_patch_delete_are_never_retried() {
+            for m in [
+                reqwest::Method::PUT,
+                reqwest::Method::PATCH,
+                reqwest::Method::DELETE,
+            ] {
+                let server = always_503().await;
+                let http = HttpClient::new(reqwest::Client::new());
+                let resp =
+                    send_with_retry(http.request(m.clone(), server.uri()).body("x"), &fast())
+                        .await
+                        .unwrap();
+                assert_eq!(resp.status().as_u16(), 503, "{m}");
+                let reqs = server.received_requests().await.unwrap();
+                assert_eq!(reqs.len(), 1, "{m}");
+                assert!(reqs[0].headers.get("x-retry-count").is_none(), "{m}");
+            }
+        }
+
+        #[tokio::test]
+        async fn retries_carry_x_retry_count() {
+            let server = always_503().await;
+            let http = HttpClient::new(reqwest::Client::new());
+            send_with_retry(http.get(server.uri()), &fast())
+                .await
+                .unwrap();
+            let counts: Vec<Option<String>> = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    r.headers
+                        .get("x-retry-count")
+                        .map(|v| v.to_str().unwrap().to_owned())
+                })
+                .collect();
+            assert_eq!(
+                counts,
+                vec![
+                    None,
+                    Some("1".to_owned()),
+                    Some("2".to_owned()),
+                    Some("3".to_owned()),
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn timeout_is_not_retried() {
+            let server = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(500)))
+                .mount(&server)
+                .await;
+            let http = HttpClient::new(
+                reqwest::Client::builder()
+                    .timeout(Duration::from_millis(50))
+                    .build()
+                    .unwrap(),
+            );
+            let err = send_with_retry(http.get(server.uri()), &fast())
+                .await
+                .unwrap_err();
+            assert!(err.is_timeout(), "{err}");
+            assert!(!is_retryable_error(&err));
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn connect_refused_is_retried() {
+            // Bind then drop a listener: its port now refuses connections.
+            let port = {
+                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                l.local_addr().unwrap().port()
+            };
+            let url = format!("http://127.0.0.1:{port}/");
+            let http = HttpClient::new(reqwest::Client::new());
+            let config = RetryConfig::new()
+                .max_retries(2)
+                .base_delay(Duration::from_millis(40))
+                .max_delay(Duration::from_millis(200));
+            let started = std::time::Instant::now();
+            let err = send_with_retry(http.get(&url), &config).await.unwrap_err();
+            let elapsed = started.elapsed();
+            assert!(err.is_connect(), "{err}");
+            assert!(is_retryable_error(&err), "{err}");
+            // Two retries slept at least 20 ms + 40 ms (equal jitter keeps at
+            // least half of 40 ms and 80 ms); without retrying the refusal
+            // comes back at once.
+            assert!(elapsed >= Duration::from_millis(60), "{elapsed:?}");
+        }
+
+        #[tokio::test]
+        async fn dropped_connection_is_retried_and_counted() {
+            // A server that accepts and closes every connection without
+            // answering: a request error that is neither connect nor timeout.
+            use std::sync::atomic::AtomicUsize;
+            use std::sync::Arc;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let counter = accepted.clone();
+            // Detached: it ends with the test process.
+            std::thread::spawn(move || {
+                for sock in listener.incoming() {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    drop(sock);
+                }
+            });
+            let http = HttpClient::new(reqwest::Client::new());
+            let err = send_with_retry(http.get(format!("http://{addr}/")), &fast())
+                .await
+                .unwrap_err();
+            assert!(err.is_request() && !err.is_timeout(), "{err}");
+            assert_eq!(accepted.load(Ordering::SeqCst), 4);
+        }
+
+        /// A 503 carrying the given raw `Retry-After` header value.
+        async fn resp_with_retry_after(value: &str) -> (MockServer, reqwest::Response) {
+            let server = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(503).insert_header("retry-after", value))
+                .mount(&server)
+                .await;
+            let http = HttpClient::new(reqwest::Client::new());
+            let resp = http.get(server.uri()).send().await.unwrap();
+            (server, resp)
+        }
+
+        #[tokio::test]
+        async fn malformed_retry_after_falls_back_to_backoff() {
+            let c = RetryConfig::new()
+                .base_delay(Duration::from_millis(10))
+                .max_delay(Duration::from_secs(5));
+            // Negative, fractional, empty, blank, exponent, overflowing u64:
+            // none is a valid delta-seconds value.
+            for raw in ["-1", "1.5", "", "   ", "1e3", "18446744073709551616"] {
+                let (_server, resp) = resp_with_retry_after(raw).await;
+                assert_eq!(retry_after(&resp), None, "Retry-After {raw:?}");
+                let d = c.delay_for(&resp, 0);
+                assert!(d <= Duration::from_millis(10), "Retry-After {raw:?}: {d:?}");
+            }
+            // Surrounding whitespace is tolerated, and so (leniently, via
+            // u64::from_str) is a leading `+`.
+            let (_server, resp) = resp_with_retry_after(" 3 ").await;
+            assert_eq!(retry_after(&resp), Some(Duration::from_secs(3)));
+            let (_server, resp) = resp_with_retry_after("+2").await;
+            assert_eq!(retry_after(&resp), Some(Duration::from_secs(2)));
+        }
+
+        #[tokio::test]
+        async fn huge_retry_after_is_capped_without_overflow() {
+            let (_server, resp) = resp_with_retry_after("18446744073709551615").await;
+            assert_eq!(retry_after(&resp), Some(Duration::from_secs(u64::MAX)));
+            let c = RetryConfig::new().max_delay(Duration::from_millis(250));
+            assert_eq!(c.delay_for(&resp, 0), Duration::from_millis(250));
+            assert_eq!(c.delay_for(&resp, u32::MAX), Duration::from_millis(250));
+        }
+
+        #[tokio::test]
+        async fn retry_after_zero_retries_immediately_but_is_bounded() {
+            let server = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(503).insert_header("retry-after", "0"))
+                .mount(&server)
+                .await;
+            let http = HttpClient::new(reqwest::Client::new());
+            // A large base delay proves Retry-After: 0 is honoured (no
+            // backoff sleep) while max_retries still bounds the attempts.
+            let config = RetryConfig::new()
+                .max_retries(5)
+                .base_delay(Duration::from_secs(10))
+                .max_delay(Duration::from_secs(30));
+            let started = std::time::Instant::now();
+            let resp = send_with_retry(http.get(server.uri()), &config)
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 503);
+            assert_eq!(server.received_requests().await.unwrap().len(), 6);
+            assert!(started.elapsed() < Duration::from_secs(5));
         }
     }
 }

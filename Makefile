@@ -1,6 +1,7 @@
 .PHONY: test coverage coverage-html coverage-lcov coverage-summary clean-coverage \
        wasm wasm-web wasm-node clean-wasm wasm-test wasm-test-only \
-       ci-offline fmt-check clippy clippy-wasm test-offline docs coverage-ci deny audit \
+       ci-offline fmt-check clippy clippy-wasm test-offline test-offline-integration docs \
+       coverage-ci deny audit \
        live live-build live-test live-auth live-functions live-realtime live-storage \
        live-query live-sdk
 
@@ -15,12 +16,15 @@ test:
 	cargo test --workspace
 
 # lcov for CI: offline tests only (unit + wiremock; no Supabase stack).
-# derive_table is not listed: the derive crate is excluded from coverage.
+# derive_table and derive_ui are not listed: the derive crate is excluded
+# from coverage. Fails when line coverage drops below COV_FAIL_UNDER_LINES.
+COV_FAIL_UNDER_LINES = 90
 coverage-ci:
 	@mkdir -p coverage
 	cargo llvm-cov $(COV_FLAGS) --all-features --locked \
 		--lib --test session_token --test security_regressions \
-		--test wiremock_tests --test protocol_regressions \
+		--test wiremock_tests --test protocol_regressions --test offline \
+		--fail-under-lines $(COV_FAIL_UNDER_LINES) \
 		--lcov --output-path coverage/lcov.info
 
 # Print a per-file coverage summary table to stdout
@@ -74,7 +78,8 @@ clean-wasm:
 
 # Offline integration tests: wiremock / in-process servers, no Supabase stack.
 OFFLINE_TESTS = --test session_token --test security_regressions \
-	--test wiremock_tests --test protocol_regressions --test derive_table
+	--test wiremock_tests --test protocol_regressions --test derive_table \
+	--test offline --test derive_ui
 
 # Everything the offline CI jobs check (fmt, clippy, clippy wasm32, tests, docs).
 ci-offline: fmt-check clippy clippy-wasm test-offline docs
@@ -93,8 +98,13 @@ clippy-wasm:
 
 test-offline:
 	cargo test --workspace --all-features --locked --lib
-	cargo test --workspace --all-features --locked $(OFFLINE_TESTS)
+	$(MAKE) test-offline-integration
 	cargo test --workspace --all-features --locked --doc
+
+# The offline integration test binaries only (CI's "Offline integration
+# tests" step runs this, so OFFLINE_TESTS is the single list).
+test-offline-integration:
+	cargo test --workspace --all-features --locked $(OFFLINE_TESTS)
 
 docs:
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features --locked

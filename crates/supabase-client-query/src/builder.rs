@@ -36,6 +36,9 @@ impl QueryBuilder {
     /// <access_token>` (with `apikey: <api key>`) so PostgREST applies row
     /// level security for that user instead of the `anon` role.
     ///
+    /// A global `Authorization` header set with `ClientBuilder::header`
+    /// takes precedence over the access token, as in supabase-js.
+    ///
     /// Ignored by the direct-SQL backend.
     pub fn access_token(mut self, access_token: &str) -> Self {
         self.backend.set_access_token(Some(access_token.into()));

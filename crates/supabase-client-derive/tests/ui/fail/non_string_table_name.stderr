@@ -1,0 +1,5 @@
+error: expected string literal
+ --> tests/ui/fail/non_string_table_name.rs:4:16
+  |
+4 | #[table(name = 5)]
+  |                ^

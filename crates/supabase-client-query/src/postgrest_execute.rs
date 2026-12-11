@@ -1,4 +1,4 @@
-use reqwest::header::{HeaderMap, HeaderValue};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::de::DeserializeOwned;
 use serde_json::Value as JsonValue;
 
@@ -14,23 +14,33 @@ pub(crate) fn header_value(name: &str, value: &str) -> Result<HeaderValue, Supab
         .map_err(|e| SupabaseError::Config(format!("Invalid {} header value: {}", name, e)))
 }
 
-/// Add the `apikey` and `Authorization` headers.
+/// Add the `apikey` and `Authorization` headers, following supabase-js
+/// (`fetchWithAuth`): each is set only when the client's global headers
+/// (`globals`, the transport's default headers) do not already carry it.
 ///
-/// `apikey` is always the project API key. `Authorization` carries the
-/// signed-in user's access token when one is set, so PostgREST evaluates RLS
-/// policies as that user; otherwise it falls back to the API key (the `anon`
-/// or `service_role` role).
+/// - `apikey` is the project API key unless a global `apikey` is set.
+/// - A global `Authorization` (set with `ClientBuilder::header`, e.g. a
+///   third-party auth JWT) is sent as is and wins over both the API-key
+///   fallback and a signed-in user's access token, as in supabase-js.
+/// - Otherwise `Authorization` carries the user's access token when one is
+///   set, so PostgREST evaluates RLS policies as that user, else the API key
+///   (the `anon` or `service_role` role).
 pub(crate) fn apply_auth_headers(
     headers: &mut HeaderMap,
+    globals: &HeaderMap,
     api_key: &str,
     access_token: Option<&str>,
 ) -> Result<(), SupabaseError> {
-    headers.insert("apikey", sensitive_header_value("apikey", api_key)?);
-    let bearer = access_token.unwrap_or(api_key);
-    headers.insert(
-        "Authorization",
-        sensitive_header_value("Authorization", &format!("Bearer {}", bearer))?,
-    );
+    if !globals.contains_key("apikey") {
+        headers.insert("apikey", sensitive_header_value("apikey", api_key)?);
+    }
+    if !globals.contains_key(AUTHORIZATION) {
+        let bearer = access_token.unwrap_or(api_key);
+        headers.insert(
+            AUTHORIZATION,
+            sensitive_header_value("Authorization", &format!("Bearer {}", bearer))?,
+        );
+    }
     Ok(())
 }
 
@@ -63,13 +73,14 @@ fn truncate_body(body: &str) -> String {
 /// (including RPC calls, which are POST).
 fn apply_standard_headers(
     headers: &mut HeaderMap,
+    globals: &HeaderMap,
     method: &reqwest::Method,
     api_key: &str,
     access_token: Option<&str>,
     schema: &str,
     parts: &SqlParts,
 ) -> Result<(), SupabaseError> {
-    apply_auth_headers(headers, api_key, access_token)?;
+    apply_auth_headers(headers, globals, api_key, access_token)?;
 
     // Set Accept-Profile / Content-Profile for schema if not already set
     if parts.schema_override.is_none() && schema != "public" {
@@ -110,6 +121,9 @@ pub async fn execute_rest<T: DeserializeOwned + Send>(
 ///
 /// `access_token`, when set, is sent as `Authorization: Bearer <token>`
 /// (with `apikey: <api_key>`), so the request runs as the signed-in user.
+/// A global `apikey` or `Authorization` header on `http` (see
+/// `ClientBuilder::header`) is sent instead of the corresponding value, as
+/// in supabase-js.
 ///
 /// `GET` and `HEAD` requests are retried according to the transport's
 /// [`RetryConfig`](supabase_client_core::RetryConfig) unless the query opted
@@ -132,9 +146,15 @@ pub async fn execute_rest_with_token<T: DeserializeOwned + Send>(
     parts: &SqlParts,
 ) -> SupabaseResponse<T> {
     // Add standard auth + schema headers
-    if let Err(e) =
-        apply_standard_headers(&mut headers, &method, api_key, access_token, schema, parts)
-    {
+    if let Err(e) = apply_standard_headers(
+        &mut headers,
+        http.default_headers(),
+        &method,
+        api_key,
+        access_token,
+        schema,
+        parts,
+    ) {
         return SupabaseResponse::error(e);
     }
 

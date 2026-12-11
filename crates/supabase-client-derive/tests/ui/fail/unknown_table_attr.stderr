@@ -1,0 +1,5 @@
+error: expected `name`, `schema`, or `rename_all`
+ --> tests/ui/fail/unknown_table_attr.rs:4:9
+  |
+4 | #[table(nmae = "cities")]
+  |         ^^^^

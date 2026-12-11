@@ -103,6 +103,116 @@ impl fmt::Debug for VerifyOtpParams {
     }
 }
 
+/// Options for [`AuthClient::verify_otp_with_options`](crate::AuthClient::verify_otp_with_options).
+///
+/// Mirrors the `options` of `supabase.auth.verifyOtp({ ..., options: { redirectTo, captchaToken } })`.
+/// `Debug` redacts `captcha_token`.
+#[non_exhaustive]
+#[derive(Clone, Default)]
+pub struct VerifyOtpOptions {
+    /// Where the user is sent after verification (`options.redirectTo`),
+    /// sent as the `redirect_to` query parameter.
+    pub redirect_to: Option<String>,
+    /// The captcha token (`options.captchaToken`), sent as
+    /// `gotrue_meta_security.captcha_token`.
+    pub captcha_token: Option<String>,
+}
+
+impl VerifyOtpOptions {
+    /// Empty options (no redirect, no captcha).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set where the user is sent after verification.
+    pub fn redirect_to(mut self, url: impl Into<String>) -> Self {
+        self.redirect_to = Some(url.into());
+        self
+    }
+
+    /// Set the captcha token.
+    pub fn captcha_token(mut self, token: impl Into<String>) -> Self {
+        self.captcha_token = Some(token.into());
+        self
+    }
+}
+
+impl fmt::Debug for VerifyOtpOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifyOtpOptions")
+            .field("redirect_to", &self.redirect_to)
+            .field("captcha_token", &redact_opt(&self.captcha_token))
+            .finish()
+    }
+}
+
+/// Options for [`AuthClient::reset_password_for_email_with_options`](crate::AuthClient::reset_password_for_email_with_options).
+///
+/// Mirrors the `options` of `supabase.auth.resetPasswordForEmail(email, { redirectTo, captchaToken })`.
+/// `Debug` redacts `captcha_token`.
+#[non_exhaustive]
+#[derive(Clone, Default)]
+pub struct ResetPasswordOptions {
+    /// Where the reset link lands (`options.redirectTo`), sent as the
+    /// `redirect_to` query parameter.
+    pub redirect_to: Option<String>,
+    /// The captcha token (`options.captchaToken`), sent as
+    /// `gotrue_meta_security.captcha_token`.
+    pub captcha_token: Option<String>,
+}
+
+impl ResetPasswordOptions {
+    /// Empty options (no redirect, no captcha).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set where the reset link lands.
+    pub fn redirect_to(mut self, url: impl Into<String>) -> Self {
+        self.redirect_to = Some(url.into());
+        self
+    }
+
+    /// Set the captcha token.
+    pub fn captcha_token(mut self, token: impl Into<String>) -> Self {
+        self.captcha_token = Some(token.into());
+        self
+    }
+}
+
+impl fmt::Debug for ResetPasswordOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResetPasswordOptions")
+            .field("redirect_to", &self.redirect_to)
+            .field("captcha_token", &redact_opt(&self.captcha_token))
+            .finish()
+    }
+}
+
+/// Options for [`AuthClient::update_user_with_options`](crate::AuthClient::update_user_with_options).
+///
+/// Mirrors the `options` of `supabase.auth.updateUser(attributes, { emailRedirectTo })`.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default)]
+pub struct UpdateUserOptions {
+    /// Where the email-change confirmation link lands
+    /// (`options.emailRedirectTo`), sent as the `redirect_to` query parameter.
+    pub email_redirect_to: Option<String>,
+}
+
+impl UpdateUserOptions {
+    /// Empty options (no redirect).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set where the email-change confirmation link lands.
+    pub fn email_redirect_to(mut self, url: impl Into<String>) -> Self {
+        self.email_redirect_to = Some(url.into());
+        self
+    }
+}
+
 /// Parameters for admin user creation.
 ///
 /// Matches `AdminUserAttributes` in Supabase JS `admin.createUser()`.
@@ -1143,6 +1253,26 @@ mod tests {
                 ),
                 &["CAPTCHA-SECRET"],
                 &["SignInAnonymouslyParams"],
+            ),
+            (
+                format!(
+                    "{:?}",
+                    VerifyOtpOptions::new()
+                        .redirect_to("https://app/done")
+                        .captcha_token("CAPTCHA-SECRET")
+                ),
+                &["CAPTCHA-SECRET"],
+                &["VerifyOtpOptions", "https://app/done"],
+            ),
+            (
+                format!(
+                    "{:?}",
+                    ResetPasswordOptions::new()
+                        .redirect_to("https://app/reset")
+                        .captcha_token("CAPTCHA-SECRET")
+                ),
+                &["CAPTCHA-SECRET"],
+                &["ResetPasswordOptions", "https://app/reset"],
             ),
         ];
         for (dbg, secrets, visible) in cases {

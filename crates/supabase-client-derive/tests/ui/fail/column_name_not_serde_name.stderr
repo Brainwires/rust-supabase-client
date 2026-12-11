@@ -1,0 +1,5 @@
+error: column `city_name` does not match the serde name `name` of field `name`; rows are deserialized by column name, so add #[serde(rename = "city_name")] to the field (or a matching #[serde(rename_all = "...")] to the struct)
+ --> tests/ui/fail/column_name_not_serde_name.rs:5:21
+  |
+5 |     #[column(name = "city_name")]
+  |                     ^^^^^^^^^^^

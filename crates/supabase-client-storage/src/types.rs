@@ -831,6 +831,263 @@ pub struct FileInfo {
     pub metadata: Option<serde_json::Value>,
 }
 
+// ─── Bucket lifecycle configuration ──────────────────────────
+
+/// Lifecycle policy stored on a bucket (`{ "rules": [...] }`).
+///
+/// Used by [`get_bucket_lifecycle`](crate::StorageClient::get_bucket_lifecycle),
+/// [`update_bucket_lifecycle`](crate::StorageClient::update_bucket_lifecycle)
+/// and [`delete_bucket_lifecycle`](crate::StorageClient::delete_bucket_lifecycle).
+/// Mirrors storage-js `BucketLifecycleConfiguration`.
+///
+/// Server constraints (the server is authoritative; none are checked
+/// client-side): 1 to 1000 rules, and rule ids must be unique when set.
+///
+/// # Example
+/// ```
+/// use supabase_client_storage::{
+///     BucketLifecycleConfiguration, LifecycleRule, LifecycleRuleStatus,
+///     NoncurrentVersionExpiration,
+/// };
+///
+/// let config = BucketLifecycleConfiguration::new().rule(
+///     LifecycleRule::new(LifecycleRuleStatus::Enabled)
+///         .id("expire-history")
+///         .noncurrent_version_expiration(
+///             NoncurrentVersionExpiration::new(30).newer_noncurrent_versions(2),
+///         ),
+/// );
+/// assert_eq!(config.rules.len(), 1);
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct BucketLifecycleConfiguration {
+    /// The rules. The list sent with
+    /// [`update_bucket_lifecycle`](crate::StorageClient::update_bucket_lifecycle)
+    /// replaces the whole stored policy.
+    #[serde(default)]
+    pub rules: Vec<LifecycleRule>,
+}
+
+impl BucketLifecycleConfiguration {
+    /// An empty configuration. Add rules with [`rule`](Self::rule) or
+    /// [`rules`](Self::rules); the server rejects a policy with no rules.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Append one rule.
+    pub fn rule(mut self, rule: LifecycleRule) -> Self {
+        self.rules.push(rule);
+        self
+    }
+
+    /// Replace all rules.
+    pub fn rules(mut self, rules: Vec<LifecycleRule>) -> Self {
+        self.rules = rules;
+        self
+    }
+}
+
+/// One lifecycle rule.
+///
+/// Today the only action the server supports is
+/// [`noncurrent_version_expiration`](Self::noncurrent_version_expiration),
+/// and it is required: rules only ever expire noncurrent (previous) versions
+/// of objects, never the current one, so the bucket needs versioning enabled
+/// for a rule to have any effect. `filter` must be `{}`
+/// ([`LifecycleFilter::new`]). Omit `id` and the server generates one.
+///
+/// Mirrors storage-js `LifecycleRule`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct LifecycleRule {
+    /// Rule id (at most 255 characters, unique within the policy). `None`
+    /// lets the server generate one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Whether the rule runs.
+    pub status: LifecycleRuleStatus,
+    /// Which objects the rule applies to. Must be empty (`{}`) today.
+    #[serde(default)]
+    pub filter: LifecycleFilter,
+    /// Expire noncurrent object versions (`noncurrentVersionExpiration`).
+    /// Required by the server today; optional here so future rule actions
+    /// can be added without breaking this type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noncurrent_version_expiration: Option<NoncurrentVersionExpiration>,
+}
+
+impl LifecycleRule {
+    /// A rule with the given status, no id, an empty filter and no action.
+    /// Set an action with
+    /// [`noncurrent_version_expiration`](Self::noncurrent_version_expiration).
+    pub fn new(status: LifecycleRuleStatus) -> Self {
+        Self {
+            id: None,
+            status,
+            filter: LifecycleFilter::new(),
+            noncurrent_version_expiration: None,
+        }
+    }
+
+    /// Set the rule id.
+    pub fn id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    /// Set the status.
+    pub fn status(mut self, status: LifecycleRuleStatus) -> Self {
+        self.status = status;
+        self
+    }
+
+    /// Set the filter.
+    pub fn filter(mut self, filter: LifecycleFilter) -> Self {
+        self.filter = filter;
+        self
+    }
+
+    /// Set the noncurrent-version expiration action.
+    pub fn noncurrent_version_expiration(
+        mut self,
+        expiration: NoncurrentVersionExpiration,
+    ) -> Self {
+        self.noncurrent_version_expiration = Some(expiration);
+        self
+    }
+}
+
+/// Whether a [`LifecycleRule`] runs: `"Enabled"` or `"Disabled"`.
+///
+/// `Disabled` keeps the rule stored but inactive. A status this version of
+/// the crate does not know is kept as [`Other`](Self::Other) and sent back
+/// unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LifecycleRuleStatus {
+    /// `"Enabled"`: the rule is applied.
+    Enabled,
+    /// `"Disabled"`: the rule is stored but not applied.
+    Disabled,
+    /// Any other value sent by the server.
+    Other(String),
+}
+
+impl LifecycleRuleStatus {
+    /// The wire value (`"Enabled"`, `"Disabled"`, or the unknown value).
+    pub fn as_str(&self) -> &str {
+        match self {
+            LifecycleRuleStatus::Enabled => "Enabled",
+            LifecycleRuleStatus::Disabled => "Disabled",
+            LifecycleRuleStatus::Other(s) => s,
+        }
+    }
+}
+
+impl From<&str> for LifecycleRuleStatus {
+    fn from(s: &str) -> Self {
+        match s {
+            "Enabled" => LifecycleRuleStatus::Enabled,
+            "Disabled" => LifecycleRuleStatus::Disabled,
+            other => LifecycleRuleStatus::Other(other.to_string()),
+        }
+    }
+}
+
+impl std::fmt::Display for LifecycleRuleStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for LifecycleRuleStatus {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for LifecycleRuleStatus {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Ok(LifecycleRuleStatus::from(s.as_str()))
+    }
+}
+
+/// Object filter of a [`LifecycleRule`].
+///
+/// The server currently accepts only the empty filter `{}` (prefix, tag and
+/// size filters are rejected), which is what [`LifecycleFilter::new`] builds.
+/// Fields a future server sends are kept and sent back unchanged, so reading
+/// a policy and writing it back never widens a rule's scope.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct LifecycleFilter {
+    #[serde(flatten)]
+    fields: serde_json::Map<String, serde_json::Value>,
+}
+
+impl LifecycleFilter {
+    /// The empty filter (`{}`): the rule applies to every object.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether this is the empty filter `{}`.
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty()
+    }
+
+    /// The raw filter fields (empty for `{}`).
+    pub fn fields(&self) -> &serde_json::Map<String, serde_json::Value> {
+        &self.fields
+    }
+}
+
+/// When to expire noncurrent (previous) object versions.
+///
+/// `noncurrent_days` is how many days a version must have been noncurrent
+/// before it can expire (server range 1 to 2147483647).
+/// `newer_noncurrent_versions` keeps that many of the newest noncurrent
+/// versions regardless of age (server range 1 to 100).
+///
+/// Mirrors storage-js `NoncurrentVersionExpiration`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct NoncurrentVersionExpiration {
+    /// Minimum age, in days since becoming noncurrent (`noncurrentDays`).
+    pub noncurrent_days: u32,
+    /// How many of the newest noncurrent versions to keep
+    /// (`newerNoncurrentVersions`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newer_noncurrent_versions: Option<u32>,
+}
+
+impl NoncurrentVersionExpiration {
+    /// Expire versions that have been noncurrent for `noncurrent_days` days.
+    pub fn new(noncurrent_days: u32) -> Self {
+        Self {
+            noncurrent_days,
+            newer_noncurrent_versions: None,
+        }
+    }
+
+    /// Set the minimum age in days.
+    pub fn noncurrent_days(mut self, days: u32) -> Self {
+        self.noncurrent_days = days;
+        self
+    }
+
+    /// Always keep the `count` newest noncurrent versions.
+    pub fn newer_noncurrent_versions(mut self, count: u32) -> Self {
+        self.newer_noncurrent_versions = Some(count);
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1121,5 +1378,113 @@ mod tests {
         assert!(info.name.is_none());
         assert!(info.size.is_none());
         assert!(info.content_type.is_none());
+    }
+
+    #[test]
+    fn lifecycle_configuration_serializes_to_wire_format() {
+        let config = BucketLifecycleConfiguration::new()
+            .rule(
+                LifecycleRule::new(LifecycleRuleStatus::Enabled)
+                    .id("expire-history")
+                    .noncurrent_version_expiration(
+                        NoncurrentVersionExpiration::new(30).newer_noncurrent_versions(2),
+                    ),
+            )
+            .rule(
+                LifecycleRule::new(LifecycleRuleStatus::Disabled)
+                    .noncurrent_version_expiration(NoncurrentVersionExpiration::new(7)),
+            );
+        assert_eq!(
+            serde_json::to_value(&config).unwrap(),
+            serde_json::json!({"rules": [
+                {
+                    "id": "expire-history",
+                    "status": "Enabled",
+                    "filter": {},
+                    "noncurrentVersionExpiration": {
+                        "noncurrentDays": 30,
+                        "newerNoncurrentVersions": 2
+                    }
+                },
+                {
+                    "status": "Disabled",
+                    "filter": {},
+                    "noncurrentVersionExpiration": {"noncurrentDays": 7}
+                }
+            ]})
+        );
+    }
+
+    #[test]
+    fn lifecycle_configuration_roundtrip() {
+        let config = BucketLifecycleConfiguration::new().rules(vec![LifecycleRule::new(
+            LifecycleRuleStatus::Enabled,
+        )
+        .id("r1")
+        .filter(LifecycleFilter::new())
+        .noncurrent_version_expiration(
+            NoncurrentVersionExpiration::new(1)
+                .noncurrent_days(10)
+                .newer_noncurrent_versions(100),
+        )]);
+        let json = serde_json::to_string(&config).unwrap();
+        let back: BucketLifecycleConfiguration = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, config);
+        assert_eq!(
+            back.rules[0].noncurrent_version_expiration,
+            Some(NoncurrentVersionExpiration::new(10).newer_noncurrent_versions(100))
+        );
+    }
+
+    #[test]
+    fn lifecycle_deserialization_is_tolerant() {
+        // Unknown fields are ignored; optional fields default.
+        let json = r#"{"rules": [{"status": "Enabled", "extra": 1,
+            "noncurrentVersionExpiration": {"noncurrentDays": 5, "future": true}}],
+            "generation": "3"}"#;
+        let config: BucketLifecycleConfiguration = serde_json::from_str(json).unwrap();
+        let rule = &config.rules[0];
+        assert_eq!(rule.id, None);
+        assert!(rule.filter.is_empty());
+        assert_eq!(
+            rule.noncurrent_version_expiration,
+            Some(NoncurrentVersionExpiration::new(5))
+        );
+        let empty: BucketLifecycleConfiguration = serde_json::from_str("{}").unwrap();
+        assert!(empty.rules.is_empty());
+        let no_action: LifecycleRule = serde_json::from_str(r#"{"status":"Disabled"}"#).unwrap();
+        assert_eq!(no_action.noncurrent_version_expiration, None);
+    }
+
+    #[test]
+    fn lifecycle_filter_keeps_unknown_fields() {
+        let rule: LifecycleRule =
+            serde_json::from_str(r#"{"status":"Enabled","filter":{"prefix":"logs/"}}"#).unwrap();
+        assert!(!rule.filter.is_empty());
+        assert_eq!(
+            rule.filter.fields().get("prefix"),
+            Some(&serde_json::json!("logs/"))
+        );
+        assert_eq!(
+            serde_json::to_value(&rule).unwrap(),
+            serde_json::json!({"status": "Enabled", "filter": {"prefix": "logs/"}})
+        );
+    }
+
+    #[test]
+    fn lifecycle_rule_status_unknown_value() {
+        let s: LifecycleRuleStatus = serde_json::from_str(r#""Enabled""#).unwrap();
+        assert_eq!(s, LifecycleRuleStatus::Enabled);
+        let s: LifecycleRuleStatus = serde_json::from_str(r#""Disabled""#).unwrap();
+        assert_eq!(s, LifecycleRuleStatus::Disabled);
+        let s: LifecycleRuleStatus = serde_json::from_str(r#""Paused""#).unwrap();
+        assert_eq!(s, LifecycleRuleStatus::Other("Paused".into()));
+        assert_eq!(s.as_str(), "Paused");
+        assert_eq!(s.to_string(), "Paused");
+        assert_eq!(serde_json::to_string(&s).unwrap(), r#""Paused""#);
+        // Case-sensitive, like the server's enum.
+        let s: LifecycleRuleStatus = serde_json::from_str(r#""enabled""#).unwrap();
+        assert_eq!(s, LifecycleRuleStatus::Other("enabled".into()));
+        assert!(serde_json::from_str::<LifecycleRuleStatus>("1").is_err());
     }
 }

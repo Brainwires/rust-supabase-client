@@ -27,7 +27,7 @@ use url::Url;
 
 use crate::client::StorageClient;
 use crate::error::{StorageApiErrorResponse, StorageError};
-use crate::path::bucket_segment;
+use crate::path::{bucket_segment, STRIPPED_BY_URL};
 use crate::types::SortOrder;
 
 /// An analytics bucket.
@@ -644,11 +644,12 @@ impl AnalyticsCatalog {
     }
 }
 
-/// One name (namespace level or table name): non-empty and not `.`/`..`.
+/// One name (namespace level or table name): non-empty, not `.`/`..`, and
+/// without a tab or newline (which URL parsing would silently strip).
 fn name_segment<'a>(what: &str, name: &'a str) -> Result<&'a str, StorageError> {
-    if name.is_empty() || name == "." || name == ".." {
+    if name.is_empty() || name == "." || name == ".." || name.contains(STRIPPED_BY_URL) {
         return Err(StorageError::InvalidPath(format!(
-            "invalid {} {:?}: must be non-empty and not \".\" or \"..\"",
+            "invalid {} {:?}: must be non-empty and not \".\" or \"..\", without tabs or newlines",
             what, name
         )));
     }
@@ -699,6 +700,31 @@ mod tests {
     use super::*;
     use wiremock::matchers::{body_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// URL parsing strips tabs and newlines, so a name containing one would
+    /// silently address another namespace or table: reject it instead, like
+    /// bucket ids and object paths (see `path.rs`).
+    #[test]
+    fn names_with_tabs_or_newlines_are_rejected() {
+        for bad in ["a\tb", "a\nb", "a\rb", "\n", "tab\t"] {
+            assert!(
+                matches!(
+                    name_segment("table name", bad),
+                    Err(StorageError::InvalidPath(_))
+                ),
+                "{bad:?}"
+            );
+            assert!(
+                matches!(
+                    namespace_segment(&["ok", bad]),
+                    Err(StorageError::InvalidPath(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(name_segment("table name", "orders").unwrap(), "orders");
+        assert_eq!(namespace_segment(&["a", "b"]).unwrap(), "a\u{1f}b");
+    }
 
     #[tokio::test]
     async fn analytics_bucket_crud() {
@@ -1007,5 +1033,198 @@ mod tests {
             cat.load_table(&["sales"], "..").await.unwrap_err(),
             StorageError::InvalidPath(_)
         ));
+    }
+
+    /// `(status, content type, body, message, code, status_code)`.
+    type ErrorCase = (
+        u16,
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        Option<&'static str>,
+    );
+
+    /// Catalog errors: the Iceberg `{"error": {...}}` shape, the storage
+    /// shape, and non-JSON bodies.
+    #[tokio::test]
+    async fn catalog_error_bodies() {
+        let cases: &[ErrorCase] = &[
+            // Iceberg error, numeric code.
+            (
+                404,
+                "application/json",
+                r#"{"error":{"message":"Namespace does not exist","type":"NoSuchNamespaceException","code":404}}"#,
+                "Namespace does not exist",
+                Some("NoSuchNamespaceException"),
+                Some("404"),
+            ),
+            // Iceberg error, string code.
+            (
+                409,
+                "application/json",
+                r#"{"error":{"message":"Table exists","type":"AlreadyExistsException","code":"409"}}"#,
+                "Table exists",
+                Some("AlreadyExistsException"),
+                Some("409"),
+            ),
+            // Iceberg error without a message.
+            (
+                500,
+                "application/json",
+                r#"{"error":{"type":"ServiceFailureException"}}"#,
+                "HTTP 500",
+                Some("ServiceFailureException"),
+                None,
+            ),
+            // Storage-style error (`error` is a string).
+            (
+                403,
+                "application/json",
+                r#"{"statusCode":"403","error":"Unauthorized","message":"service_role required"}"#,
+                "service_role required",
+                Some("Unauthorized"),
+                Some("403"),
+            ),
+            // Storage-style error with `code` and a numeric `statusCode`.
+            (
+                400,
+                "application/json",
+                r#"{"statusCode":400,"code":"InvalidRequest","error":"Bad Request","message":"bad"}"#,
+                "bad",
+                Some("InvalidRequest"),
+                Some("400"),
+            ),
+            // Non-JSON and empty bodies.
+            (
+                502,
+                "text/html",
+                "<html><body>Bad Gateway</body></html>",
+                "HTTP 502",
+                None,
+                None,
+            ),
+            (503, "text/plain", "", "HTTP 503", None, None),
+        ];
+        let server = MockServer::start().await;
+        let base = "/storage/v1/iceberg/v1/lake/namespaces";
+        for (i, (status, ct, body, ..)) in cases.iter().enumerate() {
+            let template =
+                ResponseTemplate::new(*status).set_body_raw(body.as_bytes().to_vec(), ct);
+            Mock::given(method("GET"))
+                .and(path(format!("{base}/ns{i}")))
+                .respond_with(template.clone())
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("DELETE"))
+                .and(path(format!("{base}/ns{i}/tables/t")))
+                .and(query_param("purgeRequested", "false"))
+                .respond_with(template)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let cat = StorageClient::new(&server.uri(), "k")
+            .unwrap()
+            .analytics()
+            .from("lake");
+        for (i, case) in cases.iter().enumerate() {
+            let ns = format!("ns{i}");
+            let (want_status, _, body, want_message, want_code, want_sc) = *case;
+            // `send` (JSON) and `send_empty` share the mapping.
+            for err in [
+                cat.load_namespace_metadata(&[&ns]).await.unwrap_err(),
+                cat.drop_table(&[&ns], "t", false).await.unwrap_err(),
+            ] {
+                match err {
+                    StorageError::Api {
+                        status,
+                        message,
+                        code,
+                        status_code,
+                    } => {
+                        assert_eq!(status, want_status, "{body}");
+                        assert_eq!(message, want_message, "{body}");
+                        assert_eq!(code.as_deref(), want_code, "{body}");
+                        assert_eq!(status_code.as_deref(), want_sc, "{body}");
+                    }
+                    other => panic!("{body}: expected Api error, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    /// `HEAD` existence checks: 404 is `false`, other errors carry only the
+    /// status (a HEAD response has no body).
+    #[tokio::test]
+    async fn exists_error_statuses() {
+        let server = MockServer::start().await;
+        let base = "/storage/v1/iceberg/v1/lake/namespaces";
+        for status in [401u16, 403, 500, 503] {
+            Mock::given(method("HEAD"))
+                .and(path(format!("{base}/s{status}")))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let cat = StorageClient::new(&server.uri(), "k")
+            .unwrap()
+            .analytics()
+            .from("lake");
+        for status in [401u16, 403, 500, 503] {
+            let err = cat
+                .namespace_exists(&[&format!("s{status}")])
+                .await
+                .unwrap_err();
+            assert_eq!(err.status(), Some(status));
+            assert_eq!(err.code(), None);
+            assert_eq!(
+                err.to_string(),
+                format!("Storage API error ({status}): HTTP {status}")
+            );
+        }
+    }
+
+    /// Analytics bucket endpoints use the storage error shape.
+    #[tokio::test]
+    async fn analytics_bucket_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/iceberg/bucket"))
+            .and(body_json(json!({"name": "lake"})))
+            .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+                "statusCode": "409", "error": "Duplicate", "message": "The resource already exists"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/storage/v1/iceberg/bucket"))
+            .respond_with(ResponseTemplate::new(500).set_body_raw(b"oops".to_vec(), "text/plain"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/storage/v1/iceberg/bucket/lake"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+                "statusCode": 404, "code": "NoSuchBucket", "error": "not_found", "message": "Bucket not found"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let a = StorageClient::new(&server.uri(), "k").unwrap().analytics();
+        let err = a.create_bucket("lake").await.unwrap_err();
+        assert_eq!(err.status(), Some(409));
+        assert_eq!(err.code(), Some("Duplicate"));
+        let err = a.list_buckets(None).await.unwrap_err();
+        assert_eq!(err.status(), Some(500));
+        assert_eq!(err.code(), None);
+        assert_eq!(err.to_string(), "Storage API error (500): HTTP 500");
+        let err = a.delete_bucket("lake").await.unwrap_err();
+        assert_eq!(err.status(), Some(404));
+        assert_eq!(err.code(), Some("NoSuchBucket"));
+        assert!(err.to_string().contains("Bucket not found"));
     }
 }

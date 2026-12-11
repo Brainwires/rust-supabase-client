@@ -1569,4 +1569,371 @@ mod tests {
             StorageError::InvalidPath(_)
         ));
     }
+
+    // ─── Signed URLs, transforms, cross-bucket copy ──────────
+
+    fn full_transform() -> TransformOptions {
+        TransformOptions::new()
+            .width(100)
+            .height(50)
+            .resize(ResizeMode::Cover)
+            .quality(80)
+            .format(ImageFormat::Origin)
+    }
+
+    #[tokio::test]
+    async fn create_signed_url_joins_base_and_keeps_token() {
+        let server = MockServer::start().await;
+        let token = "eyJhbGciOiJIUzI1NiJ9.eyJ1cmwiOiJiL2RpciJ9.sig-_x";
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/sign/b/dir/a%20b.png"))
+            .and(header("content-type", "application/json"))
+            .and(body_json(json!({"expiresIn": 60})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "signedURL": format!("/object/sign/b/dir/a%20b.png?token={token}")
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/sign/b/abs.png"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "signedURL": "https://cdn.example/object/sign/b/abs.png?token=t"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let want = format!(
+            "{}/storage/v1/object/sign/b/dir/a%20b.png?token={token}",
+            server.uri()
+        );
+        let signed = client(&server)
+            .from("b")
+            .create_signed_url("/dir//a b.png", 60)
+            .await
+            .unwrap();
+        assert_eq!(signed.signed_url, want);
+        // A trailing slash on the project URL does not double the slash.
+        let st = StorageClient::new(&format!("{}/", server.uri()), "k").unwrap();
+        let signed = st
+            .from("b")
+            .create_signed_url("dir/a b.png", 60)
+            .await
+            .unwrap();
+        assert_eq!(signed.signed_url, want);
+        // An absolute signed URL is returned as-is.
+        let signed = st.from("b").create_signed_url("abs.png", 1).await.unwrap();
+        assert_eq!(
+            signed.signed_url,
+            "https://cdn.example/object/sign/b/abs.png?token=t"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_signed_url_with_download_encodes_filename() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/sign/b/f.pdf"))
+            .and(body_json(json!({"expiresIn": 10})))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"signedURL": "/object/sign/b/f.pdf?token=t"})),
+            )
+            .expect(3)
+            .mount(&server)
+            .await;
+        let api = client(&server).from("b");
+        let base = format!("{}/storage/v1/object/sign/b/f.pdf?token=t", server.uri());
+        let named = api
+            .create_signed_url_with_download("f.pdf", 10, Some("my file&x=1 é.pdf"))
+            .await
+            .unwrap();
+        assert_eq!(
+            named.signed_url,
+            format!("{base}&download=my+file%26x%3D1+%C3%A9.pdf")
+        );
+        // The token is untouched and the filename does not add parameters.
+        let parsed = Url::parse(&named.signed_url).unwrap();
+        let pairs: Vec<(String, String)> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("token".to_string(), "t".to_string()),
+                ("download".to_string(), "my file&x=1 é.pdf".to_string()),
+            ]
+        );
+        let original = api
+            .create_signed_url_with_download("f.pdf", 10, Some(""))
+            .await
+            .unwrap();
+        assert_eq!(original.signed_url, format!("{base}&download="));
+        let plain = api
+            .create_signed_url_with_download("f.pdf", 10, None)
+            .await
+            .unwrap();
+        assert_eq!(plain.signed_url, base);
+    }
+
+    #[tokio::test]
+    async fn create_signed_url_with_transform_sends_transform_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/sign/b/p.png"))
+            .and(body_json(json!({
+                "expiresIn": 60,
+                "transform": {"width": 100, "height": 50, "resize": "cover", "quality": 80, "format": "origin"}
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"signedURL": "/render/image/sign/b/p.png?token=t"}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // An empty transform sends no `transform` key.
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/sign/b/q.png"))
+            .and(body_json(json!({"expiresIn": 60})))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"signedURL": "/object/sign/b/q.png?token=u"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = client(&server).from("b");
+        let signed = api
+            .create_signed_url_with_transform("p.png", 60, &full_transform())
+            .await
+            .unwrap();
+        assert_eq!(
+            signed.signed_url,
+            format!(
+                "{}/storage/v1/render/image/sign/b/p.png?token=t",
+                server.uri()
+            )
+        );
+        let signed = api
+            .create_signed_url_with_transform("q.png", 60, &TransformOptions::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            signed.signed_url,
+            format!("{}/storage/v1/object/sign/b/q.png?token=u", server.uri())
+        );
+    }
+
+    #[tokio::test]
+    async fn create_signed_urls_with_transform_batch() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/sign/b"))
+            .and(body_json(json!({
+                "expiresIn": 30,
+                "paths": ["a.png", "dir/b c.png", "missing.png"],
+                "transform": {"width": 10}
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"path": "a.png", "signedURL": "/object/sign/b/a.png?token=1", "error": null},
+                {"path": "dir/b c.png", "signedURL": "/object/sign/b/dir/b%20c.png?token=2", "error": null},
+                {"path": "missing.png", "signedURL": null,
+                 "error": "Either the object does not exist or you do not have access to it"}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/sign/b"))
+            .and(body_json(json!({"expiresIn": 30, "paths": ["a.png"]})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"path": "a.png", "signedURL": "/object/sign/b/a.png?token=1"}
+            ])))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let api = client(&server).from("b");
+        let entries = api
+            .create_signed_urls_with_transform(
+                vec!["a.png", "dir/b c.png", "missing.png"],
+                30,
+                &TransformOptions::new().width(10),
+            )
+            .await
+            .unwrap();
+        let base = format!("{}/storage/v1", server.uri());
+        assert_eq!(
+            entries[0].signed_url.as_deref(),
+            Some(format!("{base}/object/sign/b/a.png?token=1").as_str())
+        );
+        assert_eq!(
+            entries[1].signed_url.as_deref(),
+            Some(format!("{base}/object/sign/b/dir/b%20c.png?token=2").as_str())
+        );
+        assert_eq!(entries[2].signed_url, None);
+        assert!(entries[2]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("does not exist"));
+
+        let entries = api
+            .create_signed_urls_with_transform(vec!["a.png"], 30, &TransformOptions::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            entries[0].signed_url.as_deref(),
+            Some(format!("{base}/object/sign/b/a.png?token=1").as_str())
+        );
+        let entries = api
+            .create_signed_urls_with_options(
+                vec!["a.png"],
+                30,
+                &DownloadOptions::new()
+                    .download("a b.png")
+                    .cache_nonce("n&1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            entries[0].signed_url.as_deref(),
+            Some(
+                format!("{base}/object/sign/b/a.png?token=1&download=a+b.png&cacheNonce=n%261")
+                    .as_str()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn download_with_transform_query() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/storage/v1/render/image/authenticated/b/dir/p%20q.png",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"img".to_vec()))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let api = client(&server).from("b");
+        assert_eq!(
+            api.download_with_transform("dir/p q.png", &full_transform())
+                .await
+                .unwrap(),
+            b"img"
+        );
+        assert_eq!(
+            api.download_with_transform("dir/p q.png", &TransformOptions::new())
+                .await
+                .unwrap(),
+            b"img"
+        );
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(
+            reqs[0].url.query(),
+            Some("width=100&height=50&resize=cover&quality=80&format=origin")
+        );
+        assert_eq!(reqs[1].url.query(), None);
+        assert!(matches!(
+            api.download_with_transform("../x", &full_transform())
+                .await
+                .unwrap_err(),
+            StorageError::InvalidPath(_)
+        ));
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn copy_and_move_to_bucket_bodies() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/copy"))
+            .and(body_json(json!({
+                "bucketId": "src",
+                "sourceKey": "dir/a.txt",
+                "destinationKey": "x/b.txt",
+                "destinationBucket": "dst"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Key": "dst/x/b.txt"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/move"))
+            .and(body_json(json!({
+                "bucketId": "src",
+                "sourceKey": "dir/a.txt",
+                "destinationKey": "x/b.txt",
+                "destinationBucket": "dst"
+            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"message": "Successfully moved"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = client(&server).from("src");
+        assert_eq!(
+            api.copy_to_bucket("/dir//a.txt", "dst", "x/b.txt/")
+                .await
+                .unwrap(),
+            "dst/x/b.txt"
+        );
+        api.move_to_bucket("dir/a.txt", "dst", "/x/b.txt")
+            .await
+            .unwrap();
+        for bad_bucket in ["..", "a/b", ""] {
+            assert!(matches!(
+                api.copy_to_bucket("a", bad_bucket, "b").await.unwrap_err(),
+                StorageError::InvalidPath(_)
+            ));
+        }
+        assert!(matches!(
+            api.copy_to_bucket("a", "dst", "../b").await.unwrap_err(),
+            StorageError::InvalidPath(_)
+        ));
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    /// Uploads send the bytes as the raw request body (no multipart form,
+    /// unlike storage-js with a `FormData` body).
+    #[tokio::test]
+    async fn upload_sends_raw_body_not_multipart() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/b/dir/f.png"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"Key": "b/dir/f.png", "Id": "1"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/storage/v1/object/b/dir/f.png"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Key": "b/dir/f.png"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let data: Vec<u8> = (0u8..=255).collect();
+        let api = client(&server).from("b");
+        api.upload(
+            "dir/f.png",
+            data.clone(),
+            FileOptions::new().content_type("image/png").upsert(true),
+        )
+        .await
+        .unwrap();
+        api.update("dir/f.png", data.clone(), None).await.unwrap();
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 2);
+        for (r, ct) in reqs.iter().zip(["image/png", "application/octet-stream"]) {
+            assert_eq!(r.body, data);
+            let content_types: Vec<_> = r.headers.get_all("content-type").iter().collect();
+            assert_eq!(content_types, vec![ct], "one content-type, no multipart");
+            assert_eq!(
+                r.headers.get("content-length").unwrap(),
+                data.len().to_string().as_str()
+            );
+        }
+        assert_eq!(reqs[0].headers.get("x-upsert").unwrap(), "true");
+        assert!(reqs[1].headers.get("x-upsert").is_none());
+    }
 }

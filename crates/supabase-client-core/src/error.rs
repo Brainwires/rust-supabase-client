@@ -293,6 +293,49 @@ mod tests {
             .is_some());
     }
 
+    #[test]
+    fn test_status_and_code_for_every_variant() {
+        let cases: Vec<(SupabaseError, Option<u16>, Option<&str>)> = vec![
+            (
+                SupabaseError::database(std::io::Error::other("x")),
+                None,
+                None,
+            ),
+            (
+                SupabaseError::postgrest(401, "JWT expired", Some("PGRST301".into())),
+                Some(401),
+                Some("PGRST301"),
+            ),
+            (
+                SupabaseError::postgrest(403, "denied", None),
+                Some(403),
+                None,
+            ),
+            (
+                SupabaseError::Http {
+                    status: Some(502),
+                    message: "bad gateway".into(),
+                    source: None,
+                },
+                Some(502),
+                None,
+            ),
+            (SupabaseError::http("refused"), None, None),
+            (SupabaseError::query_builder("x"), None, None),
+            (SupabaseError::serialization("x"), None, None),
+            (SupabaseError::NoRows, None, None),
+            (SupabaseError::MultipleRows(3), None, None),
+            (SupabaseError::config("x"), None, None),
+        ];
+        for (err, status, code) in cases {
+            assert_eq!(err.status(), status, "{err:?}");
+            assert_eq!(err.code(), code, "{err:?}");
+            assert!(!err.is_timeout(), "{err:?}");
+            assert!(!err.is_connect(), "{err:?}");
+            assert!(err.reqwest_error().is_none(), "{err:?}");
+        }
+    }
+
     // --- From conversion tests ---
 
     #[test]

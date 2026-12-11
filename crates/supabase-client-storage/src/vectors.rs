@@ -865,4 +865,143 @@ mod tests {
         // Only the GetVectorBucket call reached the server.
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
+
+    /// 4xx/5xx answers to every kind of call (bucket, index and data
+    /// operations) become `StorageError::Api` with the HTTP status, the
+    /// body's code and `statusCode`, or `HTTP <status>` for a non-JSON body.
+    #[tokio::test]
+    async fn error_responses_map_to_api_errors() {
+        let server = MockServer::start().await;
+        let json_err = |status: u16, code: &str, message: &str| {
+            ResponseTemplate::new(status).set_body_json(json!({
+                "statusCode": status.to_string(), "code": code, "error": code, "message": message
+            }))
+        };
+        mock(
+            &server,
+            "CreateVectorBucket",
+            json!({"vectorBucketName": "emb"}),
+            json_err(409, "ConflictException", "Bucket already exists"),
+        )
+        .await;
+        mock(
+            &server,
+            "ListIndexes",
+            json!({"vectorBucketName": "emb"}),
+            ResponseTemplate::new(403).set_body_json(json!({
+                "statusCode": 403, "error": "Unauthorized", "message": "service_role required"
+            })),
+        )
+        .await;
+        mock(
+            &server,
+            "QueryVectors",
+            json!({"vectorBucketName": "emb", "indexName": "docs", "queryVector": {"float32": [1.0]}, "topK": 1}),
+            ResponseTemplate::new(502)
+                .set_body_raw(b"<html>Bad Gateway</html>".to_vec(), "text/html"),
+        )
+        .await;
+        mock(
+            &server,
+            "DeleteVectors",
+            json!({"vectorBucketName": "emb", "indexName": "docs", "keys": ["a"]}),
+            ResponseTemplate::new(500),
+        )
+        .await;
+        mock(
+            &server,
+            "PutVectors",
+            json!({"vectorBucketName": "emb", "indexName": "docs",
+                   "vectors": [{"key": "a", "data": {"float32": [1.0]}}]}),
+            ResponseTemplate::new(400).set_body_json(json!({"message": "dimension mismatch"})),
+        )
+        .await;
+        let v = StorageClient::new(&server.uri(), "k").unwrap().vectors();
+        let idx = v.from("emb").index("docs");
+
+        let check = |err: StorageError,
+                     status: u16,
+                     message: &str,
+                     code: Option<&str>,
+                     status_code: Option<&str>| match err {
+            StorageError::Api {
+                status: s,
+                message: m,
+                code: c,
+                status_code: sc,
+            } => {
+                assert_eq!(s, status, "{message}");
+                assert_eq!(m, message);
+                assert_eq!(c.as_deref(), code, "{message}");
+                assert_eq!(sc.as_deref(), status_code, "{message}");
+            }
+            other => panic!("{message}: expected Api error, got {other:?}"),
+        };
+        check(
+            v.create_bucket("emb").await.unwrap_err(),
+            409,
+            "Bucket already exists",
+            Some("ConflictException"),
+            Some("409"),
+        );
+        check(
+            v.from("emb").list_indexes(None).await.unwrap_err(),
+            403,
+            "service_role required",
+            Some("Unauthorized"),
+            Some("403"),
+        );
+        check(
+            idx.query_vectors(QueryVectorsOptions::new(vec![1.0], 1))
+                .await
+                .unwrap_err(),
+            502,
+            "HTTP 502",
+            None,
+            None,
+        );
+        check(
+            idx.delete_vectors(vec!["a".into()]).await.unwrap_err(),
+            500,
+            "HTTP 500",
+            None,
+            None,
+        );
+        check(
+            idx.put_vectors(vec![VectorObject::new("a", vec![1.0])])
+                .await
+                .unwrap_err(),
+            400,
+            "dimension mismatch",
+            None,
+            None,
+        );
+    }
+
+    /// A 2xx answer that is not JSON is `null` for mutations but a
+    /// deserialization error where a body is required.
+    #[tokio::test]
+    async fn non_json_success_bodies() {
+        let server = MockServer::start().await;
+        mock(
+            &server,
+            "DeleteVectorBucket",
+            json!({"vectorBucketName": "emb"}),
+            ResponseTemplate::new(200).set_body_raw(b"OK".to_vec(), "text/plain"),
+        )
+        .await;
+        mock(
+            &server,
+            "GetVectorBucket",
+            json!({"vectorBucketName": "emb"}),
+            ResponseTemplate::new(200).set_body_raw(b"<html></html>".to_vec(), "text/html"),
+        )
+        .await;
+        let v = StorageClient::new(&server.uri(), "k").unwrap().vectors();
+        v.delete_bucket("emb").await.unwrap();
+        assert!(matches!(
+            v.get_bucket("emb").await.unwrap_err(),
+            StorageError::Serialization(_)
+        ));
+    }
 }

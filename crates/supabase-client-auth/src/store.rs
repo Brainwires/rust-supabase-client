@@ -396,4 +396,147 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(all(feature = "file-store", unix))]
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "supabase-auth-file-store-{}-{}-{}",
+            tag,
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(all(feature = "file-store", unix))]
+    fn names_in(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(all(feature = "file-store", unix))]
+    #[tokio::test]
+    async fn file_store_write_into_a_read_only_directory_fails_cleanly() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("ro");
+        let path = dir.join("session.json");
+        std::fs::write(&path, br#"{"k":"old"}"#).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        // Permission bits do not bind root (or some CI sandboxes): nothing to test then.
+        let probe = dir.join("probe");
+        if std::fs::write(&probe, b"x").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("skipped: directory permissions are not enforced for this user");
+            return;
+        }
+
+        let store = FileStore::new(&path);
+        let err = store.set_item("k", "new").await.unwrap_err();
+        assert!(
+            matches!(&err, AuthError::Storage(m) if m.contains("temporary file")),
+            "{err:?}"
+        );
+        assert!(matches!(
+            store.remove_item("k").await,
+            Err(AuthError::Storage(_))
+        ));
+        // A missing parent that cannot be created there.
+        let nested = FileStore::new(dir.join("sub").join("session.json"));
+        assert_eq!(nested.get_item("k").await.unwrap(), None);
+        assert!(matches!(
+            nested.set_item("k", "v").await,
+            Err(AuthError::Storage(m)) if m.contains("create directory")
+        ));
+        // Nothing was left behind and the old contents are intact and readable.
+        assert_eq!(names_in(&dir), ["session.json"]);
+        assert_eq!(store.get_item("k").await.unwrap().as_deref(), Some("old"));
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "file-store", unix))]
+    #[tokio::test]
+    async fn file_store_parent_that_is_a_file_is_a_storage_error() {
+        let dir = scratch_dir("parent");
+        let blocker = dir.join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        let store = FileStore::new(blocker.join("sub").join("session.json"));
+        // Reading through a non-directory is an error, not "no session"...
+        assert!(matches!(
+            store.get_item("k").await,
+            Err(AuthError::Storage(m)) if m.contains("cannot read")
+        ));
+        // ...and a write, which reads the current contents first, fails
+        // the same way before trying to create the directory.
+        let err = store.set_item("k", "v").await.unwrap_err();
+        assert!(
+            matches!(&err, AuthError::Storage(m) if m.contains("cannot read")),
+            "{err:?}"
+        );
+        assert_eq!(names_in(&dir), ["not-a-dir"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "file-store", unix))]
+    #[tokio::test]
+    async fn file_store_missing_parents_are_created_on_first_write() {
+        let dir = scratch_dir("mkdir");
+        let path = dir.join("a").join("b").join("session.json");
+        let store = FileStore::new(&path);
+        // Reading never creates anything.
+        assert_eq!(store.get_item("k").await.unwrap(), None);
+        assert!(!dir.join("a").exists());
+        store.set_item("k", "v").await.unwrap();
+        assert_eq!(names_in(path.parent().unwrap()), ["session.json"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "file-store", unix))]
+    #[tokio::test]
+    async fn file_store_read_errors_are_storage_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("read");
+
+        // The path is a directory: reading fails (not NotFound), so writes
+        // fail too instead of clobbering it.
+        let as_dir = dir.join("session.json");
+        std::fs::create_dir_all(&as_dir).unwrap();
+        let store = FileStore::new(&as_dir);
+        let err = store.get_item("k").await.unwrap_err();
+        assert!(
+            matches!(&err, AuthError::Storage(m) if m.contains("cannot read")),
+            "{err:?}"
+        );
+        assert!(matches!(
+            store.set_item("k", "v").await,
+            Err(AuthError::Storage(_))
+        ));
+        assert!(as_dir.is_dir());
+
+        // An unreadable file (where permissions are enforced).
+        let locked = dir.join("locked.json");
+        std::fs::write(&locked, br#"{"k":"v"}"#).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&locked).is_err() {
+            let store = FileStore::new(&locked);
+            assert!(matches!(
+                store.get_item("k").await,
+                Err(AuthError::Storage(m)) if m.contains("cannot read")
+            ));
+            // A write needs the current contents first: refused, file untouched.
+            assert!(store.set_item("k", "w").await.is_err());
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&locked).unwrap(), br#"{"k":"v"}"#);
+        assert_eq!(names_in(&dir), ["locked.json", "session.json"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
