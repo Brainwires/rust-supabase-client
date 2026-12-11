@@ -25,6 +25,7 @@
 // `RealtimeError::WebSocket` wraps tungstenite's (large) error by value;
 // boxing it would change the public variant for little gain.
 #![allow(clippy::result_large_err)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod callback;
 pub mod channel;

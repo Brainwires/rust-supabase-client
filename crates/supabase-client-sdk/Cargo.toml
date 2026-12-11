@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 description = "Rust client for Supabase with fluent API — REST by default, direct SQL opt-in"
 readme = "README.md"
@@ -41,7 +40,7 @@ native-tls = [
 ]
 query = ["dep:supabase-client-query"]
 derive = ["dep:supabase-client-derive"]
-auth = ["dep:supabase-client-auth"]
+auth = ["dep:supabase-client-auth", "supabase-client-auth?/jwt-verify"]
 realtime = ["dep:supabase-client-realtime"]
 storage = ["dep:supabase-client-storage"]
 functions = ["dep:supabase-client-functions"]

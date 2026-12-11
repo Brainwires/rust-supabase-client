@@ -80,7 +80,7 @@
                 client = new WasmSupabaseClient(url, key);
                 log('Client initialized.');
             } catch (e) {
-                log('ERROR: ' + e);
+                log('ERROR: ' + (e && e.name ? e.name + ': ' + e.message : e));
             }
         };
 
@@ -88,35 +88,35 @@
 
         window.doSelect = async function () {
             try {
-                const rows = await client.from_select('cities', '*');
+                const rows = await client.fromSelect('cities', '*');
                 log('SELECT cities:\n' + JSON.stringify(rows, null, 2));
-            } catch (e) { log('ERROR: ' + e); }
+            } catch (e) { log('ERROR: ' + (e && e.name ? e.name + ': ' + e.message : e)); }
         };
 
         window.doInsert = async function () {
             try {
-                const result = await client.from_insert('cities', {
+                const result = await client.fromInsert('cities', {
                     name: 'Christchurch',
                     country_id: 1,
                     population: 380000,
                     is_capital: false,
                 });
                 log('INSERT result:\n' + JSON.stringify(result, null, 2));
-            } catch (e) { log('ERROR: ' + e); }
+            } catch (e) { log('ERROR: ' + (e && e.name ? e.name + ': ' + e.message : e)); }
         };
 
         window.doUpdate = async function () {
             try {
-                const result = await client.from_update('cities', { name: 'New Christchurch' }, 'name', 'Christchurch');
+                const result = await client.fromUpdate('cities', { name: 'New Christchurch' }, 'name', 'Christchurch');
                 log('UPDATE result:\n' + JSON.stringify(result, null, 2));
-            } catch (e) { log('ERROR: ' + e); }
+            } catch (e) { log('ERROR: ' + (e && e.name ? e.name + ': ' + e.message : e)); }
         };
 
         window.doDelete = async function () {
             try {
-                const result = await client.from_delete('cities', 'name', 'New Christchurch');
+                const result = await client.fromDelete('cities', 'name', 'New Christchurch');
                 log('DELETE result:\n' + JSON.stringify(result, null, 2));
-            } catch (e) { log('ERROR: ' + e); }
+            } catch (e) { log('ERROR: ' + (e && e.name ? e.name + ': ' + e.message : e)); }
         };
 
         // ── Auth ───────────────────────────────────────────────────
@@ -124,49 +124,49 @@
         window.doSignUp = async function () {
             try {
                 const auth = client.auth();
-                const resp = await auth.sign_up('test@example.com', 'password123');
+                const resp = await auth.signUp('test@example.com', 'password123');
                 log('Sign Up:\n' + JSON.stringify(resp, null, 2));
-            } catch (e) { log('ERROR: ' + e); }
+            } catch (e) { log('ERROR: ' + (e && e.name ? e.name + ': ' + e.message : e)); }
         };
 
         window.doSignIn = async function () {
             try {
                 const auth = client.auth();
-                const session = await auth.sign_in_with_password('test@example.com', 'password123');
+                const session = await auth.signInWithPassword('test@example.com', 'password123');
                 log('Sign In (password):\n' + JSON.stringify(session, null, 2));
-            } catch (e) { log('ERROR: ' + e); }
+            } catch (e) { log('ERROR: ' + (e && e.name ? e.name + ': ' + e.message : e)); }
         };
 
         window.doSignInAnon = async function () {
             try {
                 const auth = client.auth();
-                const session = await auth.sign_in_anonymous();
+                const session = await auth.signInAnonymously();
                 log('Sign In (anonymous):\n' + JSON.stringify(session, null, 2));
-            } catch (e) { log('ERROR: ' + e); }
+            } catch (e) { log('ERROR: ' + (e && e.name ? e.name + ': ' + e.message : e)); }
         };
 
         window.doGetSession = async function () {
             try {
                 const auth = client.auth();
-                const session = await auth.get_session();
+                const session = await auth.getSession();
                 log('Session:\n' + JSON.stringify(session, null, 2));
-            } catch (e) { log('ERROR: ' + e); }
+            } catch (e) { log('ERROR: ' + (e && e.name ? e.name + ': ' + e.message : e)); }
         };
 
-        window.doGetOAuthUrl = function () {
+        window.doGetOAuthUrl = async function () {
             try {
                 const auth = client.auth();
-                const url = auth.get_oauth_url('github');
+                const url = await auth.getOAuthUrl('github');
                 log('GitHub OAuth URL:\n' + url);
-            } catch (e) { log('ERROR: ' + e); }
+            } catch (e) { log('ERROR: ' + (e && e.name ? e.name + ': ' + e.message : e)); }
         };
 
         window.doSignOut = async function () {
             try {
                 const auth = client.auth();
-                await auth.sign_out();
+                await auth.signOut();
                 log('Signed out.');
-            } catch (e) { log('ERROR: ' + e); }
+            } catch (e) { log('ERROR: ' + (e && e.name ? e.name + ': ' + e.message : e)); }
         };
 
         // ── Storage ────────────────────────────────────────────────
@@ -174,17 +174,17 @@
         window.doListBuckets = async function () {
             try {
                 const storage = client.storage();
-                const buckets = await storage.list_buckets();
+                const buckets = await storage.listBuckets();
                 log('Buckets:\n' + JSON.stringify(buckets, null, 2));
-            } catch (e) { log('ERROR: ' + e); }
+            } catch (e) { log('ERROR: ' + (e && e.name ? e.name + ': ' + e.message : e)); }
         };
 
         window.doGetBucket = async function () {
             try {
                 const storage = client.storage();
-                const bucket = await storage.get_bucket('test-bucket');
+                const bucket = await storage.getBucket('test-bucket');
                 log('Bucket:\n' + JSON.stringify(bucket, null, 2));
-            } catch (e) { log('ERROR: ' + e); }
+            } catch (e) { log('ERROR: ' + (e && e.name ? e.name + ': ' + e.message : e)); }
         };
 
         // ── Functions ──────────────────────────────────────────────
@@ -192,9 +192,9 @@
         window.doInvoke = async function () {
             try {
                 const functions = client.functions();
-                const result = await functions.invoke('hello', { name: 'WASM' });
+                const result = await functions.invoke('hello', { body: { name: 'WASM' } });
                 log('Function result:\n' + JSON.stringify(result, null, 2));
-            } catch (e) { log('ERROR: ' + e); }
+            } catch (e) { log('ERROR: ' + (e && e.name ? e.name + ': ' + e.message : e)); }
         };
 
         // ── Realtime ───────────────────────────────────────────────
@@ -204,14 +204,14 @@
                 const rt = client.realtime();
                 await rt.connect();
                 log('Realtime connected.');
-            } catch (e) { log('ERROR: ' + e); }
+            } catch (e) { log('ERROR: ' + (e && e.name ? e.name + ': ' + e.message : e)); }
         };
 
         window.doRealtimeStatus = function () {
             try {
                 const rt = client.realtime();
-                log('Is connected: ' + rt.is_connected());
-            } catch (e) { log('ERROR: ' + e); }
+                log('Is connected: ' + rt.isConnected());
+            } catch (e) { log('ERROR: ' + (e && e.name ? e.name + ': ' + e.message : e)); }
         };
 
         window.doRealtimeDisconnect = async function () {
@@ -219,7 +219,7 @@
                 const rt = client.realtime();
                 await rt.disconnect();
                 log('Realtime disconnected.');
-            } catch (e) { log('ERROR: ' + e); }
+            } catch (e) { log('ERROR: ' + (e && e.name ? e.name + ': ' + e.message : e)); }
         };
 
         // ── Helpers ────────────────────────────────────────────────

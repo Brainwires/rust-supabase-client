@@ -51,26 +51,7 @@ impl QueryBuilder {
     /// anything else makes `execute()` return an error.
     pub fn select(self, columns: &str) -> SelectBuilder<Row> {
         let mut parts = SqlParts::new(SqlOperation::Select, &self.schema, &self.table);
-
-        // Parse and quote column names
-        if columns == "*" || columns.is_empty() {
-            parts.select_columns = None; // will become SELECT *
-        } else {
-            let quoted = columns
-                .split(',')
-                .map(|c| {
-                    let c = c.trim();
-                    if c.contains('(') || c.contains('*') || c.contains('"') || c.contains(' ') {
-                        // Already complex expression, pass through
-                        c.to_string()
-                    } else {
-                        format!("\"{}\"", c)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            parts.select_columns = Some(quoted);
-        }
+        parts.select_columns = select_list(columns);
 
         SelectBuilder {
             backend: self.backend,
@@ -101,29 +82,15 @@ impl QueryBuilder {
     }
 
     /// Start an INSERT query with multiple rows.
+    ///
+    /// The inserted columns are the union of the keys of all rows (in
+    /// first-seen order; sent as PostgREST `columns=`). A key missing from a
+    /// row is inserted as NULL, or as the column default after
+    /// [`InsertBuilder::default_to_null(false)`](InsertBuilder::default_to_null).
     pub fn insert_many(self, rows: Vec<Row>) -> InsertBuilder<Row> {
         let mut parts = SqlParts::new(SqlOperation::Insert, &self.schema, &self.table);
         let mut params = ParamStore::new();
-
-        // Determine canonical column order from the first row
-        let column_order: Vec<String> = if let Some(first) = rows.first() {
-            let mut cols: Vec<String> = first.columns().iter().map(|c| c.to_string()).collect();
-            cols.sort();
-            cols
-        } else {
-            Vec::new()
-        };
-
-        for row in rows {
-            let inner = row.into_inner();
-            let mut row_pairs = Vec::new();
-            for col in &column_order {
-                let val = inner.get(col).cloned().unwrap_or(serde_json::Value::Null);
-                let idx = params.push(json_to_sql_param(val));
-                row_pairs.push((col.clone(), idx));
-            }
-            parts.many_rows.push(row_pairs);
-        }
+        push_many_rows(&mut parts, &mut params, rows);
 
         InsertBuilder {
             backend: self.backend,
@@ -184,29 +151,12 @@ impl QueryBuilder {
         }
     }
 
-    /// Start an UPSERT query with multiple rows.
+    /// Start an UPSERT query with multiple rows. Columns are the union of
+    /// the keys of all rows, as for [`insert_many`](Self::insert_many).
     pub fn upsert_many(self, rows: Vec<Row>) -> UpsertBuilder<Row> {
         let mut parts = SqlParts::new(SqlOperation::Upsert, &self.schema, &self.table);
         let mut params = ParamStore::new();
-
-        let column_order: Vec<String> = if let Some(first) = rows.first() {
-            let mut cols: Vec<String> = first.columns().iter().map(|c| c.to_string()).collect();
-            cols.sort();
-            cols
-        } else {
-            Vec::new()
-        };
-
-        for row in rows {
-            let inner = row.into_inner();
-            let mut row_pairs = Vec::new();
-            for col in &column_order {
-                let val = inner.get(col).cloned().unwrap_or(serde_json::Value::Null);
-                let idx = params.push(json_to_sql_param(val));
-                row_pairs.push((col.clone(), idx));
-            }
-            parts.many_rows.push(row_pairs);
-        }
+        push_many_rows(&mut parts, &mut params, rows);
 
         UpsertBuilder {
             backend: self.backend,
@@ -253,21 +203,7 @@ impl<T: Table> TypedQueryBuilder<T> {
     /// Start a typed SELECT with specific columns.
     pub fn select_columns(self, columns: &str) -> SelectBuilder<T> {
         let mut parts = SqlParts::new(SqlOperation::Select, &self.schema, T::table_name());
-        if columns != "*" && !columns.is_empty() {
-            let quoted = columns
-                .split(',')
-                .map(|c| {
-                    let c = c.trim();
-                    if c.contains('(') || c.contains('*') || c.contains('"') || c.contains(' ') {
-                        c.to_string()
-                    } else {
-                        format!("\"{}\"", c)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            parts.select_columns = Some(quoted);
-        }
+        parts.select_columns = select_list(columns);
         SelectBuilder {
             backend: self.backend,
             parts,
@@ -302,12 +238,11 @@ impl<T: Table> TypedQueryBuilder<T> {
         let mut parts = SqlParts::new(SqlOperation::Update, &self.schema, T::table_name());
         let mut params = ParamStore::new();
 
-        // SET clauses: all non-PK columns
+        // SET clauses: the updatable columns (non-PK, not auto-generated or
+        // read-only), in the order of `bind_update()`
         let pk_cols = T::primary_key_columns();
-        let all_cols = T::column_names();
+        let update_cols = T::updatable_columns();
         let update_vals = value.bind_update();
-
-        let update_cols: Vec<&&str> = all_cols.iter().filter(|c| !pk_cols.contains(c)).collect();
 
         for (col, val) in update_cols.iter().zip(update_vals) {
             let idx = params.push(val);
@@ -393,6 +328,42 @@ impl<T: Table> TypedQueryBuilder<T> {
     }
 }
 
+/// Normalize a `select(...)` column list: `None` for all columns (`*` or
+/// empty), otherwise the list as given (trimmed). PostgREST select syntax
+/// (embeds, aliases, casts) is kept intact; the REST builder strips
+/// whitespace and the direct-SQL generator validates and quotes plain
+/// column names.
+pub(crate) fn select_list(columns: &str) -> Option<String> {
+    let columns = columns.trim();
+    if columns.is_empty() || columns == "*" {
+        None
+    } else {
+        Some(columns.to_string())
+    }
+}
+
+/// Like [`select_list`] for a mutation's returned columns: `*` when empty.
+pub(crate) fn returning_list(columns: &str) -> String {
+    select_list(columns).unwrap_or_else(|| "*".to_string())
+}
+
+/// Add the rows of a bulk insert/upsert. Each row keeps only its own keys
+/// (sorted); the column list is their union (see `SqlParts::insert_columns`).
+fn push_many_rows(parts: &mut SqlParts, params: &mut ParamStore, rows: Vec<Row>) {
+    for row in rows {
+        let mut entries: Vec<_> = row.into_inner().into_iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let row_pairs = entries
+            .into_iter()
+            .map(|(col, val)| {
+                let idx = params.push(json_to_sql_param(val));
+                (col, idx)
+            })
+            .collect();
+        parts.many_rows.push(row_pairs);
+    }
+}
+
 /// Convert a serde_json::Value into an SqlParam (visible for testing).
 fn json_to_sql_param(value: JsonValue) -> crate::sql::SqlParam {
     match value {
@@ -465,7 +436,7 @@ mod tests {
     fn test_select_named_columns() {
         let builder = make_query_builder().select("name, age");
         let cols = builder.parts.select_columns.unwrap();
-        assert_eq!(cols, "\"name\", \"age\"");
+        assert_eq!(cols, "name, age");
     }
 
     #[test]
@@ -718,7 +689,7 @@ mod tests {
             TypedQueryBuilder::new(make_backend(), "public".to_string());
         let select_builder = typed_builder.select_columns("id, name");
         let cols = select_builder.parts.select_columns.unwrap();
-        assert_eq!(cols, "\"id\", \"name\"");
+        assert_eq!(cols, "id, name");
     }
 
     #[test]

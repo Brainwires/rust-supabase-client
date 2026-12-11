@@ -117,6 +117,66 @@ async fn read_truncated(resp: reqwest::Response, limit: usize) -> Vec<u8> {
     }
 }
 
+/// Most redirect hops [`redirect_policy`] follows before failing the request.
+#[cfg(not(target_arch = "wasm32"))]
+pub const MAX_REDIRECTS: usize = 10;
+
+/// The redirect policy every `reqwest::Client` in this crate family uses.
+///
+/// reqwest's default policy drops `Authorization` and cookies on a
+/// cross-origin redirect but forwards every other header, including the
+/// project's `apikey`. This policy follows a redirect only when the target
+/// has the same origin (scheme, host and port) as the original request, up
+/// to [`MAX_REDIRECTS`] hops (more is an error). A redirect to another origin
+/// is not followed: the 3xx response is returned to the caller as is.
+///
+/// Native targets only. reqwest's wasm32 backend uses the browser's `fetch`,
+/// which follows redirects itself and has no redirect policy hook; the
+/// browser does not forward custom headers such as `apikey` to another origin
+/// unless that origin allows them through CORS.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > MAX_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        let same_origin = attempt
+            .previous()
+            .first()
+            .is_some_and(|first| same_origin(first, attempt.url()));
+        if same_origin {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn same_origin(a: &url::Url, b: &url::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// A `reqwest::ClientBuilder` with the crate family's defaults: the
+/// same-origin [`redirect_policy`] and a 10 second connect timeout (native
+/// only; reqwest's wasm32 backend has neither).
+pub fn client_builder() -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder();
+    #[cfg(not(target_arch = "wasm32"))]
+    let builder = builder
+        .redirect(redirect_policy())
+        .connect_timeout(CONNECT_TIMEOUT);
+    builder
+}
+
+/// Time allowed to establish a TCP connection. Native targets only: reqwest's
+/// wasm backend has no connect timeout. No total request timeout is set, since
+/// long-running requests (edge functions, large transfers) are legitimate.
+#[cfg(not(target_arch = "wasm32"))]
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Mark a header value as sensitive so it is omitted from `Debug` output.
 pub fn sensitive_header(
     value: &str,
@@ -142,6 +202,94 @@ mod tests {
         let v = bearer_header("secret").unwrap();
         assert!(v.is_sensitive());
         assert!(!format!("{:?}", v).contains("secret"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod redirects {
+        use super::super::client_builder;
+        use wiremock::matchers::{any, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        fn client() -> reqwest::Client {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert("apikey", super::sensitive_header("secret-key").unwrap());
+            client_builder().default_headers(headers).build().unwrap()
+        }
+
+        #[tokio::test]
+        async fn cross_origin_redirect_is_not_followed() {
+            let origin = MockServer::start().await;
+            let other = MockServer::start().await;
+            Mock::given(path("/start"))
+                .respond_with(
+                    ResponseTemplate::new(302)
+                        .insert_header("location", format!("{}/steal", other.uri())),
+                )
+                .mount(&origin)
+                .await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(200))
+                .mount(&other)
+                .await;
+
+            let resp = client()
+                .get(format!("{}/start", origin.uri()))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 302);
+            // Nothing (and so no apikey) reached the other origin.
+            assert!(other.received_requests().await.unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn same_origin_redirect_is_followed() {
+            let origin = MockServer::start().await;
+            Mock::given(path("/start"))
+                .respond_with(
+                    ResponseTemplate::new(302)
+                        .insert_header("location", format!("{}/next", origin.uri())),
+                )
+                .mount(&origin)
+                .await;
+            Mock::given(path("/next"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+                .mount(&origin)
+                .await;
+
+            let resp = client()
+                .get(format!("{}/start", origin.uri()))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+            assert_eq!(resp.text().await.unwrap(), "ok");
+            let requests = origin.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[1].headers.get("apikey").unwrap(), "secret-key");
+        }
+
+        #[tokio::test]
+        async fn redirect_loops_stop_after_the_hop_limit() {
+            let origin = MockServer::start().await;
+            Mock::given(path("/loop"))
+                .respond_with(
+                    ResponseTemplate::new(302)
+                        .insert_header("location", format!("{}/loop", origin.uri())),
+                )
+                .mount(&origin)
+                .await;
+            let err = client()
+                .get(format!("{}/loop", origin.uri()))
+                .send()
+                .await
+                .unwrap_err();
+            assert!(err.is_redirect(), "{err}");
+            assert_eq!(
+                origin.received_requests().await.unwrap().len(),
+                super::super::MAX_REDIRECTS + 1
+            );
+        }
     }
 
     #[test]

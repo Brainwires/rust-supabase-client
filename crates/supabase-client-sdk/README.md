@@ -16,13 +16,17 @@ supabase-client-sdk = { version = "0.3", features = ["auth", "realtime"] }
 Requires Rust 1.89+. The default `rustls` backend compiles AWS-LC, which needs
 a C compiler (and CMake on some targets).
 
+A native build with neither `rustls` nor `native-tls` has no TLS: only plain
+`http://` and `ws://` URLs work (e.g. a local `supabase start` stack). On
+wasm32 the browser provides TLS, so no TLS feature is needed there.
+
 ### Feature Flags
 
 | Feature | Default | Description |
 |---------|---------|-------------|
 | `query` | Yes | Query builder (select, insert, update, delete, upsert, rpc) |
 | `derive` | Yes | `#[derive(Table)]` proc macro |
-| `auth` | No | GoTrue authentication client |
+| `auth` | No | GoTrue authentication client (with local JWT verification for `get_claims`) |
 | `realtime` | No | WebSocket realtime subscriptions |
 | `storage` | No | Object storage client |
 | `functions` | No | Edge Functions client |

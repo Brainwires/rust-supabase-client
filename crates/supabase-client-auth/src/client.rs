@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use base64::Engine;
@@ -6,20 +7,57 @@ use serde_json::{json, Value as JsonValue};
 use sha2::{Digest, Sha256};
 use supabase_client_core::http::{read_error_body, sensitive_header};
 use supabase_client_core::{platform, AccessToken};
-use tokio::sync::{broadcast, Mutex, RwLock};
+use tokio::sync::{broadcast, Mutex, Notify, OnceCell, RwLock};
 use url::Url;
 
 use crate::admin::AdminClient;
 use crate::error::{AuthError, AuthErrorCode, GoTrueErrorResponse};
+use crate::jwt::{self, VerifiedClaims};
 use crate::params::{
     MfaChallengeParams, MfaEnrollParams, MfaVerifyParams, OAuthAuthorizeUrlParams,
-    OAuthTokenExchangeParams, ResendParams, SignInWithIdTokenParams, SsoSignInParams,
-    UpdateUserParams, VerifyOtpParams,
+    OAuthTokenExchangeParams, ResendParams, SignInAnonymouslyParams, SignInWithIdTokenParams,
+    SignInWithOtpParams, SignInWithPasswordParams, SignUpParams, SsoSignInParams, UpdateUserParams,
+    VerifyOtpParams,
 };
+use crate::store::{MemoryStore, SessionStore};
 use crate::types::*;
 
 /// Broadcast channel capacity for auth state change events.
 const EVENT_CHANNEL_CAPACITY: usize = 64;
+
+/// How long a fetched JWKS is trusted before `get_claims` re-fetches it
+/// (`supabase-js` `JWKS_TTL`).
+#[cfg(feature = "jwt-verify")]
+const JWKS_TTL_SECS: i64 = 10 * 60;
+
+/// Least time between two JWKS fetches made by `get_claims`. A token whose
+/// `kid` is not in the cached JWKS triggers a re-fetch at most this often;
+/// in between such tokens go straight to `GET /user`, so a flood of tokens
+/// with made-up `kid`s cannot turn into a flood of JWKS requests.
+#[cfg(feature = "jwt-verify")]
+const JWKS_REFETCH_INTERVAL_SECS: i64 = 30;
+
+/// Request timeout for the JWKS fetch.
+const JWKS_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `code_challenge_method` sent with PKCE requests (GoTrue accepts `s256`
+/// and `plain`; `supabase-js` sends lowercase).
+const PKCE_CHALLENGE_METHOD: &str = "s256";
+
+/// Suffix appended to the stored PKCE verifier by `reset_password_for_email`,
+/// so the code exchange knows to emit `PasswordRecovery` (same convention as
+/// `supabase-js`).
+const PKCE_RECOVERY_SUFFIX: &str = "recovery";
+
+/// A running auto-refresh loop.
+struct RefreshTask {
+    handle: platform::SpawnHandle,
+    /// Asks the loop to exit at its next sleep, never mid-refresh. `Notify`
+    /// keeps the signal as a permit if the loop is busy when it arrives.
+    cancel: Arc<Notify>,
+    /// Set by the loop once it has exited.
+    done: Arc<AtomicBool>,
+}
 
 /// Auto-refresh task state. Guarded by a std mutex that is never held across
 /// an `.await`, so starting and stopping never races or silently drops a handle.
@@ -27,10 +65,35 @@ const EVENT_CHANNEL_CAPACITY: usize = 64;
 struct AutoRefreshState {
     /// The configuration the user asked for; `None` once stopped explicitly.
     config: Option<AutoRefreshConfig>,
-    handle: Option<platform::SpawnHandle>,
+    task: Option<RefreshTask>,
+    /// Loops that were cancelled while a refresh was in flight and are
+    /// finishing it. Their handles are kept until they report `done`: an
+    /// aborted refresh could lose a rotated refresh token (and on wasm32
+    /// dropping a `SpawnHandle` aborts the task).
+    retiring: Vec<RefreshTask>,
 }
 
-struct AuthClientInner {
+/// A JWKS fetched from `/.well-known/jwks.json`, trusted for [`JWKS_TTL_SECS`].
+#[cfg(feature = "jwt-verify")]
+struct JwksCache {
+    keys: Vec<Jwk>,
+    fetched_at: i64,
+}
+
+/// JWKS cache state used by `get_claims`. Guarded by a std mutex that is
+/// never held across an `.await`.
+#[cfg(feature = "jwt-verify")]
+#[derive(Default)]
+struct JwksState {
+    cache: Option<JwksCache>,
+    /// When the last fetch was started (successful or not).
+    last_attempt: Option<i64>,
+    /// Number of fetches started so far; lets a caller that waited for the
+    /// fetch lock see that someone else fetched in the meantime.
+    attempts: u64,
+}
+
+pub(crate) struct AuthClientInner {
     http: reqwest::Client,
     base_url: Url,
     api_key: String,
@@ -43,6 +106,18 @@ struct AuthClientInner {
     /// Shared slot that mirrors the stored session's access token, so other
     /// clients built from the same `SupabaseClient` use the user's JWT.
     token_sink: Option<AccessToken>,
+    /// Where the session (and PKCE verifier) is persisted.
+    storage: Arc<dyn SessionStore>,
+    storage_key: String,
+    flow_type: FlowType,
+    /// Set once the session has been loaded from `storage` (see `initialize`).
+    initialized: OnceCell<()>,
+    #[cfg(feature = "jwt-verify")]
+    jwks: std::sync::Mutex<JwksState>,
+    /// Single-flight lock for JWKS fetches: held only by the caller doing the
+    /// fetch, never while the cache is merely read.
+    #[cfg(feature = "jwt-verify")]
+    jwks_fetch: Mutex<()>,
 }
 
 impl AuthClientInner {
@@ -52,10 +127,19 @@ impl AuthClientInner {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Abort the background task (if any), keeping the configuration.
-    fn abort_auto_refresh_task(&self) {
-        if let Some(mut handle) = self.auto_refresh_state().handle.take() {
-            abort_handle(&mut handle);
+    /// Ask the background task (if any) to stop, keeping the configuration.
+    ///
+    /// The task exits at its next tick; a refresh that is in flight runs to
+    /// completion (its result is still guarded by the session's refresh
+    /// token, so a sign-out that raced it wins).
+    fn cancel_auto_refresh_task(&self) {
+        let mut state = self.auto_refresh_state();
+        state
+            .retiring
+            .retain(|task| !task.done.load(Ordering::Acquire));
+        if let Some(task) = state.task.take() {
+            task.cancel.notify_one();
+            state.retiring.push(task);
         }
     }
 
@@ -64,13 +148,63 @@ impl AuthClientInner {
             sink.replace(session.map(|s| s.access_token.clone()));
         }
     }
+
+    /// Replace the stored session while holding its write lock: memory, the
+    /// shared token slot and persistent storage change together, so no other
+    /// writer can interleave between them.
+    async fn commit_session(&self, guard: &mut Option<Session>, session: Option<Session>) {
+        self.sync_token_sink(session.as_ref());
+        self.persist(session.as_ref()).await;
+        *guard = session;
+    }
+
+    /// Write `session` to the session store (or remove it). Storage failures
+    /// are logged, not returned: the in-memory session keeps working.
+    async fn persist(&self, session: Option<&Session>) {
+        let result = match session {
+            Some(session) => match serde_json::to_string(session) {
+                Ok(json) => self.storage.set_item(&self.storage_key, &json).await,
+                Err(e) => Err(AuthError::Serialization(e)),
+            },
+            None => self.storage.remove_item(&self.storage_key).await,
+        };
+        if let Err(err) = result {
+            tracing::warn!(error = %err, key = %self.storage_key, "failed to persist auth session");
+        }
+    }
+
+    fn code_verifier_key(&self) -> String {
+        format!("{}-code-verifier", self.storage_key)
+    }
+
+    /// Remove the stored PKCE verifier (best effort).
+    async fn discard_code_verifier(&self) {
+        if let Err(err) = self.storage.remove_item(&self.code_verifier_key()).await {
+            tracing::warn!(error = %err, "failed to remove PKCE code verifier from storage");
+        }
+    }
+
+    /// The margin `get_session` uses: the auto-refresh margin if configured,
+    /// else [`DEFAULT_REFRESH_MARGIN`].
+    fn refresh_margin(&self) -> std::time::Duration {
+        self.auto_refresh_state()
+            .config
+            .as_ref()
+            .map(|c| c.refresh_margin)
+            .unwrap_or(DEFAULT_REFRESH_MARGIN)
+    }
 }
 
 impl Drop for AuthClientInner {
     fn drop(&mut self) {
-        // The refresh task only holds a Weak reference, so it cannot keep the
-        // client alive; abort it so it does not linger until its next tick.
-        self.abort_auto_refresh_task();
+        // The refresh tasks only hold a Weak reference, so they cannot keep
+        // the client alive; abort them so they do not linger until their
+        // next tick. Nothing can observe a refresh result any more.
+        let mut state = self.auto_refresh_state();
+        let tasks = state.task.take().into_iter();
+        for mut task in tasks.chain(state.retiring.drain(..)) {
+            abort_handle(&mut task.handle);
+        }
     }
 }
 
@@ -84,6 +218,73 @@ impl std::fmt::Debug for AuthClientInner {
         f.debug_struct("AuthClientInner")
             .field("base_url", &self.base_url)
             .field("api_key", &"***")
+            .field("storage_key", &self.storage_key)
+            .field("flow_type", &self.flow_type)
+            .finish()
+    }
+}
+
+/// Options for [`AuthClient::with_options`].
+///
+/// Mirrors the `auth` options of `supabase-js` `createClient`: `storage`,
+/// `storageKey`, `flowType`.
+#[derive(Clone, Default)]
+pub struct AuthClientOptions {
+    /// Where the session is persisted. Default: an in-memory [`MemoryStore`].
+    pub storage: Option<Arc<dyn SessionStore>>,
+    /// Key the session is stored under. Default: `sb-<project-ref>-auth-token`,
+    /// the project ref being the first label of the URL's host (so
+    /// `sb-localhost-auth-token` for a local stack). The PKCE verifier is
+    /// stored under `<storage_key>-code-verifier`.
+    pub storage_key: Option<String>,
+    /// `Implicit` (default) or `Pkce`; see [`FlowType`].
+    pub flow_type: FlowType,
+    /// Slot that mirrors the session's access token, see
+    /// [`AuthClient::with_token_sink`].
+    pub token_sink: Option<AccessToken>,
+}
+
+impl AuthClientOptions {
+    /// Default options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Persist the session in `store`.
+    pub fn storage(mut self, store: impl SessionStore) -> Self {
+        self.storage = Some(Arc::new(store));
+        self
+    }
+
+    /// Store the session under `key` instead of the default.
+    pub fn storage_key(mut self, key: impl Into<String>) -> Self {
+        self.storage_key = Some(key.into());
+        self
+    }
+
+    /// Use `flow_type` for the redirect-based flows.
+    pub fn flow_type(mut self, flow_type: FlowType) -> Self {
+        self.flow_type = flow_type;
+        self
+    }
+
+    /// Mirror the session's access token into `token`.
+    pub fn token_sink(mut self, token: AccessToken) -> Self {
+        self.token_sink = Some(token);
+        self
+    }
+}
+
+impl std::fmt::Debug for AuthClientOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthClientOptions")
+            .field(
+                "storage",
+                &self.storage.as_ref().map(|_| "<custom SessionStore>"),
+            )
+            .field("storage_key", &self.storage_key)
+            .field("flow_type", &self.flow_type)
+            .field("token_sink", &self.token_sink)
             .finish()
     }
 }
@@ -91,8 +292,9 @@ impl std::fmt::Debug for AuthClientInner {
 /// HTTP client for Supabase GoTrue auth API.
 ///
 /// Communicates with GoTrue REST endpoints at `/auth/v1/...`.
-/// Provides built-in session state management, event broadcasting,
-/// and optional automatic token refresh.
+/// Provides built-in session state management (persisted through a
+/// [`SessionStore`]), event broadcasting, and optional automatic token
+/// refresh.
 ///
 /// # Example
 /// ```ignore
@@ -101,24 +303,36 @@ impl std::fmt::Debug for AuthClientInner {
 /// let auth = AuthClient::new("https://your-project.supabase.co", "your-anon-key")?;
 /// let session = auth.sign_in_with_password_email("user@example.com", "password").await?;
 ///
-/// // Session is automatically stored — retrieve it later:
-/// let stored = auth.get_session().await;
+/// // Session is automatically stored — retrieve it later (refreshed if it
+/// // is about to expire):
+/// let stored = auth.get_session().await?;
 ///
 /// // Subscribe to auth state changes:
 /// let mut sub = auth.on_auth_state_change();
 /// ```
 #[derive(Debug, Clone)]
 pub struct AuthClient {
-    inner: Arc<AuthClientInner>,
+    pub(crate) inner: Arc<AuthClientInner>,
 }
 
 impl AuthClient {
-    /// Create a new auth client.
+    /// Create a new auth client with default options (in-memory session
+    /// store, implicit flow).
     ///
     /// `supabase_url` is the project URL (e.g., `https://your-project.supabase.co`).
-    /// `api_key` is the Supabase anon key, sent as the `apikey` header.
+    /// `api_key` is the Supabase anon / publishable key, sent as the `apikey` header.
     pub fn new(supabase_url: &str, api_key: &str) -> Result<Self, AuthError> {
-        Self::build(supabase_url, api_key, None)
+        Self::build(supabase_url, api_key, AuthClientOptions::default())
+    }
+
+    /// Create an auth client with explicit [`AuthClientOptions`] (session
+    /// store, storage key, flow type, token sink).
+    pub fn with_options(
+        supabase_url: &str,
+        api_key: &str,
+        options: AuthClientOptions,
+    ) -> Result<Self, AuthError> {
+        Self::build(supabase_url, api_key, options)
     }
 
     /// Create an auth client that mirrors its session's access token into
@@ -126,19 +340,24 @@ impl AuthClient {
     ///
     /// `SupabaseClient::auth()` uses this with the client's shared token slot,
     /// so the query, storage, functions, GraphQL and realtime clients created
-    /// from the same `SupabaseClient` send the signed-in user's JWT.
+    /// from the same `SupabaseClient` send the signed-in user's JWT. Unlike
+    /// `SupabaseClient::auth()`, every call creates an independent client.
     pub fn with_token_sink(
         supabase_url: &str,
         api_key: &str,
         token: AccessToken,
     ) -> Result<Self, AuthError> {
-        Self::build(supabase_url, api_key, Some(token))
+        Self::build(
+            supabase_url,
+            api_key,
+            AuthClientOptions::new().token_sink(token),
+        )
     }
 
     fn build(
         supabase_url: &str,
         api_key: &str,
-        token_sink: Option<AccessToken>,
+        options: AuthClientOptions,
     ) -> Result<Self, AuthError> {
         let base = supabase_url.trim_end_matches('/');
         let base_url = Url::parse(&format!("{}/auth/v1", base))?;
@@ -158,14 +377,27 @@ impl AuthClient {
         );
         default_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
-        let builder = reqwest::Client::builder().default_headers(default_headers);
-        // reqwest's wasm backend has no connect timeout
-        #[cfg(not(target_arch = "wasm32"))]
-        let builder = builder.connect_timeout(std::time::Duration::from_secs(10));
-        let http = builder.build().map_err(AuthError::Http)?;
+        // Same-origin redirects only (the `apikey` header is never sent to
+        // another origin) and a connect timeout, on native targets.
+        let http = supabase_client_core::http::client_builder()
+            .default_headers(default_headers)
+            .build()
+            .map_err(AuthError::Http)?;
 
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let storage_key = options
+            .storage_key
+            .unwrap_or_else(|| default_storage_key(&base_url));
+        if storage_key.is_empty() {
+            return Err(AuthError::InvalidConfig(
+                "storage_key must not be empty".to_string(),
+            ));
+        }
 
+        // wasm32 is single-threaded and some fields are deliberately not Send/Sync
+        // there (the `SessionStore` and refresh task handles);
+        // on native targets the inner struct is Send + Sync.
+        #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
         Ok(Self {
             inner: Arc::new(AuthClientInner {
                 http,
@@ -175,9 +407,60 @@ impl AuthClient {
                 event_tx,
                 auto_refresh: std::sync::Mutex::new(AutoRefreshState::default()),
                 refresh_lock: Mutex::new(()),
-                token_sink,
+                token_sink: options.token_sink,
+                storage: options
+                    .storage
+                    .unwrap_or_else(|| Arc::new(MemoryStore::new())),
+                storage_key,
+                flow_type: options.flow_type,
+                initialized: OnceCell::new(),
+                #[cfg(feature = "jwt-verify")]
+                jwks: std::sync::Mutex::new(JwksState::default()),
+                #[cfg(feature = "jwt-verify")]
+                jwks_fetch: Mutex::new(()),
             }),
         })
+    }
+
+    /// The shared auth client for `slot`, creating it on first use.
+    ///
+    /// Used by `SupabaseClient::auth()`: every call for the same
+    /// `SupabaseClient` (identified by its access-token slot) returns a handle
+    /// to the same client while one is alive, so there is one session, one
+    /// refresh lock and one auto-refresh loop writing the slot. When the
+    /// client already exists `options` are ignored (with a warning if they
+    /// are not the defaults).
+    pub(crate) fn shared_for_slot(
+        supabase_url: &str,
+        api_key: &str,
+        slot: AccessToken,
+        options: Option<AuthClientOptions>,
+    ) -> Result<Self, AuthError> {
+        with_shared_registry(|registry| {
+            registry.retain(|(_, weak)| weak.strong_count() > 0);
+            if let Some(inner) = registry
+                .iter()
+                .find(|(s, _)| s.ptr_eq(&slot))
+                .and_then(|(_, weak)| weak.upgrade())
+            {
+                if options.is_some() {
+                    tracing::warn!(
+                        "auth_with_options: the auth client for this SupabaseClient already \
+                         exists; the options are ignored"
+                    );
+                }
+                return Ok(Self { inner });
+            }
+            let options = options.unwrap_or_default().token_sink(slot.clone());
+            let client = Self::build(supabase_url, api_key, options)?;
+            registry.push((slot, Arc::downgrade(&client.inner)));
+            Ok(client)
+        })
+    }
+
+    /// Whether two handles refer to the same client (same session state).
+    pub fn ptr_eq(&self, other: &AuthClient) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     /// Get the base URL for the auth API.
@@ -185,20 +468,134 @@ impl AuthClient {
         &self.inner.base_url
     }
 
+    /// The key the session is persisted under in the [`SessionStore`].
+    pub fn storage_key(&self) -> &str {
+        &self.inner.storage_key
+    }
+
+    /// The flow type used by the redirect-based sign-in methods.
+    pub fn flow_type(&self) -> FlowType {
+        self.inner.flow_type
+    }
+
+    /// The session store.
+    pub fn storage(&self) -> &Arc<dyn SessionStore> {
+        &self.inner.storage
+    }
+
     // ─── Session State Management ─────────────────────────────
 
-    /// Get the currently stored session (no network call).
+    /// Load the session from the [`SessionStore`], refreshing it if it has
+    /// expired or is about to.
     ///
-    /// Returns `None` if no session has been stored (e.g., user hasn't signed in yet).
-    pub async fn get_session(&self) -> Option<Session> {
+    /// Runs at most once per client (later calls just return the current
+    /// session); `get_session()` and the first `next()` of a subscription
+    /// call it for you, so you only need it to control *when* the storage
+    /// read and possible refresh happen. A session set before this call
+    /// (sign-in, `set_session`) takes precedence over the stored one.
+    ///
+    /// Mirrors `supabase.auth.initialize()`. A storage read error is
+    /// returned and the load is retried on the next call; a transient refresh
+    /// error is logged and the (expired) stored session is kept so a later
+    /// `get_session()` can retry.
+    pub async fn initialize(&self) -> Result<Option<Session>, AuthError> {
+        self.inner
+            .initialized
+            .get_or_try_init(|| recover_session(&self.inner))
+            .await?;
+        Ok(self.inner.session.read().await.clone())
+    }
+
+    /// Run `initialize()` if it has not run yet, ignoring (but logging) its
+    /// error.
+    async fn ensure_initialized(&self) {
+        if self.inner.initialized.initialized() {
+            return;
+        }
+        if let Err(err) = self.initialize().await {
+            tracing::warn!(error = %err, "failed to load the auth session from storage");
+        }
+    }
+
+    /// The stored session as is (after `initialize()`), without refreshing.
+    pub(crate) async fn stored_session(&self) -> Option<Session> {
+        self.ensure_initialized().await;
         self.inner.session.read().await.clone()
     }
 
-    /// Set/replace the stored session and emit `SignedIn`.
+    /// Get the current session, refreshing it first if it has expired or
+    /// expires within the refresh margin (90 s by default, or the
+    /// [`AutoRefreshConfig::refresh_margin`] in use).
     ///
-    /// Use this to restore a session from external storage (e.g., persisted tokens).
-    /// If `expires_at` is missing it is filled in from `expires_in`.
-    pub async fn set_session(&self, session: Session) {
+    /// Mirrors `supabase.auth.getSession()`. Returns `Ok(None)` when nobody is
+    /// signed in. If the refresh fails but the stored token has not actually
+    /// expired yet, the stored session is returned; otherwise the error is.
+    /// A refresh token GoTrue rejects clears the session (`SignedOut`).
+    pub async fn get_session(&self) -> Result<Option<Session>, AuthError> {
+        self.ensure_initialized().await;
+        let Some(session) = self.inner.session.read().await.clone() else {
+            return Ok(None);
+        };
+        if !should_refresh(&session, &self.inner.refresh_margin()) {
+            return Ok(Some(session));
+        }
+        match refresh_stored_session(&self.inner, &session.refresh_token).await {
+            Ok(refreshed) => Ok(Some(refreshed)),
+            Err(AuthError::NoSession) => Ok(None),
+            Err(err) => match self.inner.session.read().await.clone() {
+                Some(stored) if !is_expired(&stored) => Ok(Some(stored)),
+                _ => Err(err),
+            },
+        }
+    }
+
+    /// Set the session from an access token and refresh token, validating
+    /// them first, then emit `SignedIn`.
+    ///
+    /// Mirrors `supabase.auth.setSession({ access_token, refresh_token })`:
+    /// if the access token has not expired its user is fetched from GoTrue
+    /// (`GET /user`) and the session is built from it; if it has expired (or
+    /// carries no `exp`) the refresh token is used to get a new session,
+    /// which emits `TokenRefreshed` instead.
+    pub async fn set_session(
+        &self,
+        access_token: &str,
+        refresh_token: &str,
+    ) -> Result<Session, AuthError> {
+        if access_token.is_empty() || refresh_token.is_empty() {
+            return Err(AuthError::InvalidInput(
+                "set_session needs both an access token and a refresh token".to_string(),
+            ));
+        }
+        let claims = jwt::decode_claims_unverified(access_token)?;
+        let now = now_secs();
+        match claims.get("exp").and_then(JsonValue::as_i64) {
+            Some(exp) if exp > now => {
+                let user = self.get_user(access_token).await?;
+                let session = Session {
+                    access_token: access_token.to_string(),
+                    refresh_token: refresh_token.to_string(),
+                    expires_in: exp - now,
+                    expires_at: Some(exp),
+                    token_type: "bearer".to_string(),
+                    user,
+                };
+                self.store_session(&session, AuthChangeEvent::SignedIn)
+                    .await;
+                Ok(session)
+            }
+            _ => self.refresh_session(refresh_token).await,
+        }
+    }
+
+    /// Set/replace the stored session as given, without validating it, and
+    /// emit `SignedIn`.
+    ///
+    /// Use this to restore a session you obtained elsewhere; prefer
+    /// [`set_session`](Self::set_session), which checks the tokens with
+    /// GoTrue, or a [`SessionStore`], which restores sessions for you. If
+    /// `expires_at` is missing it is filled in from `expires_in`.
+    pub async fn set_session_unchecked(&self, session: Session) {
         self.store_session(&session, AuthChangeEvent::SignedIn)
             .await;
     }
@@ -216,10 +613,13 @@ impl AuthClient {
     /// Subscribe to auth state change events.
     ///
     /// Returns an [`AuthSubscription`] that receives events via [`next()`](AuthSubscription::next).
-    /// Multiple subscriptions can be active simultaneously.
+    /// The first event is always `InitialSession` with the current session
+    /// (see [`AuthSubscription`]). Multiple subscriptions can be active
+    /// simultaneously.
     pub fn on_auth_state_change(&self) -> AuthSubscription {
         AuthSubscription {
             rx: self.inner.event_tx.subscribe(),
+            initial: Some(Arc::downgrade(&self.inner)),
         }
     }
 
@@ -239,38 +639,37 @@ impl AuthClient {
     /// the last clone of the client is dropped. Signing out stops the task;
     /// the next sign-in (or `set_session`) starts it again with the same
     /// configuration until [`stop_auto_refresh`](Self::stop_auto_refresh) is called.
+    /// Calling this while a task is running replaces it; a refresh that task
+    /// has in flight is allowed to finish.
     ///
     /// On native targets this must be called from within a Tokio runtime.
     pub fn start_auto_refresh_with(&self, config: AutoRefreshConfig) {
+        self.inner.cancel_auto_refresh_task();
         let mut state = self.inner.auto_refresh_state();
-        if let Some(mut old) = state.handle.take() {
-            abort_handle(&mut old);
-        }
         state.config = Some(config.clone());
-        state.handle = Some(spawn_auto_refresh(&self.inner, config));
+        state.task = Some(spawn_auto_refresh(&self.inner, config));
     }
 
     /// Stop automatic token refresh.
+    ///
+    /// A refresh that is in flight is allowed to finish; no new one starts.
     pub fn stop_auto_refresh(&self) {
-        let mut state = self.inner.auto_refresh_state();
-        state.config = None;
-        if let Some(mut handle) = state.handle.take() {
-            abort_handle(&mut handle);
-        }
+        self.inner.cancel_auto_refresh_task();
+        self.inner.auto_refresh_state().config = None;
     }
 
     /// Whether the auto-refresh task is currently running.
     pub fn is_auto_refresh_running(&self) -> bool {
-        self.inner.auto_refresh_state().handle.is_some()
+        self.inner.auto_refresh_state().task.is_some()
     }
 
     /// Restart the auto-refresh task after a sign-in if the user enabled it
     /// and it was stopped by a sign-out.
     fn resume_auto_refresh(&self) {
         let mut state = self.inner.auto_refresh_state();
-        if state.handle.is_none() {
+        if state.task.is_none() {
             if let Some(config) = state.config.clone() {
-                state.handle = Some(spawn_auto_refresh(&self.inner, config));
+                state.task = Some(spawn_auto_refresh(&self.inner, config));
             }
         }
     }
@@ -279,10 +678,12 @@ impl AuthClient {
 
     /// Get the user from the stored session (calls GoTrue `/user`).
     ///
+    /// The session is refreshed first if it is about to expire (see
+    /// [`get_session`](Self::get_session)).
+    ///
     /// Returns `AuthError::NoSession` if no session is stored.
     pub async fn get_session_user(&self) -> Result<User, AuthError> {
-        let session = self.inner.session.read().await.clone();
-        match session {
+        match self.get_session().await? {
             Some(s) => self.get_user(&s.access_token).await,
             None => Err(AuthError::NoSession),
         }
@@ -297,8 +698,8 @@ impl AuthClient {
     ///
     /// Returns `AuthError::NoSession` if no session is stored.
     pub async fn refresh_current_session(&self) -> Result<Session, AuthError> {
-        let used = match self.inner.session.read().await.as_ref() {
-            Some(s) => s.refresh_token.clone(),
+        let used = match self.stored_session().await {
+            Some(s) => s.refresh_token,
             None => return Err(AuthError::NoSession),
         };
         refresh_stored_session(&self.inner, &used).await
@@ -315,14 +716,59 @@ impl AuthClient {
     ///
     /// Returns `AuthError::NoSession` if no session is stored.
     pub async fn sign_out_current_with_scope(&self, scope: SignOutScope) -> Result<(), AuthError> {
-        let session = self.inner.session.read().await.clone();
-        match session {
+        match self.stored_session().await {
             Some(s) => self.sign_out_with_scope(&s.access_token, scope).await,
             None => Err(AuthError::NoSession),
         }
     }
 
     // ─── Sign Up ───────────────────────────────────────────────
+
+    /// Sign up a new user with email or phone and password.
+    ///
+    /// Mirrors `supabase.auth.signUp(params)`. Supports user metadata,
+    /// `email_redirect_to` (sent as the `redirect_to` query parameter),
+    /// captcha and the phone channel; in the PKCE flow the confirmation
+    /// link completes through [`exchange_code_for_session`](Self::exchange_code_for_session).
+    /// If the response includes a session, it is stored and `SignedIn` is emitted.
+    pub async fn sign_up(&self, params: SignUpParams) -> Result<AuthResponse, AuthError> {
+        if params.email.is_none() == params.phone.is_none() {
+            return Err(AuthError::InvalidInput(
+                "sign_up needs exactly one of email or phone".to_string(),
+            ));
+        }
+        let mut body = json!({ "password": params.password });
+        if let Some(email) = &params.email {
+            body["email"] = json!(email);
+        }
+        if let Some(phone) = &params.phone {
+            body["phone"] = json!(phone);
+            body["channel"] = json!(params.channel.unwrap_or(OtpChannel::Sms));
+        }
+        if let Some(data) = params.data {
+            body["data"] = data;
+        }
+        add_captcha(&mut body, params.captcha_token.as_deref());
+
+        let mut url = self.fixed_url(&["signup"]);
+        let mut pkce = false;
+        if params.email.is_some() {
+            if let Some(redirect) = &params.email_redirect_to {
+                url.query_pairs_mut().append_pair("redirect_to", redirect);
+            }
+            pkce = self.add_pkce_to_body(&mut body, false).await?;
+        }
+        let result = async {
+            let resp = self.inner.http.post(url).json(&body).send().await?;
+            self.handle_auth_response(resp).await
+        }
+        .await;
+        let auth_resp = self.finish_pkce_request(pkce, result).await?;
+        if let Some(session) = &auth_resp.session {
+            self.store_session(session, AuthChangeEvent::SignedIn).await;
+        }
+        Ok(auth_resp)
+    }
 
     /// Sign up a new user with email and password.
     ///
@@ -333,8 +779,7 @@ impl AuthClient {
         email: &str,
         password: &str,
     ) -> Result<AuthResponse, AuthError> {
-        self.sign_up_with_email_and_data(email, password, None)
-            .await
+        self.sign_up(SignUpParams::email(email, password)).await
     }
 
     /// Sign up a new user with email, password, and custom user metadata.
@@ -347,21 +792,9 @@ impl AuthClient {
         password: &str,
         data: Option<JsonValue>,
     ) -> Result<AuthResponse, AuthError> {
-        let mut body = json!({
-            "email": email,
-            "password": password,
-        });
-        if let Some(data) = data {
-            body["data"] = data;
-        }
-
-        let url = self.fixed_url(&["signup"]);
-        let resp = self.inner.http.post(url).json(&body).send().await?;
-        let auth_resp = self.handle_auth_response(resp).await?;
-        if let Some(session) = &auth_resp.session {
-            self.store_session(session, AuthChangeEvent::SignedIn).await;
-        }
-        Ok(auth_resp)
+        let mut params = SignUpParams::email(email, password);
+        params.data = data;
+        self.sign_up(params).await
     }
 
     /// Sign up a new user with phone and password.
@@ -373,21 +806,40 @@ impl AuthClient {
         phone: &str,
         password: &str,
     ) -> Result<AuthResponse, AuthError> {
-        let body = json!({
-            "phone": phone,
-            "password": password,
-        });
-
-        let url = self.fixed_url(&["signup"]);
-        let resp = self.inner.http.post(url).json(&body).send().await?;
-        let auth_resp = self.handle_auth_response(resp).await?;
-        if let Some(session) = &auth_resp.session {
-            self.store_session(session, AuthChangeEvent::SignedIn).await;
-        }
-        Ok(auth_resp)
+        self.sign_up(SignUpParams::phone(phone, password)).await
     }
 
     // ─── Sign In ───────────────────────────────────────────────
+
+    /// Sign in with email or phone and password, with an optional captcha token.
+    ///
+    /// Mirrors `supabase.auth.signInWithPassword(params)`.
+    /// Stores the session and emits `SignedIn`.
+    pub async fn sign_in_with_password(
+        &self,
+        params: SignInWithPasswordParams,
+    ) -> Result<Session, AuthError> {
+        if params.email.is_none() == params.phone.is_none() {
+            return Err(AuthError::InvalidInput(
+                "sign_in_with_password needs exactly one of email or phone".to_string(),
+            ));
+        }
+        let mut body = json!({ "password": params.password });
+        if let Some(email) = &params.email {
+            body["email"] = json!(email);
+        }
+        if let Some(phone) = &params.phone {
+            body["phone"] = json!(phone);
+        }
+        add_captcha(&mut body, params.captcha_token.as_deref());
+
+        let url = self.fixed_url_with_query(&["token"], &[("grant_type", "password")]);
+        let resp = self.inner.http.post(url).json(&body).send().await?;
+        let session = self.handle_session_response(resp).await?;
+        self.store_session(&session, AuthChangeEvent::SignedIn)
+            .await;
+        Ok(session)
+    }
 
     /// Sign in with email and password.
     ///
@@ -398,17 +850,8 @@ impl AuthClient {
         email: &str,
         password: &str,
     ) -> Result<Session, AuthError> {
-        let body = json!({
-            "email": email,
-            "password": password,
-        });
-
-        let url = self.fixed_url_with_query(&["token"], &[("grant_type", "password")]);
-        let resp = self.inner.http.post(url).json(&body).send().await?;
-        let session = self.handle_session_response(resp).await?;
-        self.store_session(&session, AuthChangeEvent::SignedIn)
-            .await;
-        Ok(session)
+        self.sign_in_with_password(SignInWithPasswordParams::email(email, password))
+            .await
     }
 
     /// Sign in with phone and password.
@@ -420,30 +863,61 @@ impl AuthClient {
         phone: &str,
         password: &str,
     ) -> Result<Session, AuthError> {
-        let body = json!({
-            "phone": phone,
-            "password": password,
-        });
+        self.sign_in_with_password(SignInWithPasswordParams::phone(phone, password))
+            .await
+    }
 
-        let url = self.fixed_url_with_query(&["token"], &[("grant_type", "password")]);
-        let resp = self.inner.http.post(url).json(&body).send().await?;
-        let session = self.handle_session_response(resp).await?;
-        self.store_session(&session, AuthChangeEvent::SignedIn)
-            .await;
-        Ok(session)
+    /// Send a magic link / OTP to an email address or phone number.
+    ///
+    /// Mirrors `supabase.auth.signInWithOtp(params)`. Supports
+    /// `email_redirect_to` (sent as the `redirect_to` query parameter),
+    /// `should_create_user` (`create_user`), user metadata, captcha and the
+    /// phone channel. In the PKCE flow the magic link completes through
+    /// [`exchange_code_for_session`](Self::exchange_code_for_session).
+    pub async fn sign_in_with_otp(&self, params: SignInWithOtpParams) -> Result<(), AuthError> {
+        if params.email.is_none() == params.phone.is_none() {
+            return Err(AuthError::InvalidInput(
+                "sign_in_with_otp needs exactly one of email or phone".to_string(),
+            ));
+        }
+        let mut body = json!({});
+        if let Some(email) = &params.email {
+            body["email"] = json!(email);
+        }
+        if let Some(phone) = &params.phone {
+            body["phone"] = json!(phone);
+            body["channel"] = json!(params.channel.unwrap_or(OtpChannel::Sms));
+        }
+        if let Some(create) = params.should_create_user {
+            body["create_user"] = json!(create);
+        }
+        if let Some(data) = params.data {
+            body["data"] = data;
+        }
+        add_captcha(&mut body, params.captcha_token.as_deref());
+
+        let mut url = self.fixed_url(&["otp"]);
+        let mut pkce = false;
+        if params.email.is_some() {
+            if let Some(redirect) = &params.email_redirect_to {
+                url.query_pairs_mut().append_pair("redirect_to", redirect);
+            }
+            pkce = self.add_pkce_to_body(&mut body, false).await?;
+        }
+        let result = async {
+            let resp = self.inner.http.post(url).json(&body).send().await?;
+            self.handle_empty_response(resp).await
+        }
+        .await;
+        self.finish_pkce_request(pkce, result).await
     }
 
     /// Send a magic link / OTP to an email address.
     ///
     /// Mirrors `supabase.auth.signInWithOtp({ email })`.
     pub async fn sign_in_with_otp_email(&self, email: &str) -> Result<(), AuthError> {
-        let body = json!({
-            "email": email,
-        });
-
-        let url = self.fixed_url(&["otp"]);
-        let resp = self.inner.http.post(url).json(&body).send().await?;
-        self.handle_empty_response(resp).await
+        self.sign_in_with_otp(SignInWithOtpParams::email(email))
+            .await
     }
 
     /// Send an OTP to a phone number.
@@ -454,26 +928,25 @@ impl AuthClient {
         phone: &str,
         channel: OtpChannel,
     ) -> Result<(), AuthError> {
-        let body = json!({
-            "phone": phone,
-            "channel": channel,
-        });
-
-        let url = self.fixed_url(&["otp"]);
-        let resp = self.inner.http.post(url).json(&body).send().await?;
-        self.handle_empty_response(resp).await
+        self.sign_in_with_otp(SignInWithOtpParams::phone(phone).channel(channel))
+            .await
     }
 
     /// Verify an OTP token.
     ///
     /// Mirrors `supabase.auth.verifyOtp(params)`.
-    /// Stores the session and emits `SignedIn`.
+    /// Stores the session and emits `SignedIn`, or `PasswordRecovery` for
+    /// `OtpType::Recovery`.
     pub async fn verify_otp(&self, params: VerifyOtpParams) -> Result<Session, AuthError> {
         let url = self.fixed_url(&["verify"]);
+        let event = if params.otp_type == OtpType::Recovery {
+            AuthChangeEvent::PasswordRecovery
+        } else {
+            AuthChangeEvent::SignedIn
+        };
         let resp = self.inner.http.post(url).json(&params).send().await?;
         let session = self.handle_session_response(resp).await?;
-        self.store_session(&session, AuthChangeEvent::SignedIn)
-            .await;
+        self.store_session(&session, event).await;
         Ok(session)
     }
 
@@ -482,8 +955,24 @@ impl AuthClient {
     /// Mirrors `supabase.auth.signInAnonymously()`.
     /// Stores the session and emits `SignedIn`.
     pub async fn sign_in_anonymous(&self) -> Result<Session, AuthError> {
+        self.sign_in_anonymously_with(SignInAnonymouslyParams::new())
+            .await
+    }
+
+    /// Sign in anonymously with user metadata and/or a captcha token.
+    ///
+    /// Mirrors `supabase.auth.signInAnonymously({ options: { data, captchaToken } })`.
+    /// Stores the session and emits `SignedIn`.
+    pub async fn sign_in_anonymously_with(
+        &self,
+        params: SignInAnonymouslyParams,
+    ) -> Result<Session, AuthError> {
         let url = self.fixed_url(&["signup"]);
-        let body = json!({});
+        let mut body = json!({});
+        if let Some(data) = params.data {
+            body["data"] = data;
+        }
+        add_captcha(&mut body, params.captcha_token.as_deref());
         let resp = self.inner.http.post(url).json(&body).send().await?;
         let session = self.handle_session_response(resp).await?;
         self.store_session(&session, AuthChangeEvent::SignedIn)
@@ -495,10 +984,14 @@ impl AuthClient {
 
     /// Build the OAuth sign-in URL for a given provider.
     ///
-    /// Returns the URL to redirect the user to. This does not make a network request.
+    /// Returns the URL to redirect the user to. This does not make a network
+    /// request. In the PKCE flow it generates a code challenge, stores the
+    /// verifier in the [`SessionStore`] and adds `code_challenge` /
+    /// `code_challenge_method` to the URL; the redirect then carries a `code`
+    /// for [`exchange_code_for_session`](Self::exchange_code_for_session).
     ///
     /// Mirrors `supabase.auth.signInWithOAuth({ provider, options })`.
-    pub fn get_oauth_sign_in_url(
+    pub async fn get_oauth_sign_in_url(
         &self,
         provider: OAuthProvider,
         redirect_to: Option<&str>,
@@ -514,31 +1007,72 @@ impl AuthClient {
         if let Some(scopes) = scopes {
             url.query_pairs_mut().append_pair("scopes", scopes);
         }
+        self.add_pkce_to_url(&mut url, false).await?;
 
         Ok(url.to_string())
     }
 
-    /// Exchange an auth code (from PKCE flow) for a session.
+    /// Exchange an auth code (from the PKCE flow) for a session.
     ///
-    /// Mirrors `supabase.auth.exchangeCodeForSession(authCode)`.
-    /// Stores the session and emits `SignedIn`.
+    /// Mirrors `supabase.auth.exchangeCodeForSession(authCode)`. When
+    /// `code_verifier` is `None` the verifier stored by the method that
+    /// started the flow is used and removed from the [`SessionStore`]
+    /// afterwards; in the PKCE flow it is an error
+    /// ([`AuthError::PkceVerifierMissing`]) for none to be there.
+    /// Stores the session and emits `SignedIn`, or `PasswordRecovery` when
+    /// the flow was started by [`reset_password_for_email`](Self::reset_password_for_email).
     pub async fn exchange_code_for_session(
         &self,
         code: &str,
         code_verifier: Option<&str>,
     ) -> Result<Session, AuthError> {
-        let mut body = json!({
-            "auth_code": code,
-        });
-        if let Some(verifier) = code_verifier {
+        let mut recovery = false;
+        let mut from_store = false;
+        let verifier = match code_verifier {
+            Some(v) => Some(v.to_string()),
+            None => {
+                let stored = self
+                    .inner
+                    .storage
+                    .get_item(&self.inner.code_verifier_key())
+                    .await?;
+                stored.and_then(|stored| {
+                    from_store = true;
+                    let (verifier, suffix) = match stored.split_once('/') {
+                        Some((v, s)) => (v, Some(s)),
+                        None => (stored.as_str(), None),
+                    };
+                    recovery = suffix == Some(PKCE_RECOVERY_SUFFIX);
+                    Some(verifier.to_string()).filter(|v| !v.is_empty())
+                })
+            }
+        };
+        if verifier.is_none() && self.inner.flow_type == FlowType::Pkce {
+            return Err(AuthError::PkceVerifierMissing);
+        }
+
+        let mut body = json!({ "auth_code": code });
+        if let Some(verifier) = &verifier {
             body["code_verifier"] = json!(verifier);
         }
 
         let url = self.fixed_url_with_query(&["token"], &[("grant_type", "pkce")]);
-        let resp = self.inner.http.post(url).json(&body).send().await?;
-        let session = self.handle_session_response(resp).await?;
-        self.store_session(&session, AuthChangeEvent::SignedIn)
-            .await;
+        let result = async {
+            let resp = self.inner.http.post(url).json(&body).send().await?;
+            self.handle_session_response(resp).await
+        }
+        .await;
+        // Like supabase-js: the verifier is single-use whatever the outcome.
+        if from_store {
+            self.inner.discard_code_verifier().await;
+        }
+        let session = result?;
+        let event = if recovery {
+            AuthChangeEvent::PasswordRecovery
+        } else {
+            AuthChangeEvent::SignedIn
+        };
+        self.store_session(&session, event).await;
         Ok(session)
     }
 
@@ -554,11 +1088,8 @@ impl AuthClient {
     /// [`refresh_current_session`](Self::refresh_current_session).
     pub async fn refresh_session(&self, refresh_token: &str) -> Result<Session, AuthError> {
         let is_stored = self
-            .inner
-            .session
-            .read()
+            .stored_session()
             .await
-            .as_ref()
             .is_some_and(|s| s.refresh_token == refresh_token);
         if is_stored {
             return refresh_stored_session(&self.inner, refresh_token).await;
@@ -588,10 +1119,12 @@ impl AuthClient {
         self.handle_user_response(resp).await
     }
 
-    /// Update the current user's attributes.
+    /// Update the attributes of the user `access_token` belongs to.
     ///
-    /// Mirrors `supabase.auth.updateUser(attributes)`.
-    /// Emits `UserUpdated` and updates the user in the stored session (if any).
+    /// Mirrors `supabase.auth.updateUser(attributes)`. Emits `UserUpdated`;
+    /// the stored session's user is updated only when `access_token` is the
+    /// stored session's access token (the event carries the updated session
+    /// then, `None` otherwise).
     pub async fn update_user(
         &self,
         access_token: &str,
@@ -608,13 +1141,19 @@ impl AuthClient {
             .await?;
         let user = self.handle_user_response(resp).await?;
 
-        // Update the user in the stored session and emit UserUpdated
+        // Update the user in the stored session (if it is the same session)
+        // and emit UserUpdated.
         let mut guard = self.inner.session.write().await;
-        let session_clone = if let Some(session) = guard.as_mut() {
-            session.user = user.clone();
-            Some(session.clone())
-        } else {
-            None
+        let session_clone = match guard.as_ref() {
+            Some(session) if session.access_token == access_token => {
+                let mut updated = session.clone();
+                updated.user = user.clone();
+                self.inner
+                    .commit_session(&mut guard, Some(updated.clone()))
+                    .await;
+                Some(updated)
+            }
+            _ => None,
         };
         drop(guard);
 
@@ -641,7 +1180,9 @@ impl AuthClient {
     ///
     /// Mirrors `supabase.auth.signOut({ scope })`.
     /// For `Global` and `Local`, clears the stored session and emits
-    /// `SignedOut`; `Others` keeps the current session. A 401, 403 or 404
+    /// `SignedOut` — but only if `access_token` is the stored session's
+    /// access token, so signing out some other token never drops the
+    /// current user; `Others` keeps the current session. A 401, 403 or 404
     /// from GoTrue (token already expired or revoked) is treated as success
     /// and still clears the local session.
     pub async fn sign_out_with_scope(
@@ -671,7 +1212,10 @@ impl AuthClient {
         }
         // `others` signs out every *other* session; this one stays valid.
         if scope != SignOutScope::Others {
-            self.emit_signed_out().await;
+            let cleared = clear_session_if(&self.inner, |s| s.access_token == access_token).await;
+            if cleared {
+                self.inner.cancel_auto_refresh_task();
+            }
         }
         Ok(())
     }
@@ -680,27 +1224,36 @@ impl AuthClient {
 
     /// Send a password reset email.
     ///
-    /// Mirrors `supabase.auth.resetPasswordForEmail(email, options)`.
+    /// Mirrors `supabase.auth.resetPasswordForEmail(email, options)`. In the
+    /// PKCE flow the link completes through
+    /// [`exchange_code_for_session`](Self::exchange_code_for_session), which
+    /// then emits `PasswordRecovery`.
     pub async fn reset_password_for_email(
         &self,
         email: &str,
         redirect_to: Option<&str>,
     ) -> Result<(), AuthError> {
-        let body = json!({ "email": email });
+        let mut body = json!({ "email": email });
         // GoTrue reads the redirect from the query string, not the body.
         let mut url = self.fixed_url(&["recover"]);
         if let Some(redirect) = redirect_to {
             url.query_pairs_mut().append_pair("redirect_to", redirect);
         }
-        let resp = self.inner.http.post(url).json(&body).send().await?;
-        self.handle_empty_response(resp).await
+        let pkce = self.add_pkce_to_body(&mut body, true).await?;
+        let result = async {
+            let resp = self.inner.http.post(url).json(&body).send().await?;
+            self.handle_empty_response(resp).await
+        }
+        .await;
+        self.finish_pkce_request(pkce, result).await
     }
 
     // ─── Admin ─────────────────────────────────────────────────
 
     /// Create an admin client using the current API key as the service role key.
     ///
-    /// The API key must be a `service_role` key for admin operations to work.
+    /// The API key must be a privileged key (a `service_role` JWT or an
+    /// `sb_secret_...` key) for admin operations to work.
     ///
     /// Mirrors `supabase.auth.admin`.
     pub fn admin(&self) -> AdminClient<'_> {
@@ -780,7 +1333,7 @@ impl AuthClient {
     /// Verify an MFA challenge with a TOTP/SMS code. Returns a new AAL2 session.
     ///
     /// Mirrors `supabase.auth.mfa.verify()`.
-    /// Stores the session and emits `SignedIn`.
+    /// Stores the session and emits `MfaChallengeVerified`.
     pub async fn mfa_verify(
         &self,
         access_token: &str,
@@ -797,7 +1350,7 @@ impl AuthClient {
             .send()
             .await?;
         let session = self.handle_session_response(resp).await?;
-        self.store_session(&session, AuthChangeEvent::SignedIn)
+        self.store_session(&session, AuthChangeEvent::MfaChallengeVerified)
             .await;
         Ok(session)
     }
@@ -805,7 +1358,7 @@ impl AuthClient {
     /// Combined challenge + verify for TOTP factors (convenience).
     ///
     /// Mirrors `supabase.auth.mfa.challengeAndVerify()`.
-    /// Stores the session and emits `SignedIn`.
+    /// Stores the session and emits `MfaChallengeVerified`.
     pub async fn mfa_challenge_and_verify(
         &self,
         access_token: &str,
@@ -847,7 +1400,9 @@ impl AuthClient {
 
     /// List the user's enrolled MFA factors, categorized by type.
     ///
-    /// Fetches the user object and categorizes its factors.
+    /// Fetches the user object and categorizes its factors: `all` holds
+    /// every factor, `totp` and `phone` only the *verified* ones of that
+    /// type (like `supabase-js`).
     ///
     /// Mirrors `supabase.auth.mfa.listFactors()`.
     pub async fn mfa_list_factors(
@@ -855,23 +1410,15 @@ impl AuthClient {
         access_token: &str,
     ) -> Result<MfaListFactorsResponse, AuthError> {
         let user = self.get_user(access_token).await?;
-        let all = user.factors.unwrap_or_default();
-        let totp = all
-            .iter()
-            .filter(|f| f.factor_type == "totp")
-            .cloned()
-            .collect();
-        let phone = all
-            .iter()
-            .filter(|f| f.factor_type == "phone")
-            .cloned()
-            .collect();
-        Ok(MfaListFactorsResponse { totp, phone, all })
+        Ok(categorize_factors(user.factors.unwrap_or_default()))
     }
 
     /// Get the user's authenticator assurance level.
     ///
-    /// Fetches the user object and inspects factors to determine AAL.
+    /// `current_level` is the `aal` claim of `access_token` (falling back to
+    /// the `amr` claim: `aal2` if an MFA method is listed); `next_level` is
+    /// `aal2` if the user (fetched from GoTrue) has any verified factor of
+    /// any type, otherwise the current level.
     ///
     /// Mirrors `supabase.auth.mfa.getAuthenticatorAssuranceLevel()`.
     pub async fn mfa_get_authenticator_assurance_level(
@@ -880,37 +1427,8 @@ impl AuthClient {
     ) -> Result<AuthenticatorAssuranceLevelInfo, AuthError> {
         let user = self.get_user(access_token).await?;
         let factors = user.factors.unwrap_or_default();
-
-        // Parse AMR claims from the access token (JWT payload)
-        let amr = parse_amr_from_jwt(access_token);
-
-        // current_level: aal2 if AMR contains an MFA method, else aal1
-        let has_mfa_amr = amr
-            .iter()
-            .any(|e| e.method == "totp" || e.method == "phone");
-        let current_level = if !amr.is_empty() {
-            if has_mfa_amr {
-                Some(AuthenticatorAssuranceLevel::Aal2)
-            } else {
-                Some(AuthenticatorAssuranceLevel::Aal1)
-            }
-        } else {
-            Some(AuthenticatorAssuranceLevel::Aal1)
-        };
-
-        // next_level: aal2 if any verified factor exists, else aal1
-        let has_verified_factor = factors.iter().any(|f| f.status == "verified");
-        let next_level = if has_verified_factor {
-            Some(AuthenticatorAssuranceLevel::Aal2)
-        } else {
-            Some(AuthenticatorAssuranceLevel::Aal1)
-        };
-
-        Ok(AuthenticatorAssuranceLevelInfo {
-            current_level,
-            next_level,
-            current_authentication_methods: amr,
-        })
+        let claims = jwt::decode_claims_unverified(access_token).unwrap_or(JsonValue::Null);
+        Ok(assurance_level_from_claims(&claims, &factors))
     }
 
     // ─── SSO ───────────────────────────────────────────────────
@@ -954,7 +1472,9 @@ impl AuthClient {
 
     /// Link an OAuth provider identity to the current user.
     ///
-    /// Returns a URL to redirect the user to for OAuth authorization.
+    /// Returns a URL to redirect the user to for OAuth authorization. In the
+    /// PKCE flow the redirect carries a `code` for
+    /// [`exchange_code_for_session`](Self::exchange_code_for_session).
     ///
     /// Mirrors `supabase.auth.linkIdentity()`.
     pub async fn link_identity(
@@ -964,27 +1484,33 @@ impl AuthClient {
     ) -> Result<LinkIdentityResponse, AuthError> {
         let mut url = self.fixed_url(&["user", "identities", "authorize"]);
         url.query_pairs_mut()
-            .append_pair("provider", &provider.to_string())
+            .append_pair("provider", &provider.to_string());
+        let pkce = self.add_pkce_to_url(&mut url, false).await?;
+        url.query_pairs_mut()
             .append_pair("skip_http_redirect", "true");
-        let resp = self
-            .inner
-            .http
-            .get(url)
-            .bearer_auth(access_token)
-            .send()
-            .await?;
-        let status = resp.status().as_u16();
-        if status >= 400 {
-            return Err(self.parse_error(status, resp).await);
+        let result = async {
+            let resp = self
+                .inner
+                .http
+                .get(url)
+                .bearer_auth(access_token)
+                .send()
+                .await?;
+            let status = resp.status().as_u16();
+            if status >= 400 {
+                return Err(self.parse_error(status, resp).await);
+            }
+            // The response contains a JSON object with a `url` field
+            let body: JsonValue = resp.json().await?;
+            let redirect_url = body
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            Ok(LinkIdentityResponse { url: redirect_url })
         }
-        // The response contains a JSON object with a `url` field
-        let body: JsonValue = resp.json().await?;
-        let redirect_url = body
-            .get("url")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        Ok(LinkIdentityResponse { url: redirect_url })
+        .await;
+        self.finish_pkce_request(pkce, result).await
     }
 
     /// Unlink an identity from the current user.
@@ -1312,10 +1838,18 @@ impl AuthClient {
 
     /// Fetch the JSON Web Key Set (JWKS) for token verification.
     ///
-    /// GET `/.well-known/jwks.json`.
+    /// GET `/.well-known/jwks.json`, with a 10 second request timeout.
+    /// [`get_claims`](Self::get_claims) caches the result for 10 minutes;
+    /// this always fetches.
     pub async fn oauth_get_jwks(&self) -> Result<JwksResponse, AuthError> {
         let url = self.fixed_url(&[".well-known", "jwks.json"]);
-        let resp = self.inner.http.get(url).send().await?;
+        let resp = self
+            .inner
+            .http
+            .get(url)
+            .timeout(JWKS_FETCH_TIMEOUT)
+            .send()
+            .await?;
         let status = resp.status().as_u16();
         if status >= 400 {
             return Err(self.parse_error(status, resp).await);
@@ -1346,38 +1880,223 @@ impl AuthClient {
 
     // ─── JWT Claims ────────────────────────────────────────────
 
-    /// Extract claims from a JWT access token without verifying the signature.
+    /// Get the *verified* claims of an access token.
     ///
-    /// This is a client-side decode only — it does NOT validate the token.
-    /// Useful for reading `sub`, `exp`, `role`, `email`, custom claims, etc.
+    /// Mirrors `supabase.auth.getClaims(jwt?)`. `jwt` defaults to the current
+    /// session's access token (via [`get_session`](Self::get_session), so it
+    /// is refreshed first if about to expire). The token's `exp` (required)
+    /// and `nbf` are checked with a few seconds of leeway, then:
     ///
-    /// Returns the payload as a `serde_json::Value` object.
-    pub fn get_claims(token: &str) -> Result<JsonValue, AuthError> {
-        let parts: Vec<&str> = token.split('.').collect();
-        if parts.len() != 3 {
-            return Err(AuthError::InvalidToken(
-                "JWT must have 3 parts separated by '.'".to_string(),
-            ));
+    /// - with the `jwt-verify` feature, a token signed with an asymmetric
+    ///   key (`RS256`, `ES256`, `EdDSA`) whose `kid` is found in the
+    ///   project's JWKS (`/auth/v1/.well-known/jwks.json`, cached for 10
+    ///   minutes) is verified locally. An unknown `kid` re-fetches the JWKS,
+    ///   at most once every 30 seconds;
+    /// - otherwise (`HS256`, no `kid`, key not in the JWKS, feature off) the
+    ///   token is validated by GoTrue through `GET /user`, which rejects
+    ///   tampered or revoked tokens.
+    ///
+    /// For an unverified decode use
+    /// [`decode_claims_unverified`](Self::decode_claims_unverified).
+    pub async fn get_claims(&self, jwt: Option<&str>) -> Result<VerifiedClaims, AuthError> {
+        self.get_claims_impl(jwt, None).await
+    }
+
+    /// Like [`get_claims`](Self::get_claims), but verify against the given
+    /// keys (a JWKS you fetched or pinned) **only**.
+    ///
+    /// A token with a `kid` and a non-`HS*` alg must be signed by one of
+    /// `keys`: an unknown `kid`, an alg this crate cannot verify locally, or
+    /// (without the `jwt-verify` feature) any such token is an
+    /// [`AuthError::InvalidToken`]. The project's JWKS is never fetched. As
+    /// with `get_claims`, `HS*` tokens and tokens without a `kid` are
+    /// validated by GoTrue through `GET /user`.
+    pub async fn get_claims_with_keys(
+        &self,
+        jwt: Option<&str>,
+        keys: &JwksResponse,
+    ) -> Result<VerifiedClaims, AuthError> {
+        self.get_claims_impl(jwt, Some(keys)).await
+    }
+
+    async fn get_claims_impl(
+        &self,
+        jwt: Option<&str>,
+        pinned: Option<&JwksResponse>,
+    ) -> Result<VerifiedClaims, AuthError> {
+        let token = match jwt {
+            Some(token) => token.to_string(),
+            None => {
+                self.get_session()
+                    .await?
+                    .ok_or(AuthError::NoSession)?
+                    .access_token
+            }
+        };
+        let decoded = jwt::decode_jwt(&token)?;
+        jwt::validate_times(&decoded.claims, now_secs())?;
+
+        let alg = decoded.header.alg.clone();
+        let kid = decoded.header.kid.clone();
+
+        if let Some(pinned) = pinned {
+            // Pinned keys mean only those keys: never fall back to the
+            // fetched JWKS, and to GoTrue only for tokens the normal path
+            // could not verify locally either (shared secret or no kid).
+            let shared_secret = alg.as_deref().is_some_and(|a| a.starts_with("HS"));
+            if let (Some(kid), false) = (kid.as_deref(), shared_secret) {
+                return self.verify_with_pinned(decoded, kid, pinned);
+            }
         }
 
-        let payload_b64 = parts[1];
-        let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(payload_b64)
-            .map_err(|e| {
-                AuthError::InvalidToken(format!("Invalid base64 in JWT payload: {}", e))
-            })?;
+        #[cfg(feature = "jwt-verify")]
+        if let (None, Some(alg), Some(kid)) = (pinned, alg.as_deref(), kid.as_deref()) {
+            if jwt::is_locally_verifiable(alg) {
+                if let Some(jwk) = self.find_jwk(kid).await? {
+                    jwt::verify_signature(
+                        alg,
+                        &jwk,
+                        decoded.signed.as_bytes(),
+                        &decoded.signature,
+                    )?;
+                    return Ok(decoded.into_verified());
+                }
+            }
+        }
 
-        serde_json::from_slice(&decoded)
-            .map_err(|e| AuthError::InvalidToken(format!("Invalid JSON in JWT payload: {}", e)))
+        // Shared-secret token, no kid, unknown key, or local verification
+        // unavailable: let GoTrue validate it.
+        self.get_user(&token).await?;
+        Ok(decoded.into_verified())
+    }
+
+    /// Verify `decoded` (which has a `kid` and a non-`HS*` alg) against the
+    /// pinned `keys` only.
+    fn verify_with_pinned(
+        &self,
+        decoded: jwt::DecodedJwt,
+        kid: &str,
+        keys: &JwksResponse,
+    ) -> Result<VerifiedClaims, AuthError> {
+        #[cfg(feature = "jwt-verify")]
+        {
+            let alg = decoded.header.alg.as_deref().unwrap_or_default();
+            if !jwt::is_locally_verifiable(alg) {
+                return Err(AuthError::InvalidToken(format!(
+                    "JWT alg {:?} cannot be verified against pinned keys",
+                    decoded.header.alg
+                )));
+            }
+            let jwk = keys
+                .keys
+                .iter()
+                .find(|k| k.kid.as_deref() == Some(kid))
+                .ok_or_else(|| {
+                    AuthError::InvalidToken(format!(
+                        "JWT kid {} is not one of the pinned keys",
+                        kid
+                    ))
+                })?;
+            jwt::verify_signature(alg, jwk, decoded.signed.as_bytes(), &decoded.signature)?;
+            Ok(decoded.into_verified())
+        }
+        #[cfg(not(feature = "jwt-verify"))]
+        {
+            let _ = (decoded, kid, keys);
+            Err(AuthError::InvalidToken(
+                "verifying a JWT against pinned keys requires the jwt-verify feature".to_string(),
+            ))
+        }
+    }
+
+    /// Find the signing key `kid` in the cached JWKS (if fresh), else in a
+    /// freshly fetched one. `None` if no such key exists, or if the JWKS was
+    /// fetched less than [`JWKS_REFETCH_INTERVAL_SECS`] ago and the key was
+    /// not in it.
+    ///
+    /// Single-flight: concurrent misses share one fetch. The cache lock is
+    /// never held across the request; callers that waited for another
+    /// caller's fetch re-check the cache instead of fetching again.
+    #[cfg(feature = "jwt-verify")]
+    async fn find_jwk(&self, kid: &str) -> Result<Option<Jwk>, AuthError> {
+        let find = |keys: &[Jwk]| keys.iter().find(|k| k.kid.as_deref() == Some(kid)).cloned();
+        let lookup = |state: &JwksState, now: i64| {
+            state
+                .cache
+                .as_ref()
+                .filter(|c| c.fetched_at + JWKS_TTL_SECS > now)
+                .and_then(|c| find(&c.keys))
+        };
+        let throttled = |state: &JwksState, now: i64| {
+            state
+                .last_attempt
+                .is_some_and(|t| now < t + JWKS_REFETCH_INTERVAL_SECS)
+        };
+
+        let seen = {
+            let state = self.jwks_state();
+            let now = now_secs();
+            if let Some(found) = lookup(&state, now) {
+                return Ok(Some(found));
+            }
+            if throttled(&state, now) {
+                return Ok(None);
+            }
+            state.attempts
+        };
+
+        let _fetching = self.inner.jwks_fetch.lock().await;
+        let now = {
+            let mut state = self.jwks_state();
+            let now = now_secs();
+            if state.attempts != seen || throttled(&state, now) {
+                // Someone else fetched while we waited: use their result.
+                return Ok(lookup(&state, now));
+            }
+            state.attempts += 1;
+            state.last_attempt = Some(now);
+            now
+        };
+
+        let fetched = self.oauth_get_jwks().await?;
+        if fetched.keys.is_empty() {
+            return Ok(None);
+        }
+        let found = find(&fetched.keys);
+        self.jwks_state().cache = Some(JwksCache {
+            keys: fetched.keys,
+            fetched_at: now,
+        });
+        Ok(found)
+    }
+
+    #[cfg(feature = "jwt-verify")]
+    fn jwks_state(&self) -> std::sync::MutexGuard<'_, JwksState> {
+        self.inner
+            .jwks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Decode the claims of a JWT **without verifying its signature or
+    /// expiry**.
+    ///
+    /// This is a client-side decode only; anyone can forge a token this
+    /// accepts. Use it to read `sub`, `exp`, `role`, `email` or custom
+    /// claims from a token you already trust (one GoTrue just gave you); use
+    /// [`get_claims`](Self::get_claims) when the token comes from a request.
+    ///
+    /// Returns the payload as a `serde_json::Value` object.
+    pub fn decode_claims_unverified(token: &str) -> Result<JsonValue, AuthError> {
+        jwt::decode_claims_unverified(token)
     }
 
     // ─── Captcha Support ──────────────────────────────────────
 
     /// Sign up with email, password, optional user data, and optional captcha token.
     ///
-    /// This is the full-featured sign-up method that consolidates email sign-up
-    /// with all optional parameters. The captcha token is sent as
-    /// `gotrue_meta_security.captcha_token` in the request body.
+    /// Shorthand for [`sign_up`](Self::sign_up) with [`SignUpParams`]. The
+    /// captcha token is sent as `gotrue_meta_security.captcha_token`.
     pub async fn sign_up_with_email_full(
         &self,
         email: &str,
@@ -1385,24 +2104,10 @@ impl AuthClient {
         data: Option<JsonValue>,
         captcha_token: Option<&str>,
     ) -> Result<AuthResponse, AuthError> {
-        let mut body = json!({
-            "email": email,
-            "password": password,
-        });
-        if let Some(data) = data {
-            body["data"] = data;
-        }
-        if let Some(token) = captcha_token {
-            body["gotrue_meta_security"] = json!({ "captcha_token": token });
-        }
-
-        let url = self.fixed_url(&["signup"]);
-        let resp = self.inner.http.post(url).json(&body).send().await?;
-        let auth_resp = self.handle_auth_response(resp).await?;
-        if let Some(session) = &auth_resp.session {
-            self.store_session(session, AuthChangeEvent::SignedIn).await;
-        }
-        Ok(auth_resp)
+        let mut params = SignUpParams::email(email, password);
+        params.data = data;
+        params.captcha_token = captcha_token.map(str::to_string);
+        self.sign_up(params).await
     }
 
     /// Sign in with email and password, with an optional captcha token.
@@ -1412,20 +2117,21 @@ impl AuthClient {
         password: &str,
         captcha_token: Option<&str>,
     ) -> Result<Session, AuthError> {
-        let mut body = json!({
-            "email": email,
-            "password": password,
-        });
-        if let Some(token) = captcha_token {
-            body["gotrue_meta_security"] = json!({ "captcha_token": token });
-        }
+        let mut params = SignInWithPasswordParams::email(email, password);
+        params.captcha_token = captcha_token.map(str::to_string);
+        self.sign_in_with_password(params).await
+    }
 
-        let url = self.fixed_url_with_query(&["token"], &[("grant_type", "password")]);
-        let resp = self.inner.http.post(url).json(&body).send().await?;
-        let session = self.handle_session_response(resp).await?;
-        self.store_session(&session, AuthChangeEvent::SignedIn)
-            .await;
-        Ok(session)
+    /// Sign in with phone and password, with an optional captcha token.
+    pub async fn sign_in_with_password_phone_captcha(
+        &self,
+        phone: &str,
+        password: &str,
+        captcha_token: Option<&str>,
+    ) -> Result<Session, AuthError> {
+        let mut params = SignInWithPasswordParams::phone(phone, password);
+        params.captcha_token = captcha_token.map(str::to_string);
+        self.sign_in_with_password(params).await
     }
 
     /// Send a magic link / OTP to an email, with an optional captcha token.
@@ -1434,16 +2140,9 @@ impl AuthClient {
         email: &str,
         captcha_token: Option<&str>,
     ) -> Result<(), AuthError> {
-        let mut body = json!({
-            "email": email,
-        });
-        if let Some(token) = captcha_token {
-            body["gotrue_meta_security"] = json!({ "captcha_token": token });
-        }
-
-        let url = self.fixed_url(&["otp"]);
-        let resp = self.inner.http.post(url).json(&body).send().await?;
-        self.handle_empty_response(resp).await
+        let mut params = SignInWithOtpParams::email(email);
+        params.captcha_token = captcha_token.map(str::to_string);
+        self.sign_in_with_otp(params).await
     }
 
     /// Send an OTP to a phone number, with an optional captcha token.
@@ -1453,17 +2152,9 @@ impl AuthClient {
         channel: OtpChannel,
         captcha_token: Option<&str>,
     ) -> Result<(), AuthError> {
-        let mut body = json!({
-            "phone": phone,
-            "channel": channel,
-        });
-        if let Some(token) = captcha_token {
-            body["gotrue_meta_security"] = json!({ "captcha_token": token });
-        }
-
-        let url = self.fixed_url(&["otp"]);
-        let resp = self.inner.http.post(url).json(&body).send().await?;
-        self.handle_empty_response(resp).await
+        let mut params = SignInWithOtpParams::phone(phone).channel(channel);
+        params.captcha_token = captcha_token.map(str::to_string);
+        self.sign_in_with_otp(params).await
     }
 
     // ─── Web3 Auth ────────────────────────────────────────────
@@ -1491,12 +2182,80 @@ impl AuthClient {
 
     // ─── Internal Helpers ──────────────────────────────────────
 
+    /// In the PKCE flow: generate a pair, store the verifier (suffixed with
+    /// `/recovery` for password recovery) and return the challenge.
+    async fn new_pkce_challenge(&self, recovery: bool) -> Result<Option<String>, AuthError> {
+        if self.inner.flow_type != FlowType::Pkce {
+            return Ok(None);
+        }
+        let pair = Self::generate_pkce_pair();
+        let stored = if recovery {
+            format!("{}/{}", pair.verifier.as_str(), PKCE_RECOVERY_SUFFIX)
+        } else {
+            pair.verifier.0.clone()
+        };
+        self.inner
+            .storage
+            .set_item(&self.inner.code_verifier_key(), &stored)
+            .await?;
+        Ok(Some(pair.challenge.0))
+    }
+
+    /// Add `code_challenge` / `code_challenge_method` to a JSON body in the
+    /// PKCE flow. Returns whether a verifier was stored.
+    async fn add_pkce_to_body(
+        &self,
+        body: &mut JsonValue,
+        recovery: bool,
+    ) -> Result<bool, AuthError> {
+        match self.new_pkce_challenge(recovery).await? {
+            Some(challenge) => {
+                body["code_challenge"] = json!(challenge);
+                body["code_challenge_method"] = json!(PKCE_CHALLENGE_METHOD);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Add `code_challenge` / `code_challenge_method` to a URL's query in the
+    /// PKCE flow. Returns whether a verifier was stored.
+    async fn add_pkce_to_url(&self, url: &mut Url, recovery: bool) -> Result<bool, AuthError> {
+        match self.new_pkce_challenge(recovery).await? {
+            Some(challenge) => {
+                url.query_pairs_mut()
+                    .append_pair("code_challenge", &challenge)
+                    .append_pair("code_challenge_method", PKCE_CHALLENGE_METHOD);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Drop the stored verifier again if the request that started the PKCE
+    /// flow failed (like supabase-js), so a stale verifier cannot shadow the
+    /// next flow's.
+    async fn finish_pkce_request<T>(
+        &self,
+        pkce_started: bool,
+        result: Result<T, AuthError>,
+    ) -> Result<T, AuthError> {
+        if pkce_started && result.is_err() {
+            self.inner.discard_code_verifier().await;
+        }
+        result
+    }
+
     /// Store session and emit an auth state change event.
     async fn store_session(&self, session: &Session, event: AuthChangeEvent) {
         let mut session = session.clone();
         fill_expires_at(&mut session);
-        *self.inner.session.write().await = Some(session.clone());
-        self.inner.sync_token_sink(Some(&session));
+        {
+            let mut guard = self.inner.session.write().await;
+            self.inner
+                .commit_session(&mut guard, Some(session.clone()))
+                .await;
+        }
         let _ = self.inner.event_tx.send(AuthStateChange {
             event,
             session: Some(session),
@@ -1506,10 +2265,14 @@ impl AuthClient {
 
     /// Clear session, stop auto-refresh and emit SignedOut.
     async fn emit_signed_out(&self) {
-        // Stop the refresh task first so it cannot write a session back.
-        self.inner.abort_auto_refresh_task();
-        *self.inner.session.write().await = None;
-        self.inner.sync_token_sink(None);
+        // Stop the refresh task first; an in-flight refresh finishes but
+        // cannot write back (its refresh token is gone).
+        self.inner.cancel_auto_refresh_task();
+        {
+            let mut guard = self.inner.session.write().await;
+            self.inner.commit_session(&mut guard, None).await;
+        }
+        self.inner.discard_code_verifier().await;
         let _ = self.inner.event_tx.send(AuthStateChange {
             event: AuthChangeEvent::SignedOut,
             session: None,
@@ -1606,6 +2369,46 @@ impl AuthClient {
     }
 }
 
+/// The process-wide registry behind `SupabaseClient::auth()`: one weak
+/// auth client per access-token slot.
+type SharedAuthEntry = (AccessToken, Weak<AuthClientInner>);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn with_shared_registry<R>(f: impl FnOnce(&mut Vec<SharedAuthEntry>) -> R) -> R {
+    static SHARED: std::sync::Mutex<Vec<SharedAuthEntry>> = std::sync::Mutex::new(Vec::new());
+    let mut registry = SHARED.lock().unwrap_or_else(|p| p.into_inner());
+    f(&mut registry)
+}
+
+/// wasm32 is single-threaded and `AuthClientInner` is not `Sync` there (the
+/// session store need not be), so the registry is thread-local.
+#[cfg(target_arch = "wasm32")]
+fn with_shared_registry<R>(f: impl FnOnce(&mut Vec<SharedAuthEntry>) -> R) -> R {
+    thread_local! {
+        static SHARED: std::cell::RefCell<Vec<SharedAuthEntry>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SHARED.with(|registry| f(&mut registry.borrow_mut()))
+}
+
+/// `sb-<first host label>-auth-token`, like `supabase-js`
+/// (`sb-<project-ref>-auth-token` for a hosted project).
+fn default_storage_key(base_url: &Url) -> String {
+    let project_ref = base_url
+        .host_str()
+        .and_then(|host| host.split('.').next())
+        .filter(|label| !label.is_empty())
+        .unwrap_or("local");
+    format!("sb-{}-auth-token", project_ref)
+}
+
+/// Add `gotrue_meta_security.captcha_token` to a request body.
+fn add_captcha(body: &mut JsonValue, captcha_token: Option<&str>) {
+    if let Some(token) = captcha_token {
+        body["gotrue_meta_security"] = json!({ "captcha_token": token });
+    }
+}
+
 /// Build `base/seg1/seg2/...`, percent-encoding each segment.
 fn build_url(base: &Url, segments: &[&str]) -> Url {
     let mut url = base.clone();
@@ -1621,11 +2424,10 @@ fn build_url(base: &Url, segments: &[&str]) -> Url {
     url
 }
 
-fn now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
+/// Unix time in seconds. Uses chrono (which works on wasm32 through the
+/// `wasmbind` feature; `std::time::SystemTime::now()` panics there).
+pub(crate) fn now_secs() -> i64 {
+    chrono::Utc::now().timestamp()
 }
 
 /// GoTrue does not always send `expires_at`; derive it from `expires_in` so
@@ -1708,6 +2510,51 @@ pub(crate) fn is_invalid_refresh_token(err: &AuthError) -> bool {
     }
 }
 
+/// Load the session from storage on first use (see `AuthClient::initialize`).
+async fn recover_session(inner: &Arc<AuthClientInner>) -> Result<(), AuthError> {
+    if inner.session.read().await.is_some() {
+        // Signed in (or set_session) before initialize: that session wins
+        // and has already been written to storage.
+        return Ok(());
+    }
+    let Some(raw) = inner.storage.get_item(&inner.storage_key).await? else {
+        return Ok(());
+    };
+    let mut session: Session = match serde_json::from_str(&raw) {
+        Ok(session) => session,
+        Err(err) => {
+            tracing::warn!(error = %err, key = %inner.storage_key, "discarding unreadable stored auth session");
+            if let Err(err) = inner.storage.remove_item(&inner.storage_key).await {
+                tracing::warn!(error = %err, "failed to remove unreadable stored auth session");
+            }
+            return Ok(());
+        }
+    };
+    fill_expires_at(&mut session);
+    {
+        let mut guard = inner.session.write().await;
+        if guard.is_some() {
+            return Ok(());
+        }
+        // Came from storage, so no need to write it back.
+        inner.sync_token_sink(Some(&session));
+        *guard = Some(session.clone());
+    }
+    if should_refresh(&session, &inner.refresh_margin()) {
+        match refresh_stored_session(inner, &session.refresh_token).await {
+            Ok(_) | Err(AuthError::NoSession) => {}
+            // Invalid refresh token: refresh_stored_session cleared the session.
+            Err(err) if is_invalid_refresh_token(&err) => {
+                tracing::info!(error = %err, "stored auth session can no longer be refreshed");
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "could not refresh the stored auth session; keeping it for a later retry");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Refresh the stored session, single-flight.
 ///
 /// `used` is the refresh token the caller saw. If, once the lock is held, the
@@ -1731,9 +2578,10 @@ async fn refresh_stored_session(inner: &AuthClientInner, used: &str) -> Result<S
             let mut guard = inner.session.write().await;
             match guard.as_ref() {
                 Some(s) if s.refresh_token == used => {
-                    *guard = Some(new_session.clone());
+                    inner
+                        .commit_session(&mut guard, Some(new_session.clone()))
+                        .await;
                     drop(guard);
-                    inner.sync_token_sink(Some(&new_session));
                     let _ = inner.event_tx.send(AuthStateChange {
                         event: AuthChangeEvent::TokenRefreshed,
                         session: Some(new_session.clone()),
@@ -1748,7 +2596,7 @@ async fn refresh_stored_session(inner: &AuthClientInner, used: &str) -> Result<S
         }
         Err(err) => {
             if is_invalid_refresh_token(&err) {
-                clear_if_unchanged(inner, used).await;
+                clear_session_if(inner, |s| s.refresh_token == used).await;
             }
             Err(err)
         }
@@ -1756,43 +2604,65 @@ async fn refresh_stored_session(inner: &AuthClientInner, used: &str) -> Result<S
 }
 
 /// Clear the session and emit `SignedOut`, but only if the stored session
-/// still uses `refresh_token`.
-async fn clear_if_unchanged(inner: &AuthClientInner, refresh_token: &str) {
+/// satisfies `pred` (checked under the write lock). Returns whether it did.
+async fn clear_session_if(inner: &AuthClientInner, pred: impl FnOnce(&Session) -> bool) -> bool {
     let mut guard = inner.session.write().await;
-    if guard
-        .as_ref()
-        .is_some_and(|s| s.refresh_token == refresh_token)
-    {
-        *guard = None;
-        drop(guard);
-        inner.sync_token_sink(None);
-        let _ = inner.event_tx.send(AuthStateChange {
-            event: AuthChangeEvent::SignedOut,
-            session: None,
-        });
+    if !guard.as_ref().is_some_and(pred) {
+        return false;
     }
+    inner.commit_session(&mut guard, None).await;
+    drop(guard);
+    inner.discard_code_verifier().await;
+    let _ = inner.event_tx.send(AuthStateChange {
+        event: AuthChangeEvent::SignedOut,
+        session: None,
+    });
+    true
 }
 
-fn spawn_auto_refresh(
-    inner: &Arc<AuthClientInner>,
-    config: AutoRefreshConfig,
-) -> platform::SpawnHandle {
-    platform::spawn(auto_refresh_loop(Arc::downgrade(inner), config))
+fn spawn_auto_refresh(inner: &Arc<AuthClientInner>, config: AutoRefreshConfig) -> RefreshTask {
+    let cancel = Arc::new(Notify::new());
+    let done = Arc::new(AtomicBool::new(false));
+    let handle = platform::spawn(auto_refresh_loop(
+        Arc::downgrade(inner),
+        config,
+        cancel.clone(),
+        done.clone(),
+    ));
+    RefreshTask {
+        handle,
+        cancel,
+        done,
+    }
 }
 
 /// Background auto-refresh loop.
 ///
 /// Holds only a `Weak` reference so it never keeps the client alive, and
-/// exits once the client is dropped. Refreshes go through the same
-/// single-flight path as `refresh_current_session`.
-async fn auto_refresh_loop(weak: Weak<AuthClientInner>, config: AutoRefreshConfig) {
+/// exits once the client is dropped or `cancel` is signalled. Refreshes go
+/// through the same single-flight path as `refresh_current_session`, and a
+/// refresh that is in flight when the loop is cancelled runs to completion
+/// (aborting it could lose a rotated refresh token).
+async fn auto_refresh_loop(
+    weak: Weak<AuthClientInner>,
+    config: AutoRefreshConfig,
+    cancel: Arc<Notify>,
+    done: Arc<AtomicBool>,
+) {
     // Consecutive transient failures, and ticks skipped since the last
     // attempt once in back-off (see `AutoRefreshConfig::max_retries`).
     let backoff = config.max_retries.max(1);
     let mut failures = 0u32;
     let mut skipped = 0u32;
     loop {
-        platform::sleep(config.check_interval).await;
+        // Sleep one tick, waking early on cancel. A cancel that arrived while
+        // a refresh was running is kept by `Notify` and seen here.
+        if platform::timeout(config.check_interval, cancel.notified())
+            .await
+            .is_ok()
+        {
+            break;
+        }
 
         let Some(inner) = weak.upgrade() else {
             break;
@@ -1827,6 +2697,7 @@ async fn auto_refresh_loop(weak: Weak<AuthClientInner>, config: AutoRefreshConfi
             }
         }
     }
+    done.store(true, Ordering::Release);
 }
 
 /// Check if a session should be refreshed based on its expiry.
@@ -1837,35 +2708,66 @@ fn should_refresh(session: &Session, margin: &std::time::Duration) -> bool {
         .unwrap_or(false)
 }
 
-/// Parse AMR (Authentication Methods Reference) claims from a JWT access token.
-///
-/// The JWT payload contains an `amr` array of `{ method, timestamp }` objects.
-/// This is a best-effort parse — returns empty vec on any failure.
-fn parse_amr_from_jwt(token: &str) -> Vec<AmrEntry> {
-    let parts: Vec<&str> = token.split('.').collect();
-    if parts.len() != 3 {
-        return Vec::new();
+/// Whether the session's access token has expired (no margin).
+fn is_expired(session: &Session) -> bool {
+    session.expires_at.is_some_and(|exp| exp <= now_secs())
+}
+
+/// `all` holds every factor; `totp` and `phone` only the verified ones of
+/// that type (like `supabase-js` `listFactors`).
+fn categorize_factors(all: Vec<Factor>) -> MfaListFactorsResponse {
+    let verified_of = |kind: &str| -> Vec<Factor> {
+        all.iter()
+            .filter(|f| f.factor_type == kind && f.status == "verified")
+            .cloned()
+            .collect()
+    };
+    MfaListFactorsResponse {
+        totp: verified_of("totp"),
+        phone: verified_of("phone"),
+        all,
     }
+}
 
-    let payload_b64 = parts[1];
-    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload_b64)
-        .ok();
-    let decoded = match decoded {
-        Some(d) => d,
-        None => return Vec::new(),
-    };
-
-    let payload: JsonValue = match serde_json::from_slice(&decoded) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-
-    match payload.get("amr") {
-        Some(amr_val) => {
-            serde_json::from_value::<Vec<AmrEntry>>(amr_val.clone()).unwrap_or_default()
+/// AAL from the token's `aal` claim (falling back to `amr`) and the user's
+/// verified factors (like `supabase-js` `getAuthenticatorAssuranceLevel`).
+fn assurance_level_from_claims(
+    claims: &JsonValue,
+    factors: &[Factor],
+) -> AuthenticatorAssuranceLevelInfo {
+    let amr: Vec<AmrEntry> = claims
+        .get("amr")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let current_level = match claims.get("aal").and_then(JsonValue::as_str) {
+        Some("aal1") => Some(AuthenticatorAssuranceLevel::Aal1),
+        Some("aal2") => Some(AuthenticatorAssuranceLevel::Aal2),
+        _ if amr.is_empty() => None,
+        // No `aal` claim (older GoTrue): infer it from the methods used.
+        _ => {
+            let has_mfa_amr = amr.iter().any(|e| {
+                matches!(
+                    e.method.as_str(),
+                    "totp" | "phone" | "webauthn" | "mfa/totp" | "mfa/phone" | "mfa/webauthn"
+                )
+            });
+            Some(if has_mfa_amr {
+                AuthenticatorAssuranceLevel::Aal2
+            } else {
+                AuthenticatorAssuranceLevel::Aal1
+            })
         }
-        None => Vec::new(),
+    };
+    let has_verified_factor = factors.iter().any(|f| f.status == "verified");
+    let next_level = if has_verified_factor {
+        Some(AuthenticatorAssuranceLevel::Aal2)
+    } else {
+        current_level
+    };
+    AuthenticatorAssuranceLevelInfo {
+        current_level,
+        next_level,
+        current_authentication_methods: amr,
     }
 }
 
@@ -1873,18 +2775,20 @@ fn parse_amr_from_jwt(token: &str) -> Vec<AmrEntry> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_oauth_url_google() {
+    #[tokio::test]
+    async fn test_oauth_url_google() {
         let client = AuthClient::new("https://example.supabase.co", "test-key").unwrap();
         let url = client
             .get_oauth_sign_in_url(OAuthProvider::Google, None, None)
+            .await
             .unwrap();
+        assert!(!url.contains("code_challenge"), "{}", url);
         assert!(url.contains("/auth/v1/authorize"));
         assert!(url.contains("provider=google"));
     }
 
-    #[test]
-    fn test_oauth_url_with_redirect_and_scopes() {
+    #[tokio::test]
+    async fn test_oauth_url_with_redirect_and_scopes() {
         let client = AuthClient::new("https://example.supabase.co", "test-key").unwrap();
         let url = client
             .get_oauth_sign_in_url(
@@ -1892,17 +2796,19 @@ mod tests {
                 Some("https://myapp.com/callback"),
                 Some("read:user"),
             )
+            .await
             .unwrap();
         assert!(url.contains("provider=github"));
         assert!(url.contains("redirect_to="));
         assert!(url.contains("scopes="));
     }
 
-    #[test]
-    fn test_oauth_url_custom_provider() {
+    #[tokio::test]
+    async fn test_oauth_url_custom_provider() {
         let client = AuthClient::new("https://example.supabase.co", "test-key").unwrap();
         let url = client
             .get_oauth_sign_in_url(OAuthProvider::Custom("myidp".into()), None, None)
+            .await
             .unwrap();
         assert!(url.contains("provider=myidp"));
     }
@@ -1940,6 +2846,34 @@ mod tests {
     fn test_base_url() {
         let client = AuthClient::new("https://example.supabase.co", "test-key").unwrap();
         assert_eq!(client.base_url().path(), "/auth/v1");
+    }
+
+    #[test]
+    fn default_storage_key_uses_project_ref() {
+        let client = AuthClient::new("https://abcdefgh.supabase.co", "test-key").unwrap();
+        assert_eq!(client.storage_key(), "sb-abcdefgh-auth-token");
+        let client = AuthClient::new("http://localhost:54321", "test-key").unwrap();
+        assert_eq!(client.storage_key(), "sb-localhost-auth-token");
+        let client = AuthClient::new("http://127.0.0.1:54321", "test-key").unwrap();
+        assert_eq!(client.storage_key(), "sb-127-auth-token");
+        let client = AuthClient::with_options(
+            "https://abcdefgh.supabase.co",
+            "test-key",
+            AuthClientOptions::new()
+                .storage_key("my-app-session")
+                .flow_type(FlowType::Pkce),
+        )
+        .unwrap();
+        assert_eq!(client.storage_key(), "my-app-session");
+        assert_eq!(client.flow_type(), FlowType::Pkce);
+        assert!(matches!(
+            AuthClient::with_options(
+                "https://abcdefgh.supabase.co",
+                "test-key",
+                AuthClientOptions::new().storage_key(""),
+            ),
+            Err(AuthError::InvalidConfig(_))
+        ));
     }
 
     // ─── PKCE Tests ──────────────────────────────────────────
@@ -2013,33 +2947,41 @@ mod tests {
     #[tokio::test]
     async fn test_new_client_has_no_session() {
         let client = AuthClient::new("https://example.supabase.co", "test-key").unwrap();
-        assert!(client.get_session().await.is_none());
+        assert!(client.get_session().await.unwrap().is_none());
     }
 
     #[tokio::test]
     async fn test_set_session_stores() {
         let client = AuthClient::new("https://example.supabase.co", "test-key").unwrap();
         let session = make_test_session();
-        client.set_session(session.clone()).await;
-        let stored = client.get_session().await.unwrap();
+        client.set_session_unchecked(session.clone()).await;
+        let stored = client.get_session().await.unwrap().unwrap();
         assert_eq!(stored.access_token, session.access_token);
     }
 
     #[tokio::test]
     async fn test_clear_session() {
         let client = AuthClient::new("https://example.supabase.co", "test-key").unwrap();
-        client.set_session(make_test_session()).await;
-        assert!(client.get_session().await.is_some());
+        client.set_session_unchecked(make_test_session()).await;
+        assert!(client.get_session().await.unwrap().is_some());
         client.clear_session().await;
-        assert!(client.get_session().await.is_none());
+        assert!(client.get_session().await.unwrap().is_none());
     }
 
     #[tokio::test]
     async fn test_event_emitted_on_set_session() {
         let client = AuthClient::new("https://example.supabase.co", "test-key").unwrap();
         let mut sub = client.on_auth_state_change();
-        client.set_session(make_test_session()).await;
-        let event = tokio::time::timeout(std::time::Duration::from_millis(100), sub.next())
+        client.set_session_unchecked(make_test_session()).await;
+        let timeout = std::time::Duration::from_millis(100);
+        // The first event is always the initial session, as it is when first awaited.
+        let initial = tokio::time::timeout(timeout, sub.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(initial.event, AuthChangeEvent::InitialSession);
+        assert!(initial.session.is_some());
+        let event = tokio::time::timeout(timeout, sub.next())
             .await
             .unwrap()
             .unwrap();
@@ -2052,7 +2994,14 @@ mod tests {
         let client = AuthClient::new("https://example.supabase.co", "test-key").unwrap();
         let mut sub = client.on_auth_state_change();
         client.clear_session().await;
-        let event = tokio::time::timeout(std::time::Duration::from_millis(100), sub.next())
+        let timeout = std::time::Duration::from_millis(100);
+        let initial = tokio::time::timeout(timeout, sub.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(initial.event, AuthChangeEvent::InitialSession);
+        assert!(initial.session.is_none());
+        let event = tokio::time::timeout(timeout, sub.next())
             .await
             .unwrap()
             .unwrap();
@@ -2065,19 +3014,50 @@ mod tests {
         let client = AuthClient::new("https://example.supabase.co", "test-key").unwrap();
         let mut sub1 = client.on_auth_state_change();
         let mut sub2 = client.on_auth_state_change();
-        client.set_session(make_test_session()).await;
+        client.set_session_unchecked(make_test_session()).await;
 
         let timeout = std::time::Duration::from_millis(100);
-        let e1 = tokio::time::timeout(timeout, sub1.next())
+        for sub in [&mut sub1, &mut sub2] {
+            let initial = tokio::time::timeout(timeout, sub.next())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(initial.event, AuthChangeEvent::InitialSession);
+            let e = tokio::time::timeout(timeout, sub.next())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(e.event, AuthChangeEvent::SignedIn);
+        }
+    }
+
+    #[tokio::test]
+    async fn initial_session_is_delivered_once_per_subscription() {
+        let client = AuthClient::new("https://example.supabase.co", "test-key").unwrap();
+        // Subscribed before any session exists; awaited after sign-in.
+        let mut early = client.on_auth_state_change();
+        client.set_session_unchecked(make_test_session()).await;
+        let mut late = client.on_auth_state_change();
+        let timeout = std::time::Duration::from_millis(100);
+        let e = tokio::time::timeout(timeout, early.next())
             .await
             .unwrap()
             .unwrap();
-        let e2 = tokio::time::timeout(timeout, sub2.next())
+        assert_eq!(e.event, AuthChangeEvent::InitialSession);
+        assert!(e.session.is_some());
+        let e = tokio::time::timeout(timeout, early.next())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(e1.event, AuthChangeEvent::SignedIn);
-        assert_eq!(e2.event, AuthChangeEvent::SignedIn);
+        assert_eq!(e.event, AuthChangeEvent::SignedIn);
+        let e = tokio::time::timeout(timeout, late.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(e.event, AuthChangeEvent::InitialSession);
+        assert!(e.session.is_some());
+        // Nothing else is pending for the late subscriber.
+        assert!(tokio::time::timeout(timeout, late.next()).await.is_err());
     }
 
     #[tokio::test]
@@ -2155,7 +3135,7 @@ mod tests {
         }
     }
 
-    // ─── get_claims Tests ───────────────────────────────────
+    // ─── decode_claims_unverified Tests ─────────────────────
 
     #[test]
     fn test_get_claims_valid_jwt() {
@@ -2164,7 +3144,7 @@ mod tests {
         let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(r#"{"sub":"user-123","email":"test@example.com","role":"authenticated"}"#);
         let token = format!("eyJhbGciOiJIUzI1NiJ9.{}.fake-signature", payload);
-        let claims = AuthClient::get_claims(&token).unwrap();
+        let claims = AuthClient::decode_claims_unverified(&token).unwrap();
         assert_eq!(claims["sub"], "user-123");
         assert_eq!(claims["email"], "test@example.com");
         assert_eq!(claims["role"], "authenticated");
@@ -2172,13 +3152,13 @@ mod tests {
 
     #[test]
     fn test_get_claims_invalid_format() {
-        let err = AuthClient::get_claims("not-a-jwt").unwrap_err();
+        let err = AuthClient::decode_claims_unverified("not-a-jwt").unwrap_err();
         assert!(matches!(err, AuthError::InvalidToken(_)));
     }
 
     #[test]
     fn test_get_claims_invalid_base64() {
-        let err = AuthClient::get_claims("a.!!!invalid!!!.c").unwrap_err();
+        let err = AuthClient::decode_claims_unverified("a.!!!invalid!!!.c").unwrap_err();
         assert!(matches!(err, AuthError::InvalidToken(_)));
     }
 
@@ -2186,7 +3166,7 @@ mod tests {
     fn test_get_claims_invalid_json() {
         let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("not json");
         let token = format!("a.{}.c", payload);
-        let err = AuthClient::get_claims(&token).unwrap_err();
+        let err = AuthClient::decode_claims_unverified(&token).unwrap_err();
         assert!(matches!(err, AuthError::InvalidToken(_)));
     }
 
@@ -2628,7 +3608,7 @@ mod tests {
         assert_eq!(session.user.id, "user-123");
 
         // Verify session is stored
-        let stored = auth.get_session().await.unwrap();
+        let stored = auth.get_session().await.unwrap().unwrap();
         assert_eq!(stored.access_token, "mock-access-token");
     }
 
@@ -2817,7 +3797,7 @@ mod tests {
         let r = a.sign_up_with_email("a@b.c", "pw123456").await.unwrap();
         assert_eq!(r.session.as_ref().unwrap().access_token, "AT");
         assert_eq!(r.user.as_ref().unwrap().id, "u1");
-        assert_eq!(a.get_session().await.unwrap().access_token, "AT");
+        assert_eq!(a.get_session().await.unwrap().unwrap().access_token, "AT");
     }
 
     #[tokio::test]
@@ -2835,7 +3815,7 @@ mod tests {
         let r = a.sign_up_with_email("a@b.c", "pw123456").await.unwrap();
         assert!(r.session.is_none());
         assert_eq!(r.user.unwrap().email.as_deref(), Some("a@b.c"));
-        assert!(a.get_session().await.is_none());
+        assert!(a.get_session().await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -2856,7 +3836,8 @@ mod tests {
             .mount(&s)
             .await;
         let a = AuthClient::new(&s.uri(), "anon").unwrap();
-        a.set_session(poc_session("AT1", "RT1", Some(0))).await;
+        a.set_session_unchecked(poc_session("AT1", "RT1", Some(0)))
+            .await;
         a.start_auto_refresh_with(AutoRefreshConfig {
             check_interval: Duration::from_millis(50),
             refresh_margin: Duration::from_secs(60),
@@ -2864,11 +3845,11 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(150)).await; // refresh now in flight
         a.sign_out_current().await.unwrap();
-        assert!(a.get_session().await.is_none());
+        assert!(a.get_session().await.unwrap().is_none());
         assert!(!a.is_auto_refresh_running());
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert!(
-            a.get_session().await.is_none(),
+            a.get_session().await.unwrap().is_none(),
             "session resurrected after sign-out"
         );
     }
@@ -2886,7 +3867,7 @@ mod tests {
             .mount(&s)
             .await;
         let a = AuthClient::new(&s.uri(), "anon").unwrap();
-        a.set_session(poc_session("AT1", "RT1", Some(9999999999)))
+        a.set_session_unchecked(poc_session("AT1", "RT1", Some(9999999999)))
             .await;
         let a2 = a.clone();
         let refresh = tokio::spawn(async move { a2.refresh_current_session().await });
@@ -2898,7 +3879,7 @@ mod tests {
             "{:?}",
             res.map(|s| s.access_token)
         );
-        assert!(a.get_session().await.is_none());
+        assert!(a.get_session().await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -2914,7 +3895,7 @@ mod tests {
             .mount(&s)
             .await;
         let a = AuthClient::new(&s.uri(), "anon").unwrap();
-        a.set_session(poc_session("AT1", "RT1", Some(9999999999)))
+        a.set_session_unchecked(poc_session("AT1", "RT1", Some(9999999999)))
             .await;
         let (r1, r2, r3) = tokio::join!(
             a.refresh_current_session(),
@@ -2940,7 +3921,7 @@ mod tests {
             .mount(&s)
             .await;
         let a = AuthClient::new(&s.uri(), "anon").unwrap();
-        a.set_session(poc_session("AT1", "RT1", Some(9999999999)))
+        a.set_session_unchecked(poc_session("AT1", "RT1", Some(9999999999)))
             .await;
         let err = a.refresh_current_session().await.unwrap_err();
         match &err {
@@ -2955,17 +3936,18 @@ mod tests {
             }
             other => panic!("{:?}", other),
         }
-        assert!(a.get_session().await.is_none());
+        assert!(a.get_session().await.unwrap().is_none());
 
         // The auto-refresh loop does not retry an invalid token either.
-        a.set_session(poc_session("AT1", "RT1", Some(0))).await;
+        a.set_session_unchecked(poc_session("AT1", "RT1", Some(0)))
+            .await;
         a.start_auto_refresh_with(AutoRefreshConfig {
             check_interval: Duration::from_millis(20),
             refresh_margin: Duration::from_secs(60),
             max_retries: 100,
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(a.get_session().await.is_none());
+        assert!(a.get_session().await.unwrap().is_none());
         assert_eq!(s.received_requests().await.unwrap().len(), 2);
     }
 
@@ -2978,7 +3960,8 @@ mod tests {
             .mount(&s)
             .await;
         let a = AuthClient::new(&s.uri(), "anon").unwrap();
-        a.set_session(poc_session("AT1", "RT1", Some(0))).await;
+        a.set_session_unchecked(poc_session("AT1", "RT1", Some(0)))
+            .await;
         a.start_auto_refresh_with(AutoRefreshConfig {
             check_interval: Duration::from_millis(10),
             refresh_margin: Duration::from_secs(60),
@@ -2986,10 +3969,10 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(25)).await;
         // A new sign-in replaces the session while refreshes keep failing.
-        a.set_session(poc_session("NEW", "NEW-RT", Some(9999999999)))
+        a.set_session_unchecked(poc_session("NEW", "NEW-RT", Some(9999999999)))
             .await;
         tokio::time::sleep(Duration::from_millis(250)).await;
-        assert_eq!(a.get_session().await.unwrap().access_token, "NEW");
+        assert_eq!(a.get_session().await.unwrap().unwrap().access_token, "NEW");
     }
 
     #[tokio::test]
@@ -3003,14 +3986,21 @@ mod tests {
             .await;
         for url in [s.uri(), "http://127.0.0.1:1".to_string()] {
             let a = AuthClient::new(&url, "anon").unwrap();
-            a.set_session(poc_session("AT1", "RT1", Some(0))).await;
+            a.set_session_unchecked(poc_session("AT1", "RT1", Some(0)))
+                .await;
             a.start_auto_refresh_with(AutoRefreshConfig {
                 check_interval: Duration::from_millis(10),
                 refresh_margin: Duration::from_secs(60),
                 max_retries: 2,
             });
             tokio::time::sleep(Duration::from_millis(300)).await;
-            assert_eq!(a.get_session().await.unwrap().refresh_token, "RT1", "{url}");
+            assert_eq!(
+                a.stored_session().await.unwrap().refresh_token,
+                "RT1",
+                "{url}"
+            );
+            // get_session() cannot hand out an expired session it failed to refresh.
+            assert!(a.get_session().await.is_err(), "{url}");
             a.stop_auto_refresh();
         }
         // Retries continued well past max_retries (in back-off).
@@ -3027,12 +4017,12 @@ mod tests {
             .mount(&s)
             .await;
         let a = AuthClient::new(&s.uri(), "anon").unwrap();
-        a.set_session(poc_session("AT", "RT", Some(9999999999)))
+        a.set_session_unchecked(poc_session("AT", "RT", Some(9999999999)))
             .await;
         a.sign_out_current_with_scope(SignOutScope::Others)
             .await
             .unwrap();
-        assert!(a.get_session().await.is_some());
+        assert!(a.get_session().await.unwrap().is_some());
     }
 
     #[tokio::test]
@@ -3048,9 +4038,14 @@ mod tests {
                 .await;
             let a = AuthClient::new(&s.uri(), "anon").unwrap();
             let mut sub = a.on_auth_state_change();
-            a.set_session(poc_session("AT", "RT", Some(0))).await;
+            a.set_session_unchecked(poc_session("AT", "RT", Some(0)))
+                .await;
             a.sign_out_current().await.unwrap();
-            assert!(a.get_session().await.is_none(), "status {status}");
+            assert!(a.get_session().await.unwrap().is_none(), "status {status}");
+            assert_eq!(
+                sub.next().await.unwrap().event,
+                AuthChangeEvent::InitialSession
+            );
             let _ = sub.next().await; // SignedIn
             assert_eq!(sub.next().await.unwrap().event, AuthChangeEvent::SignedOut);
         }
@@ -3065,10 +4060,10 @@ mod tests {
             .mount(&s)
             .await;
         let a = AuthClient::new(&s.uri(), "anon").unwrap();
-        a.set_session(poc_session("AT", "RT", Some(9999999999)))
+        a.set_session_unchecked(poc_session("AT", "RT", Some(9999999999)))
             .await;
         assert!(a.sign_out_current().await.is_err());
-        assert!(a.get_session().await.is_some());
+        assert!(a.get_session().await.unwrap().is_some());
     }
 
     #[tokio::test]
@@ -3077,8 +4072,9 @@ mod tests {
         let a = AuthClient::new(&s.uri(), "anon").unwrap();
         let mut v = poc_session_json("AT", "RT", None);
         v["expires_in"] = json!(0);
-        a.set_session(serde_json::from_value(v).unwrap()).await;
-        assert!(a.get_session().await.unwrap().expires_at.is_some());
+        a.set_session_unchecked(serde_json::from_value(v).unwrap())
+            .await;
+        assert!(a.stored_session().await.unwrap().expires_at.is_some());
         a.start_auto_refresh_with(fast_refresh());
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!s.received_requests().await.unwrap().is_empty());
@@ -3098,7 +4094,8 @@ mod tests {
             .await;
         {
             let a = AuthClient::new(&s.uri(), "anon").unwrap();
-            a.set_session(poc_session("AT", "RT", Some(0))).await;
+            a.set_session_unchecked(poc_session("AT", "RT", Some(0)))
+                .await;
             a.start_auto_refresh_with(fast_refresh());
         } // client dropped here
         let before = s.received_requests().await.unwrap().len();
@@ -3117,12 +4114,12 @@ mod tests {
         assert!(a.is_auto_refresh_running());
         a.clear_session().await;
         assert!(!a.is_auto_refresh_running());
-        a.set_session(poc_session("AT", "RT", Some(9999999999)))
+        a.set_session_unchecked(poc_session("AT", "RT", Some(9999999999)))
             .await;
         assert!(a.is_auto_refresh_running());
         a.stop_auto_refresh();
         a.clear_session().await;
-        a.set_session(poc_session("AT", "RT", Some(9999999999)))
+        a.set_session_unchecked(poc_session("AT", "RT", Some(9999999999)))
             .await;
         assert!(!a.is_auto_refresh_running());
     }
@@ -3181,5 +4178,1357 @@ mod tests {
         let a = AuthClient::new("https://x.supabase.co", "ANON-KEY-SECRET").unwrap();
         let dbg = format!("{:?} {:?}", a, a.http());
         assert!(!dbg.contains("ANON-KEY-SECRET"), "{}", dbg);
+    }
+
+    // ─── Session store / initialize / get_session ─────────────
+
+    fn b64url(bytes: impl AsRef<[u8]>) -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    /// `header.payload.signature` with the given raw signature bytes.
+    fn jwt_with(header: &serde_json::Value, claims: &serde_json::Value, sig: &[u8]) -> String {
+        format!(
+            "{}.{}.{}",
+            b64url(header.to_string()),
+            b64url(claims.to_string()),
+            b64url(sig)
+        )
+    }
+
+    fn unsigned_jwt(claims: serde_json::Value) -> String {
+        jwt_with(&json!({"alg": "HS256", "typ": "JWT"}), &claims, b"sig")
+    }
+
+    fn with_store(server: &MockServer, store: Arc<MemoryStore>) -> AuthClient {
+        AuthClient::with_options(
+            &server.uri(),
+            "test-anon-key",
+            AuthClientOptions::new().storage(store),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn session_is_persisted_in_the_store_and_restored_by_another_client() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(session_json()))
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/logout"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&s)
+            .await;
+        let store = Arc::new(MemoryStore::new());
+        let a = with_store(&s, store.clone());
+        assert_eq!(a.storage_key(), "sb-127-auth-token");
+        a.sign_in_with_password_email("a@b.c", "pw").await.unwrap();
+        let raw = store.get_item(a.storage_key()).await.unwrap().unwrap();
+        let stored: Session = serde_json::from_str(&raw).unwrap();
+        assert_eq!(stored.access_token, "mock-access-token");
+
+        // A second client (a restarted process) picks it up lazily.
+        let b = with_store(&s, store.clone());
+        let session = b.get_session().await.unwrap().unwrap();
+        assert_eq!(session.access_token, "mock-access-token");
+        let mut sub = b.on_auth_state_change();
+        let initial = sub.next().await.unwrap();
+        assert_eq!(initial.event, AuthChangeEvent::InitialSession);
+        assert_eq!(initial.session.unwrap().access_token, "mock-access-token");
+
+        a.sign_out_current().await.unwrap();
+        assert!(store.get_item(a.storage_key()).await.unwrap().is_none());
+        // Only the sign-in produced a token request: restoring is local.
+        let token_requests = s
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/auth/v1/token")
+            .count();
+        assert_eq!(token_requests, 1);
+    }
+
+    #[tokio::test]
+    async fn initialize_refreshes_an_expired_stored_session() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/token"))
+            .and(query_param("grant_type", "refresh_token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(poc_session_json(
+                "AT2",
+                "RT2",
+                Some(9999999999),
+            )))
+            .mount(&s)
+            .await;
+        let store = Arc::new(MemoryStore::new());
+        store
+            .set_item(
+                "sb-127-auth-token",
+                &poc_session_json("AT1", "RT1", Some(0)).to_string(),
+            )
+            .await
+            .unwrap();
+        let a = with_store(&s, store.clone());
+        let session = a.initialize().await.unwrap().unwrap();
+        assert_eq!(session.access_token, "AT2");
+        // Runs once: a second call is a no-op.
+        assert_eq!(a.initialize().await.unwrap().unwrap().access_token, "AT2");
+        assert_eq!(s.received_requests().await.unwrap().len(), 1);
+        let body: serde_json::Value =
+            serde_json::from_slice(&s.received_requests().await.unwrap()[0].body).unwrap();
+        assert_eq!(body["refresh_token"], "RT1");
+        // The refreshed session was written back.
+        let raw = store.get_item("sb-127-auth-token").await.unwrap().unwrap();
+        assert!(raw.contains("AT2"), "{}", raw);
+    }
+
+    #[tokio::test]
+    async fn initialize_keeps_an_expired_session_on_transient_failure_and_clears_on_invalid() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/token"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&s)
+            .await;
+        let store = Arc::new(MemoryStore::new());
+        store
+            .set_item(
+                "sb-127-auth-token",
+                &poc_session_json("AT1", "RT1", Some(0)).to_string(),
+            )
+            .await
+            .unwrap();
+        let a = with_store(&s, store.clone());
+        // Transient: kept for a later retry, surfaced by get_session as an error.
+        assert_eq!(a.initialize().await.unwrap().unwrap().access_token, "AT1");
+        assert!(a.get_session().await.is_err());
+        assert!(store.get_item("sb-127-auth-token").await.unwrap().is_some());
+
+        s.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/token"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error_code": "refresh_token_not_found",
+                "msg": "Invalid Refresh Token: Refresh Token Not Found"
+            })))
+            .mount(&s)
+            .await;
+        let b = with_store(&s, store.clone());
+        let mut sub = b.on_auth_state_change();
+        assert!(b.initialize().await.unwrap().is_none());
+        assert!(store.get_item("sb-127-auth-token").await.unwrap().is_none());
+        assert_eq!(
+            sub.next().await.unwrap().event,
+            AuthChangeEvent::InitialSession
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_discards_an_unreadable_stored_session() {
+        let s = catch_all().await;
+        let store = Arc::new(MemoryStore::new());
+        store
+            .set_item("sb-127-auth-token", "not json")
+            .await
+            .unwrap();
+        let a = with_store(&s, store.clone());
+        assert!(a.initialize().await.unwrap().is_none());
+        assert!(store.get_item("sb-127-auth-token").await.unwrap().is_none());
+        assert!(s.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_set_before_initialize_wins_over_storage() {
+        let s = catch_all().await;
+        let store = Arc::new(MemoryStore::new());
+        store
+            .set_item(
+                "sb-127-auth-token",
+                &poc_session_json("OLD", "OLD-RT", Some(9999999999)).to_string(),
+            )
+            .await
+            .unwrap();
+        let a = with_store(&s, store.clone());
+        a.set_session_unchecked(poc_session("NEW", "NEW-RT", Some(9999999999)))
+            .await;
+        assert_eq!(a.initialize().await.unwrap().unwrap().access_token, "NEW");
+        assert_eq!(a.get_session().await.unwrap().unwrap().access_token, "NEW");
+        let raw = store.get_item("sb-127-auth-token").await.unwrap().unwrap();
+        assert!(raw.contains("NEW-RT"), "{}", raw);
+    }
+
+    #[tokio::test]
+    async fn get_session_refreshes_within_the_margin() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(poc_session_json(
+                "AT2",
+                "RT2",
+                Some(9999999999),
+            )))
+            .mount(&s)
+            .await;
+        let a = AuthClient::new(&s.uri(), "anon").unwrap();
+        let mut sub = a.on_auth_state_change();
+        // Expires in 30 s: inside the default 90 s margin.
+        a.set_session_unchecked(poc_session("AT1", "RT1", Some(now_secs() + 30)))
+            .await;
+        assert_eq!(a.get_session().await.unwrap().unwrap().access_token, "AT2");
+        // Fresh now: no second request.
+        assert_eq!(a.get_session().await.unwrap().unwrap().access_token, "AT2");
+        assert_eq!(s.received_requests().await.unwrap().len(), 1);
+        assert_eq!(
+            sub.next().await.unwrap().event,
+            AuthChangeEvent::InitialSession
+        );
+        assert_eq!(sub.next().await.unwrap().event, AuthChangeEvent::SignedIn);
+        assert_eq!(
+            sub.next().await.unwrap().event,
+            AuthChangeEvent::TokenRefreshed
+        );
+    }
+
+    #[tokio::test]
+    async fn get_session_returns_unexpired_session_when_refresh_fails() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/token"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&s)
+            .await;
+        let a = AuthClient::new(&s.uri(), "anon").unwrap();
+        a.set_session_unchecked(poc_session("AT1", "RT1", Some(now_secs() + 30)))
+            .await;
+        // Within the margin but still valid: hand it out.
+        assert_eq!(a.get_session().await.unwrap().unwrap().access_token, "AT1");
+        // Actually expired: the error surfaces.
+        a.set_session_unchecked(poc_session("AT1", "RT1", Some(0)))
+            .await;
+        assert!(matches!(
+            a.get_session().await,
+            Err(AuthError::Api { status: 503, .. })
+        ));
+        assert!(
+            a.stored_session().await.is_some(),
+            "transient errors never sign out"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_session_validates_with_get_user_or_refreshes() {
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/auth/v1/user"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"id": "u1", "email": "a@b.c"})),
+            )
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/token"))
+            .and(query_param("grant_type", "refresh_token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(poc_session_json(
+                "AT2",
+                "RT2",
+                Some(9999999999),
+            )))
+            .mount(&s)
+            .await;
+        let a = AuthClient::new(&s.uri(), "anon").unwrap();
+        let mut sub = a.on_auth_state_change();
+        assert_eq!(
+            sub.next().await.unwrap().event,
+            AuthChangeEvent::InitialSession
+        );
+
+        let exp = now_secs() + 3600;
+        let valid = unsigned_jwt(json!({"sub": "u1", "exp": exp}));
+        let session = a.set_session(&valid, "RT-VALID").await.unwrap();
+        assert_eq!(session.access_token, valid);
+        assert_eq!(session.refresh_token, "RT-VALID");
+        assert_eq!(session.expires_at, Some(exp));
+        assert!(session.expires_in > 3500 && session.expires_in <= 3600);
+        assert_eq!(session.user.email.as_deref(), Some("a@b.c"));
+        assert_eq!(sub.next().await.unwrap().event, AuthChangeEvent::SignedIn);
+        let reqs = s.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].url.path(), "/auth/v1/user");
+        assert_eq!(
+            reqs[0].headers["authorization"].to_str().unwrap(),
+            format!("Bearer {}", valid)
+        );
+
+        let expired = unsigned_jwt(json!({"sub": "u1", "exp": now_secs() - 10}));
+        let session = a.set_session(&expired, "RT-OLD").await.unwrap();
+        assert_eq!(session.access_token, "AT2");
+        assert_eq!(
+            sub.next().await.unwrap().event,
+            AuthChangeEvent::TokenRefreshed
+        );
+        let reqs = s.received_requests().await.unwrap();
+        assert_eq!(reqs[1].url.path(), "/auth/v1/token");
+        let body: serde_json::Value = serde_json::from_slice(&reqs[1].body).unwrap();
+        assert_eq!(body["refresh_token"], "RT-OLD");
+
+        assert!(matches!(
+            a.set_session("", "rt").await,
+            Err(AuthError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            a.set_session("not-a-jwt", "rt").await,
+            Err(AuthError::InvalidToken(_))
+        ));
+    }
+
+    // ─── PKCE flow ───────────────────────────────────────────
+
+    fn pkce_client(server: &MockServer, store: Arc<MemoryStore>) -> AuthClient {
+        AuthClient::with_options(
+            &server.uri(),
+            "test-anon-key",
+            AuthClientOptions::new()
+                .storage(store)
+                .storage_key("app")
+                .flow_type(FlowType::Pkce),
+        )
+        .unwrap()
+    }
+
+    fn query_map(url: &Url) -> std::collections::HashMap<String, String> {
+        url.query_pairs().into_owned().collect()
+    }
+
+    fn challenge_for(verifier: &str) -> String {
+        b64url(Sha256::digest(verifier.as_bytes()))
+    }
+
+    #[tokio::test]
+    async fn pkce_oauth_url_stores_verifier_and_exchange_uses_and_removes_it() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/token"))
+            .and(query_param("grant_type", "pkce"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(session_json()))
+            .mount(&s)
+            .await;
+        let store = Arc::new(MemoryStore::new());
+        let a = pkce_client(&s, store.clone());
+        let mut sub = a.on_auth_state_change();
+        assert_eq!(
+            sub.next().await.unwrap().event,
+            AuthChangeEvent::InitialSession
+        );
+
+        let url = a
+            .get_oauth_sign_in_url(OAuthProvider::Google, Some("https://app/cb"), None)
+            .await
+            .unwrap();
+        let q = query_map(&Url::parse(&url).unwrap());
+        assert_eq!(q["provider"], "google");
+        assert_eq!(q["redirect_to"], "https://app/cb");
+        assert_eq!(q["code_challenge_method"], "s256");
+        let verifier = store.get_item("app-code-verifier").await.unwrap().unwrap();
+        assert_eq!(verifier.len(), 43, "{}", verifier);
+        assert_eq!(q["code_challenge"], challenge_for(&verifier));
+
+        let session = a
+            .exchange_code_for_session("AUTH-CODE", None)
+            .await
+            .unwrap();
+        assert_eq!(session.access_token, "mock-access-token");
+        let reqs = s.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        assert_eq!(
+            body,
+            json!({"auth_code": "AUTH-CODE", "code_verifier": verifier})
+        );
+        // Single use.
+        assert!(store.get_item("app-code-verifier").await.unwrap().is_none());
+        assert_eq!(sub.next().await.unwrap().event, AuthChangeEvent::SignedIn);
+        assert!(matches!(
+            a.exchange_code_for_session("AUTH-CODE", None).await,
+            Err(AuthError::PkceVerifierMissing)
+        ));
+        // An explicit verifier is always accepted.
+        a.exchange_code_for_session("AUTH-CODE", Some("explicit"))
+            .await
+            .unwrap();
+        let reqs = s.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&reqs[1].body).unwrap();
+        assert_eq!(body["code_verifier"], "explicit");
+    }
+
+    #[tokio::test]
+    async fn pkce_recovery_flow_emits_password_recovery() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/recover"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(session_json()))
+            .mount(&s)
+            .await;
+        let store = Arc::new(MemoryStore::new());
+        let a = pkce_client(&s, store.clone());
+        let mut sub = a.on_auth_state_change();
+        assert_eq!(
+            sub.next().await.unwrap().event,
+            AuthChangeEvent::InitialSession
+        );
+
+        a.reset_password_for_email("a@b.c", Some("https://app/reset"))
+            .await
+            .unwrap();
+        let stored = store.get_item("app-code-verifier").await.unwrap().unwrap();
+        let (verifier, suffix) = stored.split_once('/').unwrap();
+        assert_eq!(suffix, "recovery");
+        let reqs = s.received_requests().await.unwrap();
+        assert_eq!(query_map(&reqs[0].url)["redirect_to"], "https://app/reset");
+        let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        assert_eq!(body["email"], "a@b.c");
+        assert_eq!(body["code_challenge"], challenge_for(verifier));
+        assert_eq!(body["code_challenge_method"], "s256");
+
+        a.exchange_code_for_session("CODE", None).await.unwrap();
+        let reqs = s.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&reqs[1].body).unwrap();
+        assert_eq!(body["code_verifier"], verifier, "suffix must not be sent");
+        let event = sub.next().await.unwrap();
+        assert_eq!(event.event, AuthChangeEvent::PasswordRecovery);
+        assert!(event.session.is_some());
+    }
+
+    #[tokio::test]
+    async fn pkce_challenge_is_sent_by_otp_sign_up_and_link_identity() {
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/auth/v1/user/identities/authorize"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"url": "https://idp/authorize"})),
+            )
+            .mount(&s)
+            .await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "u1"})))
+            .mount(&s)
+            .await;
+        let store = Arc::new(MemoryStore::new());
+        let a = pkce_client(&s, store.clone());
+
+        a.sign_in_with_otp(
+            SignInWithOtpParams::email("a@b.c")
+                .email_redirect_to("https://app/magic")
+                .should_create_user(false)
+                .data(json!({"plan": "pro"}))
+                .captcha_token("CAPTCHA"),
+        )
+        .await
+        .unwrap();
+        let v1 = store.get_item("app-code-verifier").await.unwrap().unwrap();
+
+        a.sign_up(
+            SignUpParams::email("a@b.c", "pw123456")
+                .email_redirect_to("https://app/confirm")
+                .data(json!({"name": "A"}))
+                .captcha_token("CAPTCHA"),
+        )
+        .await
+        .unwrap();
+        let v2 = store.get_item("app-code-verifier").await.unwrap().unwrap();
+        assert_ne!(v1, v2, "each flow gets a fresh verifier");
+
+        // Phone flows have no redirect, so no PKCE.
+        a.sign_up(
+            SignUpParams::phone("+15550100", "pw123456")
+                .channel(OtpChannel::Whatsapp)
+                .captcha_token("CAPTCHA"),
+        )
+        .await
+        .unwrap();
+        a.sign_in_with_otp(SignInWithOtpParams::phone("+15550100").channel(OtpChannel::Sms))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_item("app-code-verifier").await.unwrap().unwrap(),
+            v2
+        );
+
+        let link = a.link_identity("jwt", OAuthProvider::GitHub).await.unwrap();
+        assert_eq!(link.url, "https://idp/authorize");
+        let v3 = store.get_item("app-code-verifier").await.unwrap().unwrap();
+        assert_ne!(v2, v3);
+
+        let reqs = s.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 5);
+
+        // sign_in_with_otp (email)
+        assert_eq!(reqs[0].url.path(), "/auth/v1/otp");
+        assert_eq!(query_map(&reqs[0].url)["redirect_to"], "https://app/magic");
+        let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "email": "a@b.c", "create_user": false, "data": {"plan": "pro"},
+                "gotrue_meta_security": {"captcha_token": "CAPTCHA"},
+                "code_challenge": challenge_for(&v1), "code_challenge_method": "s256"
+            })
+        );
+        // sign_up (email)
+        assert_eq!(reqs[1].url.path(), "/auth/v1/signup");
+        assert_eq!(
+            query_map(&reqs[1].url)["redirect_to"],
+            "https://app/confirm"
+        );
+        let body: serde_json::Value = serde_json::from_slice(&reqs[1].body).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "email": "a@b.c", "password": "pw123456", "data": {"name": "A"},
+                "gotrue_meta_security": {"captcha_token": "CAPTCHA"},
+                "code_challenge": challenge_for(&v2), "code_challenge_method": "s256"
+            })
+        );
+        // sign_up (phone)
+        assert!(reqs[2].url.query().is_none());
+        let body: serde_json::Value = serde_json::from_slice(&reqs[2].body).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "phone": "+15550100", "password": "pw123456", "channel": "whatsapp",
+                "gotrue_meta_security": {"captcha_token": "CAPTCHA"}
+            })
+        );
+        // sign_in_with_otp (phone)
+        let body: serde_json::Value = serde_json::from_slice(&reqs[3].body).unwrap();
+        assert_eq!(body, json!({"phone": "+15550100", "channel": "sms"}));
+        // link_identity
+        let q = query_map(&reqs[4].url);
+        assert_eq!(q["provider"], "github");
+        assert_eq!(q["skip_http_redirect"], "true");
+        assert_eq!(q["code_challenge"], challenge_for(&v3));
+        assert_eq!(q["code_challenge_method"], "s256");
+    }
+
+    #[tokio::test]
+    async fn implicit_flow_sends_no_pkce_and_exchange_works_without_verifier() {
+        let s = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(session_json()))
+            .mount(&s)
+            .await;
+        let store = Arc::new(MemoryStore::new());
+        let a = with_store(&s, store.clone());
+        assert_eq!(a.flow_type(), FlowType::Implicit);
+        a.sign_in_with_otp_email("a@b.c").await.unwrap();
+        a.reset_password_for_email("a@b.c", None).await.unwrap();
+        a.sign_up_with_email("a@b.c", "pw123456").await.unwrap();
+        assert!(store
+            .get_item("sb-127-auth-token-code-verifier")
+            .await
+            .unwrap()
+            .is_none());
+        a.exchange_code_for_session("CODE", None).await.unwrap();
+        for r in s.received_requests().await.unwrap() {
+            let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            assert!(body.get("code_challenge").is_none(), "{}", body);
+            assert!(body.get("code_verifier").is_none(), "{}", body);
+        }
+    }
+
+    #[tokio::test]
+    async fn pkce_failed_request_discards_the_verifier() {
+        let s = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(429).set_body_json(json!({"msg": "slow down"})))
+            .mount(&s)
+            .await;
+        let store = Arc::new(MemoryStore::new());
+        let a = pkce_client(&s, store.clone());
+        assert!(a.sign_in_with_otp_email("a@b.c").await.is_err());
+        assert!(store.get_item("app-code-verifier").await.unwrap().is_none());
+        assert!(a.reset_password_for_email("a@b.c", None).await.is_err());
+        assert!(store.get_item("app-code-verifier").await.unwrap().is_none());
+    }
+
+    // ─── Verified claims ─────────────────────────────────────
+
+    #[cfg(feature = "jwt-verify")]
+    mod claims {
+        use super::*;
+
+        const RSA_TEST_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCe3Z/8Dz1HInER\nKg8Xzk1LWGXfqfWwSL90hKagwq65PlKSbGrctmhNckYlTaroTCREFL+wTRmMLGU+\nDTwErMroCM98IIDN4AimAdG5D9ho+SohE3R1IMSW37t3fppfP+xHBXktvku/9F4q\nwB1XpE4kEWt/n4B1jkvv/XnEOk5RoE95WXqTnqseYKPNHKqFWZwlkolEMD+Zep+R\n4rAzf631VL2JQtg1VU5Sy91+3t5tPksfKNrB1oyltfqH6s9bD8dLTxXGW1vHASmH\nr5PZ2IrG73u95m2kAjalAWFHq9Q/MXVLUuAmHCoKasvAR2ZOd8DfgFV4Req2eogD\n86sgbvEXAgMBAAECggEACfy0ygvLNmWb5hBW0pBNm6b7AIyWvXZVUuXj88dJZKve\nVQYr0aRF+lhswHuZevEOdpk3U8YFDSLdWoFKfKDAQMYNBSil8EtdP9JtdMziNfc0\nBtBKSfK9aR63klOLMOG74NsfOxjzeiXKpbVeItxZbTsLHwLP+JPxgizVMtjXg5oO\n/4x/H0IsF6mYWVYk2/SUd2WFuibnYCRI98nSkJaMXiZVmMeRnhRvh1YctN5CiMd9\n2Lj/FePGiLiv8x5vPBOsp7W2TUZqGMmorC/tn1KDABqIN283Wyre5rdopRgzY0o7\nD0ZOb4IlCvuU6nK7Oj+EjBwmlFT5dOwh5Tk1yanPQQKBgQDVVVazoW48RpKzoAl+\nVokMGO4wv4/VRlcZle5qaBiV8N8t5UuSztf0bGT3atoXNjmeauUeyOBHGEWf66MT\nr8VKDg4QtVCsFJReoej1juM4vrUyjAD5PifEYiMdTM8+XvMtPfi22gKMQkODYQSr\nUUQpIugMz+NdN/MbF2nc5eVlYwKBgQC+o4uPCfgNzASd+XiwxlZAw/GSspFoZU20\n9FMR8pp7o9s7MNFX8E3HhZ3TAPHtDaJWMpi/hXW/jns/iAABmjWQ6ZihdqbPj2U+\n2k4183ZrOJk1r7HVLonKJaUj4vLspjtmxy2Q08TUJJKo7fJYwOIlLmJuaAo1ZFVL\nCaxqIrO9vQKBgDwr7uGJteMQcM5zZFobJFqiKYTcc0BPr7+Kt42RwOWB5CE43IET\nEHxjmnLi05Lae5QASJHPTNsgsHqz5vJlkHsbzcHOsmtm/pZWirPAUrytpcQVEy05\n59OPbqIUCRxpgaOQKDfC9BcFla9XzQ5ZRKVpsBP1Cwc/AbXxe62Pto1LAoGBAIQ2\n0LdnZo3LDPiy6C1RoMhSHNxs08PfXkE9oc80vkc5oPYwKUAf/RF/bbHFWgPaDNhT\nRvStDrjHjFrHa5mw5a2XFLAGpjIVdVZd+RgZvesm2bsOGvuKxy1XZmy5HVlbAJ+L\nS+LBvCSVKNHYFNfRDgZTYRjJNytIZo8gKl+Bqb7RAoGBAK2Ecy2RPE0fYYN5z1Si\n33ey9VPHmJuiaJz2zpw3OJLX36bOrn0xTFnHT6mPc1Zkf9+eOEAJC+fezRG4mAZn\nmitps88L4Lf4pYvaHAs3hVgRHrkzALftp+hLkRKnqiQJ9IGXotSO5eCb7T0pUxX6\nzsbjC8i0Xr3LwiInKdML5WEl\n-----END PRIVATE KEY-----";
+
+        fn rsa_key() -> rsa::PrivateKey {
+            use rsa::pkcs8::DecodePrivateKey;
+            rsa::PrivateKey::from_pkcs8_pem(RSA_TEST_PEM).unwrap()
+        }
+
+        fn rsa_jwk(kid: &str) -> serde_json::Value {
+            use rsa::traits::PublicKeyParts;
+            let pk = rsa_key().to_public_key();
+            json!({
+                "kty": "RSA", "kid": kid, "alg": "RS256", "use": "sig",
+                "n": b64url(pk.n().to_be_bytes_trimmed_vartime()),
+                "e": b64url(pk.e().to_be_bytes_trimmed_vartime())
+            })
+        }
+
+        fn rs256_sign(msg: &[u8]) -> Vec<u8> {
+            use rsa::signature::{SignatureEncoding, Signer};
+            rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(rsa_key())
+                .sign(msg)
+                .to_vec()
+        }
+
+        fn es256_key() -> p256::ecdsa::SigningKey {
+            p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap()
+        }
+
+        fn es256_jwk(kid: &str) -> serde_json::Value {
+            let point = es256_key().verifying_key().to_sec1_point(false);
+            json!({
+                "kty": "EC", "crv": "P-256", "kid": kid, "alg": "ES256", "use": "sig",
+                "x": b64url(point.x().unwrap()), "y": b64url(point.y().unwrap())
+            })
+        }
+
+        fn es256_sign(msg: &[u8]) -> Vec<u8> {
+            use p256::ecdsa::signature::Signer;
+            let sig: p256::ecdsa::Signature = es256_key().sign(msg);
+            sig.to_bytes().to_vec()
+        }
+
+        fn ed_key() -> ed25519_dalek::SigningKey {
+            ed25519_dalek::SigningKey::from_bytes(&[9u8; 32])
+        }
+
+        fn ed_jwk(kid: &str) -> serde_json::Value {
+            json!({
+                "kty": "OKP", "crv": "Ed25519", "kid": kid, "alg": "EdDSA",
+                "x": b64url(ed_key().verifying_key().to_bytes())
+            })
+        }
+
+        fn ed_sign(msg: &[u8]) -> Vec<u8> {
+            use ed25519_dalek::Signer;
+            ed_key().sign(msg).to_bytes().to_vec()
+        }
+
+        /// A signed token: `sign` gets `header.payload`.
+        fn signed_jwt(
+            alg: &str,
+            kid: &str,
+            claims: &serde_json::Value,
+            sign: impl Fn(&[u8]) -> Vec<u8>,
+        ) -> String {
+            let header = json!({"alg": alg, "kid": kid, "typ": "JWT"});
+            let signing_input = format!(
+                "{}.{}",
+                b64url(header.to_string()),
+                b64url(claims.to_string())
+            );
+            format!(
+                "{}.{}",
+                signing_input,
+                b64url(sign(signing_input.as_bytes()))
+            )
+        }
+
+        fn valid_claims() -> serde_json::Value {
+            json!({"sub": "u1", "role": "authenticated", "aal": "aal1", "exp": now_secs() + 600})
+        }
+
+        async fn server_with_jwks(keys: serde_json::Value) -> MockServer {
+            let s = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/auth/v1/.well-known/jwks.json"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"keys": keys})))
+                .mount(&s)
+                .await;
+            // GET /user must not be needed for locally verifiable tokens.
+            Mock::given(method("GET"))
+                .and(path("/auth/v1/user"))
+                .respond_with(ResponseTemplate::new(500).set_body_string("not expected"))
+                .mount(&s)
+                .await;
+            s
+        }
+
+        async fn requests_to(s: &MockServer, p: &str) -> usize {
+            s.received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.url.path() == p)
+                .count()
+        }
+
+        #[tokio::test]
+        async fn verifies_es256_rs256_and_eddsa_locally_with_a_cached_jwks() {
+            let s = server_with_jwks(json!([es256_jwk("ec"), rsa_jwk("rsa"), ed_jwk("ed")])).await;
+            let a = AuthClient::new(&s.uri(), "anon").unwrap();
+            let claims = valid_claims();
+            for (alg, kid, sign) in [
+                ("ES256", "ec", es256_sign as fn(&[u8]) -> Vec<u8>),
+                ("RS256", "rsa", rs256_sign),
+                ("EdDSA", "ed", ed_sign),
+            ] {
+                let token = signed_jwt(alg, kid, &claims, sign);
+                let verified = a
+                    .get_claims(Some(&token))
+                    .await
+                    .unwrap_or_else(|e| panic!("{alg}: {e}"));
+                assert_eq!(verified.claims["sub"], "u1", "{alg}");
+                assert_eq!(verified.header.alg.as_deref(), Some(alg));
+                assert_eq!(verified.header.kid.as_deref(), Some(kid));
+                assert!(!verified.signature.is_empty());
+            }
+            // One JWKS fetch served all three; GoTrue was never asked.
+            assert_eq!(requests_to(&s, "/auth/v1/.well-known/jwks.json").await, 1);
+            assert_eq!(requests_to(&s, "/auth/v1/user").await, 0);
+        }
+
+        #[tokio::test]
+        async fn rejects_tampered_wrong_key_and_expired_tokens() {
+            let s = server_with_jwks(json!([es256_jwk("ec"), rsa_jwk("rsa")])).await;
+            let a = AuthClient::new(&s.uri(), "anon").unwrap();
+
+            // Payload changed after signing.
+            let token = signed_jwt("ES256", "ec", &valid_claims(), es256_sign);
+            let mut parts: Vec<String> = token.split('.').map(str::to_string).collect();
+            parts[1] = b64url(
+                json!({"sub": "attacker", "role": "service_role", "exp": now_secs() + 600})
+                    .to_string(),
+            );
+            let tampered = parts.join(".");
+            assert!(matches!(
+                a.get_claims(Some(&tampered)).await,
+                Err(AuthError::InvalidToken(m)) if m.contains("signature")
+            ));
+
+            // Signed with a key other than the one `kid` names.
+            let other = p256::ecdsa::SigningKey::from_slice(&[8u8; 32]).unwrap();
+            let token = signed_jwt("ES256", "ec", &valid_claims(), |m| {
+                use p256::ecdsa::signature::Signer;
+                let sig: p256::ecdsa::Signature = other.sign(m);
+                sig.to_bytes().to_vec()
+            });
+            assert!(matches!(
+                a.get_claims(Some(&token)).await,
+                Err(AuthError::InvalidToken(_))
+            ));
+
+            // Right signature, but the header's alg does not match the key.
+            let token = signed_jwt("RS256", "ec", &valid_claims(), rs256_sign);
+            assert!(matches!(
+                a.get_claims(Some(&token)).await,
+                Err(AuthError::InvalidToken(_))
+            ));
+
+            // Expired (beyond the leeway) tokens are rejected before any request.
+            let before = s.received_requests().await.unwrap().len();
+            let expired = json!({"sub": "u1", "exp": now_secs() - 60});
+            let token = signed_jwt("ES256", "ec", &expired, es256_sign);
+            assert!(matches!(
+                a.get_claims(Some(&token)).await,
+                Err(AuthError::InvalidToken(m)) if m.contains("expired")
+            ));
+            let no_exp = json!({"sub": "u1"});
+            let token = signed_jwt("ES256", "ec", &no_exp, es256_sign);
+            assert!(matches!(
+                a.get_claims(Some(&token)).await,
+                Err(AuthError::InvalidToken(m)) if m.contains("exp")
+            ));
+            assert_eq!(s.received_requests().await.unwrap().len(), before);
+            assert_eq!(requests_to(&s, "/auth/v1/user").await, 0);
+        }
+
+        #[tokio::test]
+        async fn falls_back_to_get_user_for_hs256_and_unknown_keys() {
+            let s = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/auth/v1/.well-known/jwks.json"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({"keys": [es256_jwk("ec")]})),
+                )
+                .mount(&s)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/auth/v1/user"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "u1"})))
+                .mount(&s)
+                .await;
+            let a = AuthClient::new(&s.uri(), "anon").unwrap();
+
+            // HS256: shared secret, cannot be checked here.
+            let hs = unsigned_jwt(valid_claims());
+            let verified = a.get_claims(Some(&hs)).await.unwrap();
+            assert_eq!(verified.claims["sub"], "u1");
+            assert_eq!(requests_to(&s, "/auth/v1/user").await, 1);
+            assert_eq!(requests_to(&s, "/auth/v1/.well-known/jwks.json").await, 0);
+
+            // Asymmetric alg but no kid: GoTrue validates.
+            let token = format!(
+                "{}.{}.{}",
+                b64url(json!({"alg": "ES256"}).to_string()),
+                b64url(valid_claims().to_string()),
+                b64url("x")
+            );
+            a.get_claims(Some(&token)).await.unwrap();
+            assert_eq!(requests_to(&s, "/auth/v1/user").await, 2);
+
+            // Unknown kid: the JWKS is (re)fetched, then GoTrue validates.
+            let token = signed_jwt("ES256", "missing", &valid_claims(), es256_sign);
+            a.get_claims(Some(&token)).await.unwrap();
+            assert_eq!(requests_to(&s, "/auth/v1/.well-known/jwks.json").await, 1);
+            assert_eq!(requests_to(&s, "/auth/v1/user").await, 3);
+            // Still unknown next time: the JWKS was fetched under 30 s ago,
+            // so GoTrue validates without another fetch.
+            a.get_claims(Some(&token)).await.unwrap();
+            assert_eq!(requests_to(&s, "/auth/v1/.well-known/jwks.json").await, 1);
+            assert_eq!(requests_to(&s, "/auth/v1/user").await, 4);
+
+            // GoTrue rejecting the token is an error.
+            let s2 = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/auth/v1/user"))
+                .respond_with(ResponseTemplate::new(401).set_body_json(json!({"msg": "bad jwt"})))
+                .mount(&s2)
+                .await;
+            let b = AuthClient::new(&s2.uri(), "anon").unwrap();
+            assert!(matches!(
+                b.get_claims(Some(&hs)).await,
+                Err(AuthError::Api { status: 401, .. })
+            ));
+        }
+
+        #[tokio::test]
+        async fn get_claims_defaults_to_the_current_session_and_accepts_pinned_keys() {
+            let s = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/auth/v1/.well-known/jwks.json"))
+                .respond_with(ResponseTemplate::new(500))
+                .mount(&s)
+                .await;
+            let a = AuthClient::new(&s.uri(), "anon").unwrap();
+            assert!(matches!(
+                a.get_claims(None).await,
+                Err(AuthError::NoSession)
+            ));
+            let token = signed_jwt("ES256", "ec", &valid_claims(), es256_sign);
+            let mut session = poc_session(&token, "RT", Some(now_secs() + 600));
+            session.access_token = token.clone();
+            a.set_session_unchecked(session).await;
+            let pinned: JwksResponse =
+                serde_json::from_value(json!({"keys": [es256_jwk("ec")]})).unwrap();
+            let verified = a.get_claims_with_keys(None, &pinned).await.unwrap();
+            assert_eq!(verified.claims["sub"], "u1");
+            assert!(s.received_requests().await.unwrap().is_empty());
+            // Without the pinned keys the JWKS endpoint failing surfaces.
+            assert!(a.get_claims(None).await.is_err());
+        }
+
+        #[tokio::test]
+        async fn pinned_keys_are_the_only_keys() {
+            // The project's JWKS has the key; the pinned set does not.
+            let s = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/auth/v1/.well-known/jwks.json"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"keys": [es256_jwk("ec"), rsa_jwk("rsa")]})),
+                )
+                .mount(&s)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/auth/v1/user"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "u1"})))
+                .mount(&s)
+                .await;
+            let a = AuthClient::new(&s.uri(), "anon").unwrap();
+            let pinned: JwksResponse =
+                serde_json::from_value(json!({"keys": [es256_jwk("ec")]})).unwrap();
+
+            // Unknown kid: an error, with no JWKS fetch and no GET /user.
+            let token = signed_jwt("RS256", "rsa", &valid_claims(), rs256_sign);
+            assert!(matches!(
+                a.get_claims_with_keys(Some(&token), &pinned).await,
+                Err(AuthError::InvalidToken(m)) if m.contains("pinned")
+            ));
+            // A kid the pinned set has, but signed by another key.
+            let token = signed_jwt("ES256", "ec", &valid_claims(), |m| {
+                use p256::ecdsa::signature::Signer;
+                let other = p256::ecdsa::SigningKey::from_slice(&[8u8; 32]).unwrap();
+                let sig: p256::ecdsa::Signature = other.sign(m);
+                sig.to_bytes().to_vec()
+            });
+            assert!(a.get_claims_with_keys(Some(&token), &pinned).await.is_err());
+            assert!(s.received_requests().await.unwrap().is_empty());
+
+            // HS256 and no-kid tokens still go to GoTrue.
+            let hs = unsigned_jwt(valid_claims());
+            a.get_claims_with_keys(Some(&hs), &pinned).await.unwrap();
+            let no_kid = format!(
+                "{}.{}.{}",
+                b64url(json!({"alg": "ES256"}).to_string()),
+                b64url(valid_claims().to_string()),
+                b64url("x")
+            );
+            a.get_claims_with_keys(Some(&no_kid), &pinned)
+                .await
+                .unwrap();
+            assert_eq!(requests_to(&s, "/auth/v1/user").await, 2);
+            assert_eq!(requests_to(&s, "/auth/v1/.well-known/jwks.json").await, 0);
+        }
+
+        #[tokio::test]
+        async fn unknown_kids_refetch_the_jwks_at_most_once_per_window() {
+            let s = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/auth/v1/.well-known/jwks.json"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"keys": [es256_jwk("ec")]}))
+                        .set_delay(std::time::Duration::from_millis(200)),
+                )
+                .mount(&s)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/auth/v1/user"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "u1"})))
+                .mount(&s)
+                .await;
+            let a = AuthClient::new(&s.uri(), "anon").unwrap();
+
+            // Concurrent unknown kids share one in-flight fetch...
+            let mut set = tokio::task::JoinSet::new();
+            for i in 0..20 {
+                let a = a.clone();
+                let t = signed_jwt("ES256", &format!("kid-{i}"), &valid_claims(), es256_sign);
+                set.spawn(async move { a.get_claims(Some(&t)).await.map(|_| ()) });
+            }
+            while let Some(res) = set.join_next().await {
+                res.unwrap().unwrap();
+            }
+            // ...and later ones inside the window do not fetch at all.
+            for i in 20..40 {
+                let t = signed_jwt("ES256", &format!("kid-{i}"), &valid_claims(), es256_sign);
+                a.get_claims(Some(&t)).await.unwrap();
+            }
+            assert_eq!(requests_to(&s, "/auth/v1/.well-known/jwks.json").await, 1);
+            assert_eq!(requests_to(&s, "/auth/v1/user").await, 40);
+
+            // A known kid is still verified locally from the cache.
+            let t = signed_jwt("ES256", "ec", &valid_claims(), es256_sign);
+            a.get_claims(Some(&t)).await.unwrap();
+            assert_eq!(requests_to(&s, "/auth/v1/user").await, 40);
+            assert_eq!(requests_to(&s, "/auth/v1/.well-known/jwks.json").await, 1);
+        }
+    }
+
+    // ─── Events, MFA, scoped session updates ─────────────────
+
+    #[tokio::test]
+    async fn verify_otp_recovery_and_mfa_verify_emit_their_own_events() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/factors/factor-1/challenge"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "ch-1"})))
+            .mount(&s)
+            .await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(session_json()))
+            .mount(&s)
+            .await;
+        let a = AuthClient::new(&s.uri(), "anon").unwrap();
+        let mut sub = a.on_auth_state_change();
+        assert_eq!(
+            sub.next().await.unwrap().event,
+            AuthChangeEvent::InitialSession
+        );
+
+        a.verify_otp(VerifyOtpParams::email("a@b.c", "123456", OtpType::Recovery))
+            .await
+            .unwrap();
+        assert_eq!(
+            sub.next().await.unwrap().event,
+            AuthChangeEvent::PasswordRecovery
+        );
+        a.verify_otp(VerifyOtpParams::token_hash("hash", OtpType::MagicLink))
+            .await
+            .unwrap();
+        assert_eq!(sub.next().await.unwrap().event, AuthChangeEvent::SignedIn);
+        a.mfa_verify("jwt", "factor-1", MfaVerifyParams::new("ch-1", "123456"))
+            .await
+            .unwrap();
+        let event = sub.next().await.unwrap();
+        assert_eq!(event.event, AuthChangeEvent::MfaChallengeVerified);
+        assert!(event.session.is_some());
+        a.mfa_challenge_and_verify("jwt", "factor-1", "123456")
+            .await
+            .unwrap();
+        assert_eq!(
+            sub.next().await.unwrap().event,
+            AuthChangeEvent::MfaChallengeVerified
+        );
+    }
+
+    fn factor(id: &str, kind: &str, status: &str) -> Factor {
+        Factor {
+            id: id.into(),
+            friendly_name: None,
+            factor_type: kind.into(),
+            status: status.into(),
+            phone: None,
+            last_challenged_at: None,
+            created_at: None,
+            updated_at: None,
+        }
+    }
+
+    #[test]
+    fn assurance_level_reads_aal_claim_and_verified_factors() {
+        let none: [Factor; 0] = [];
+        let verified = [factor("f1", "webauthn", "verified")];
+        let unverified = [factor("f2", "totp", "unverified")];
+
+        let aal1 = json!({"aal": "aal1", "amr": [{"method": "password", "timestamp": 1}]});
+        let info = assurance_level_from_claims(&aal1, &none);
+        assert_eq!(info.current_level, Some(AuthenticatorAssuranceLevel::Aal1));
+        assert_eq!(info.next_level, Some(AuthenticatorAssuranceLevel::Aal1));
+        assert_eq!(info.current_authentication_methods.len(), 1);
+        let info = assurance_level_from_claims(&aal1, &unverified);
+        assert_eq!(info.next_level, Some(AuthenticatorAssuranceLevel::Aal1));
+        let info = assurance_level_from_claims(&aal1, &verified);
+        assert_eq!(info.next_level, Some(AuthenticatorAssuranceLevel::Aal2));
+
+        let aal2 = json!({"aal": "aal2", "amr": [{"method": "password"}, {"method": "totp"}]});
+        let info = assurance_level_from_claims(&aal2, &verified);
+        assert_eq!(info.current_level, Some(AuthenticatorAssuranceLevel::Aal2));
+        assert_eq!(info.next_level, Some(AuthenticatorAssuranceLevel::Aal2));
+
+        // No aal claim: fall back to amr.
+        let amr_only = json!({"amr": [{"method": "password"}, {"method": "totp"}]});
+        let info = assurance_level_from_claims(&amr_only, &none);
+        assert_eq!(info.current_level, Some(AuthenticatorAssuranceLevel::Aal2));
+        let amr_pw = json!({"amr": [{"method": "oauth"}]});
+        let info = assurance_level_from_claims(&amr_pw, &none);
+        assert_eq!(info.current_level, Some(AuthenticatorAssuranceLevel::Aal1));
+        let info = assurance_level_from_claims(&json!({}), &none);
+        assert_eq!(info.current_level, None);
+        assert_eq!(info.next_level, None);
+        let info = assurance_level_from_claims(&json!({}), &verified);
+        assert_eq!(info.next_level, Some(AuthenticatorAssuranceLevel::Aal2));
+    }
+
+    #[test]
+    fn list_factors_types_only_verified_factors() {
+        let r = categorize_factors(vec![
+            factor("t1", "totp", "verified"),
+            factor("t2", "totp", "unverified"),
+            factor("p1", "phone", "verified"),
+            factor("w1", "webauthn", "verified"),
+        ]);
+        assert_eq!(r.all.len(), 4);
+        assert_eq!(
+            r.totp.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
+            ["t1"]
+        );
+        assert_eq!(
+            r.phone.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
+            ["p1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn mfa_assurance_level_uses_token_claims() {
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/auth/v1/user"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "u1",
+                "factors": [{"id": "f1", "factor_type": "totp", "status": "verified"}]
+            })))
+            .mount(&s)
+            .await;
+        let a = AuthClient::new(&s.uri(), "anon").unwrap();
+        let token =
+            unsigned_jwt(json!({"sub": "u1", "aal": "aal1", "amr": [{"method": "password"}]}));
+        let info = a
+            .mfa_get_authenticator_assurance_level(&token)
+            .await
+            .unwrap();
+        assert_eq!(info.current_level, Some(AuthenticatorAssuranceLevel::Aal1));
+        assert_eq!(info.next_level, Some(AuthenticatorAssuranceLevel::Aal2));
+        let list = a.mfa_list_factors(&token).await.unwrap();
+        assert_eq!(list.totp.len(), 1);
+        assert!(list.phone.is_empty());
+    }
+
+    #[tokio::test]
+    async fn update_user_and_sign_out_only_touch_the_matching_session() {
+        let s = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/auth/v1/user"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"id": "u1", "email": "new@b.c"})),
+            )
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/logout"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&s)
+            .await;
+        let a = AuthClient::new(&s.uri(), "anon").unwrap();
+        let mut sub = a.on_auth_state_change();
+        a.set_session_unchecked(poc_session("AT", "RT", Some(9999999999)))
+            .await;
+        assert_eq!(
+            sub.next().await.unwrap().event,
+            AuthChangeEvent::InitialSession
+        );
+        assert_eq!(sub.next().await.unwrap().event, AuthChangeEvent::SignedIn);
+
+        // Some other user's token: the stored session is left alone.
+        let params = UpdateUserParams {
+            email: Some("new@b.c".into()),
+            ..Default::default()
+        };
+        a.update_user("OTHER", params.clone()).await.unwrap();
+        assert!(a.stored_session().await.unwrap().user.email.is_none());
+        let e = sub.next().await.unwrap();
+        assert_eq!(e.event, AuthChangeEvent::UserUpdated);
+        assert!(e.session.is_none());
+        a.sign_out("OTHER").await.unwrap();
+        assert_eq!(a.stored_session().await.unwrap().access_token, "AT");
+
+        // The session's own token updates / clears it.
+        a.update_user("AT", params).await.unwrap();
+        assert_eq!(
+            a.stored_session().await.unwrap().user.email.as_deref(),
+            Some("new@b.c")
+        );
+        let e = sub.next().await.unwrap();
+        assert_eq!(e.event, AuthChangeEvent::UserUpdated);
+        assert!(e.session.is_some());
+        a.sign_out("AT").await.unwrap();
+        assert!(a.stored_session().await.is_none());
+        assert_eq!(sub.next().await.unwrap().event, AuthChangeEvent::SignedOut);
+    }
+
+    #[tokio::test]
+    async fn restarting_auto_refresh_does_not_abort_an_in_flight_refresh() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(poc_session_json("AT2", "RT2", Some(9999999999)))
+                    .set_delay(Duration::from_millis(300)),
+            )
+            .mount(&s)
+            .await;
+        let a = AuthClient::new(&s.uri(), "anon").unwrap();
+        a.set_session_unchecked(poc_session("AT1", "RT1", Some(0)))
+            .await;
+        a.start_auto_refresh_with(fast_refresh());
+        tokio::time::sleep(Duration::from_millis(100)).await; // refresh in flight
+                                                              // Restart (new config) and an explicit stop/start while it is in flight.
+        a.start_auto_refresh_with(fast_refresh());
+        a.stop_auto_refresh();
+        assert!(!a.is_auto_refresh_running());
+        a.start_auto_refresh_with(fast_refresh());
+        assert!(a.is_auto_refresh_running());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // The rotated token landed (an aborted request would have lost it)...
+        assert_eq!(a.stored_session().await.unwrap().refresh_token, "RT2");
+        // ...and the token was spent exactly once.
+        assert_eq!(s.received_requests().await.unwrap().len(), 1);
+        a.stop_auto_refresh();
+        // Retired loops are gone once they have finished.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        a.inner.cancel_auto_refresh_task();
+        assert!(a.inner.auto_refresh_state().retiring.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_auto_refresh_wakes_the_sleeping_loop() {
+        let a = AuthClient::new("http://127.0.0.1:9", "anon").unwrap();
+        a.start_auto_refresh_with(AutoRefreshConfig {
+            check_interval: Duration::from_secs(3600),
+            ..AutoRefreshConfig::default()
+        });
+        a.stop_auto_refresh();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        a.inner.cancel_auto_refresh_task();
+        assert!(
+            a.inner.auto_refresh_state().retiring.is_empty(),
+            "loop did not exit"
+        );
+    }
+
+    // ─── New-style API keys ──────────────────────────────────
+
+    #[tokio::test]
+    async fn new_style_api_keys_are_sent_verbatim_and_never_parsed_as_jwts() {
+        let s = catch_all().await;
+        for key in ["sb_secret_abc123", "sb_publishable_abc123"] {
+            let a = AuthClient::new(&s.uri(), key).unwrap();
+            let _ = a.admin().list_users(None, None).await;
+            let _ = a.sign_in_with_password_email("a@b.c", "pw").await;
+            let _ = a.get_claims(Some("not-a-jwt")).await;
+        }
+        let reqs = s.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 4);
+        assert_eq!(reqs[0].url.path(), "/auth/v1/admin/users");
+        assert_eq!(
+            reqs[0].headers["authorization"].to_str().unwrap(),
+            "Bearer sb_secret_abc123"
+        );
+        assert_eq!(
+            reqs[0].headers["apikey"].to_str().unwrap(),
+            "sb_secret_abc123"
+        );
+        assert_eq!(
+            reqs[1].headers["apikey"].to_str().unwrap(),
+            "sb_secret_abc123"
+        );
+        assert_eq!(
+            reqs[2].headers["authorization"].to_str().unwrap(),
+            "Bearer sb_publishable_abc123"
+        );
+        assert_eq!(
+            reqs[3].headers["apikey"].to_str().unwrap(),
+            "sb_publishable_abc123"
+        );
+        let a = AuthClient::new(&s.uri(), "sb_publishable_abc123").unwrap();
+        let admin = a.admin_with_key("sb_secret_other");
+        let _ = admin.list_users(None, None).await;
+        let reqs = s.received_requests().await.unwrap();
+        assert_eq!(
+            reqs[4].headers["authorization"].to_str().unwrap(),
+            "Bearer sb_secret_other"
+        );
+        assert_eq!(
+            reqs[4].headers["apikey"].to_str().unwrap(),
+            "sb_publishable_abc123"
+        );
+    }
+
+    // ─── Remaining option coverage ───────────────────────────
+
+    #[tokio::test]
+    async fn anonymous_sign_in_sends_data_and_captcha() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/signup"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(session_json()))
+            .mount(&s)
+            .await;
+        let a = AuthClient::new(&s.uri(), "anon").unwrap();
+        a.sign_in_anonymous().await.unwrap();
+        a.sign_in_anonymously_with(
+            SignInAnonymouslyParams::new()
+                .data(json!({"guest": true}))
+                .captcha_token("CAPTCHA"),
+        )
+        .await
+        .unwrap();
+        a.sign_in_with_password(
+            SignInWithPasswordParams::phone("+15550100", "pw").captcha_token("CAPTCHA"),
+        )
+        .await
+        .unwrap_err(); // no /token mock: just inspect the request
+        let reqs = s.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        assert_eq!(body, json!({}));
+        let body: serde_json::Value = serde_json::from_slice(&reqs[1].body).unwrap();
+        assert_eq!(
+            body,
+            json!({"data": {"guest": true}, "gotrue_meta_security": {"captcha_token": "CAPTCHA"}})
+        );
+        let body: serde_json::Value = serde_json::from_slice(&reqs[2].body).unwrap();
+        assert_eq!(
+            body,
+            json!({"phone": "+15550100", "password": "pw", "gotrue_meta_security": {"captcha_token": "CAPTCHA"}})
+        );
+        assert!(matches!(
+            a.sign_up(SignUpParams {
+                email: Some("a@b.c".into()),
+                phone: Some("+1".into()),
+                ..SignUpParams::email("a@b.c", "pw")
+            })
+            .await,
+            Err(AuthError::InvalidInput(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn admin_sign_out_and_typed_generate_link() {
+        use crate::params::{GenerateLinkParams, GenerateLinkType};
+
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/logout"))
+            .and(query_param("scope", "others"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/admin/generate_link"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "u1", "aud": "authenticated", "email": "a@b.c",
+                "action_link": "https://x/verify?token=HASHED&type=recovery&redirect_to=https://app",
+                "email_otp": "246810", "hashed_token": "HASHED",
+                "redirect_to": "https://app", "verification_type": "recovery"
+            })))
+            .mount(&s)
+            .await;
+        let a = AuthClient::new(&s.uri(), "SERVICE").unwrap();
+        a.set_session_unchecked(poc_session("AT", "RT", Some(9999999999)))
+            .await;
+        a.admin()
+            .sign_out("USER-JWT", SignOutScope::Others)
+            .await
+            .unwrap();
+        // Server-side only: the local session is untouched.
+        assert_eq!(a.stored_session().await.unwrap().access_token, "AT");
+        let link = a
+            .admin()
+            .generate_link(
+                GenerateLinkParams::new(GenerateLinkType::Recovery, "a@b.c")
+                    .redirect_to("https://app"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(link.user.id, "u1");
+        assert_eq!(link.properties.hashed_token, "HASHED");
+        assert_eq!(link.properties.email_otp, "246810");
+        assert_eq!(link.properties.verification_type, "recovery");
+        let reqs = s.received_requests().await.unwrap();
+        assert_eq!(
+            reqs[0].headers["authorization"].to_str().unwrap(),
+            "Bearer USER-JWT"
+        );
+        let body: serde_json::Value = serde_json::from_slice(&reqs[1].body).unwrap();
+        assert_eq!(
+            body,
+            json!({"type": "recovery", "email": "a@b.c", "redirect_to": "https://app"})
+        );
+        assert_eq!(
+            reqs[1].headers["authorization"].to_str().unwrap(),
+            "Bearer SERVICE"
+        );
     }
 }

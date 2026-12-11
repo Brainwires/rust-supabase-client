@@ -56,6 +56,14 @@ impl GeoJsonSelectBuilder {
 
                 // Override Accept to GeoJSON
                 headers.insert("Accept", HeaderValue::from_static("application/geo+json"));
+                // explain(): ask for the plan of the application/geo+json response instead
+                if let Some(ref opts) = self.parts.explain {
+                    headers.insert(
+                        "Accept",
+                        crate::postgrest::build_explain_accept(opts, "application/geo+json")
+                            .map_err(SupabaseError::QueryBuilder)?,
+                    );
+                }
 
                 // Standard auth headers
                 use crate::postgrest_execute::{apply_auth_headers, header_value};

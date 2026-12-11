@@ -23,6 +23,9 @@ pub type PresenceLeaveCallback = Arc<dyn Fn(String, Vec<PresenceMeta>) + Send + 
 pub type StatusCallback =
     Arc<dyn Fn(SubscriptionStatus, Option<RealtimeError>) + Send + Sync + 'static>;
 
+/// Callback for `system` messages; receives the raw message payload.
+pub type SystemCallback = Arc<dyn Fn(Value) + Send + Sync + 'static>;
+
 // ── Binding ───────────────────────────────────────────────────────────────────
 
 /// A registered event binding for a channel.
@@ -35,12 +38,23 @@ pub(crate) enum Binding {
         callback: PostgresChangesCallback,
     },
     Broadcast {
+        /// Event name, or `"*"` for every broadcast event.
         event: String,
         callback: BroadcastCallback,
     },
     PresenceSync(PresenceSyncCallback),
     PresenceJoin(PresenceJoinCallback),
     PresenceLeave(PresenceLeaveCallback),
+    System(SystemCallback),
+}
+
+impl Binding {
+    pub(crate) fn is_presence(&self) -> bool {
+        matches!(
+            self,
+            Binding::PresenceSync(_) | Binding::PresenceJoin(_) | Binding::PresenceLeave(_)
+        )
+    }
 }
 
 // ── Callback Registry ─────────────────────────────────────────────────────────

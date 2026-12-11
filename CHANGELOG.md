@@ -7,8 +7,81 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking changes
+
+- Auth: `get_session` returns `Result<Option<Session>>`. `set_session`
+  takes `(access_token, refresh_token)` and validates the session; use
+  `set_session_unchecked` to skip validation. `get_claims` is async and
+  verifies the JWT (the old behaviour is `decode_claims_unverified`).
+  `get_oauth_sign_in_url` is async. `generate_link` returns a typed
+  `GenerateLinkResponse`. Subscriptions yield `InitialSession` first and
+  `list_factors` returns only verified factors. The refresh margin is 90 s
+  (was 60 s). New enum variants (`AuthChangeEvent::MfaChallengeVerified`,
+  `AuthError::{Storage, PkceVerifierMissing}`): add wildcard arms.
+- Query: `not(closure)` is now `not_filter(closure)`, and `filter(raw)` is
+  now `raw_sql_filter(raw)`; `filter(col, op, val)` and `not(col, op, val)`
+  are the new operator forms. `FilterCondition`, `FilterOperator` and
+  `TextSearchType` have new variants. `ExplainOptions` and `SqlParts` have
+  new fields (add `..Default::default()`), and `ExplainOptions::analyze`
+  now defaults to `false`. `select_columns` is stored raw. Non-finite
+  floats in a request body are an error. `range()` with invalid bounds is
+  an error. `HTTPLog` is now `http_log`.
+- Derive: a column name defaults to the serde name; a `#[column]`/serde
+  mismatch is a compile error, as is `skip` with `primary_key`.
+- GraphQL: the type name defaults to the collection name minus
+  `Collection`; call `.type_name()` when it differs. `build()` returns
+  values in the variables map instead of the query text. `execute::<T>`
+  returns an error when the response carries both `errors` and `data`
+  (use `execute_raw` to get both). JSON columns need `json_scalar`.
+  Non-object `set`/`objects` values are rejected.
+- Functions: `HttpError` and `RelayError` have a `context` field, and
+  `InvokeBody` has `Multipart` and `Stream` variants; update struct
+  literals and exhaustive matches.
+- Storage: `StorageError::Api` has `code` and `status_code` fields and
+  there is a new `StorageError::Io`. `upload_to_signed_url` returns
+  `SignedUploadResponse`. `Bucket` has a `bucket_type` field, and other
+  public structs gained fields. `create_signed_upload_url` errors when no
+  token is returned (a token in the URL is accepted). `exists()` uses
+  `GET` info, so a bad JWT or a missing bucket is now `Err`. Paths are
+  normalized (`/a`, `a/`, `a//b`), and `move`/`copy`/`remove` normalize and
+  validate keys. A numeric `cache_control` becomes `max-age=N`.
+- Realtime: `ReconnectConfig`, `RealtimeConfig` and `PresenceConfig` have
+  new fields, and `RealtimeError` has new variants. `send_broadcast` on an
+  unjoined channel uses HTTP. `disconnect` fires `Closed`, `phx_close`
+  unregisters the channel, broadcast event names are case-insensitive, and
+  a binding mismatch fails `subscribe`. Realtime now depends on `reqwest`.
+- wasm: the JS API uses camelCase names (`fromSelect`,
+  `signInWithPassword`, `getSession`, `listBuckets`, `setAuth`, ...).
+  `functions.invoke(name, {body, headers, method, region})` picks the
+  result type from the response content type. `graphql.execute` resolves
+  to `{data, errors}`. Errors are `Error` objects with `name`, `message`,
+  `status` and `code`.
+
 ### Security
 
+- **All services: cross-origin redirects no longer leak the API key.**
+  Every HTTP client (core, auth, storage, functions, GraphQL, realtime
+  broadcast) follows redirects only within the same origin (scheme, host,
+  port), up to 10 hops; a cross-origin redirect is returned as-is, so the
+  `apikey` header never reaches another origin. Native only (on wasm32 the
+  browser handles redirects). Shared via
+  `supabase_client_core::http::{redirect_policy, client_builder}`.
+- Auth: `get_claims` re-fetches the JWKS for an unknown `kid` at most once
+  every 30 s (other unknown-`kid` tokens go to `GET /user`); concurrent
+  misses share one fetch, no lock is held during the request, and the
+  fetch has a 10 s timeout.
+- Auth: `get_claims_with_keys` verifies only against the pinned keys; a
+  token whose `kid` is not pinned is rejected.
+- Auth: keys whose `use` is not `sig`, or whose `key_ops` lacks `verify`,
+  are never used for verification; `exp`/`nbf` checks no longer overflow
+  on extreme values.
+- Auth: `FileStore` writes through a uniquely named `O_EXCL` temp file
+  (never following a symlink), sets mode 0600 explicitly, fsyncs, then
+  renames. The `file-store` feature now depends on `tempfile`.
+- Query: bulk insert/upsert `columns=` quotes names containing list syntax
+  (e.g. `,`), so one key can no longer be split into several columns.
+- Functions: `SseStream` fails with `ResponseTooLarge` when a line or an
+  event's data exceeds 1 MiB (`MAX_SSE_BUFFER_BYTES`).
 - **Query: `order()`/`limit()` were silently dropped on update and
   delete, so a limited mutation changed every matching row.**
   `delete().eq("status", "stale").order(..).limit(1)` sent a `DELETE` for
@@ -18,10 +91,99 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   being dropped: `range()`/offset on update and delete, any of
   `order`/`limit`/`range` on insert and upsert, and any of them on a
   direct-SQL mutation (Postgres has no `ORDER BY`/`LIMIT` there).
+- Query: a direct-SQL upsert without a conflict target is an error, raw SQL
+  filters are wrapped in parentheses, and `apikey`/`Authorization` header
+  values are marked sensitive.
+- Auth: secrets are redacted in the `Debug` output of about 20 types, and
+  `AdminClient` warns when it is given a public key. `update_user` and
+  `sign_out(token)` touch the stored session only when the token matches
+  it.
+- GraphQL: debug logs omit queries, values and bodies; error bodies are
+  capped at 64 KiB; URLs that cannot be a base are rejected.
+- Storage: resumable (TUS) uploads refuse locations on another origin.
 - Dependencies: `url` 2.5.9 (RUSTSEC-2026-0592), `serde_json` 1.0.157
   (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659), and the
   yanked `serde`/`serde_core`/`serde_derive` 1.0.229 and
   `pin-project-lite` 0.2.17 replaced in `Cargo.lock`.
+
+### Added
+
+- **Auth: session storage, PKCE and verified claims.** `SessionStore`
+  (with `StoreFuture`, `MaybeSendSync`), `MemoryStore` and `FileStore`
+  (feature `file-store`); `AuthClientOptions {storage, storage_key,
+  flow_type, token_sink}` with `auth_with_options`; `FlowType::{Implicit,
+  Pkce}` (PKCE for the OAuth URL, OTP, sign-up, password reset and
+  `link_identity`, with the verifier stored); `initialize()`;
+  `get_claims` verifies RS256, ES256 and EdDSA tokens against a cached JWKS
+  and falls back to `/user`; `get_claims_with_keys`;
+  `decode_claims_unverified`; `AuthClient::ptr_eq`. The `jwt-verify`
+  feature (default) uses rsa 0.10, p256 0.14 and ed25519-dalek 3, which
+  are pure Rust and work on wasm; the sdk's `auth` feature enables it.
+- Auth: `SignUpParams`, `SignInWithPasswordParams`, `SignInWithOtpParams`
+  and `SignInAnonymouslyParams` (redirect, `should_create_user`, `data`,
+  captcha); `AdminClient::sign_out(jwt, scope)`;
+  `AuthChangeEvent::MfaChallengeVerified`; `AuthError::{Storage,
+  PkceVerifierMissing}`.
+- **Storage: streaming, resumable uploads, vectors and analytics.**
+  `upload_stream`, `update_stream`, `download_stream(_with_options)` and
+  `ByteStream`, and TUS `resumable_upload(_file)`, `ResumableUpload`,
+  `ResumableUploadResult` and `TUS_CHUNK_SIZE` (native only); `list_v2`;
+  a `vectors()` client (buckets, indexes, vectors); `analytics()` for
+  bucket CRUD and the Iceberg REST catalog (`analytics().from(bucket)` ->
+  `AnalyticsCatalog` with namespaces and tables); `BUCKET_TYPE_*`
+  constants and `BucketOptions` `bucket_type`/`versioning_status`
+  (`VersioningStatus`).
+- Storage: `try_get_public_url`, `get_public_url_with_options`,
+  `create_signed_url_with_options`, `create_signed_urls_with_options`,
+  `download_with_options` and `DownloadOptions` (including `cache_nonce`
+  and `version_id`); `create_signed_upload_url_with_options`,
+  `SignedUploadUrlOptions {upsert}` and `SignedUploadResponse`;
+  `move_with_options`/`MoveOptions`, `copy_with_options`/`CopyOptions`
+  (`copy_metadata`, `metadata`) and `CopyObjectMetadata`; `purge_cache`,
+  `PurgeCacheOptions` and `StorageClient::purge_bucket_cache`;
+  `info_with_version`; `FileOptions::content_encoding`;
+  `StorageError::code()` and `status()`.
+- **Functions: error context, streaming and multipart.**
+  `FunctionsErrorContext` (status, full `HeaderMap`, body up to 64 KiB,
+  JSON or text) and `FunctionsError::{context, status, is_fetch_error,
+  is_timeout}`; `InvokeOptions::{body_multipart, body_stream, timeout}`
+  with `MultipartForm`, `MultipartPart` and `StreamBody` (`body_stream`
+  is native only); `invoke_stream` -> `FunctionStream`; `invoke_sse` ->
+  `SseStream`/`SseEvent`; `FunctionResponse::{header_map, header_all}`.
+- **GraphQL: field selection.** `QueryBuilder::select_fields` and
+  `type_name`, `MutationBuilder::returning_fields` and `type_name`,
+  `selection::Field` (re-exported at the crate root), `json_scalar`, and
+  `GraphqlClient::with_timeout`.
+- **Query: more filters and RPC.** `filter(col, op, val)`,
+  `not(col, op, val)`, `not_filter(closure)`, `raw_sql_filter`,
+  `is_distinct`, `like_all_of`/`like_any_of` and `ilike_all_of`/
+  `ilike_any_of`, `or_raw` and `or_raw_referenced`; `FilterCollector`
+  implements `Filterable` (the full operator set inside `or`/`not`);
+  `PatternQuantifier`. `order_referenced(_with_nulls)`, `limit_referenced`
+  and `range_referenced`. Insert and upsert `default_to_null`. RPC `.get()`,
+  `.head()` and `.select()`, `Filterable` and `Modifiable` on `RpcBuilder`,
+  `RpcMethod` and `rpc_get`. `ExplainOptions` `settings`, `buffers` and
+  `wal`. `Table::updatable_columns`.
+- Derive: `#[column(read_only)]` and `#[table(rename_all)]`; generics are
+  supported, errors point at the offending span, and acronyms are
+  snake-cased correctly.
+- **Realtime: delivery and presence.** A broadcast ack waits for the
+  reply (`AckTimeout`); broadcasts fall back to HTTP when the channel is
+  not joined; presence `{key, enabled}` and `presence_enabled`; the `"*"`
+  broadcast wildcard; `on_system`; `RealtimeConfig::{send_timeout,
+  with_send_timeout, with_reconnect}`; `ReconnectConfig::{max_attempts,
+  with_max_attempts, delay_for}`; `RealtimeError::{SendTimeout, AckTimeout,
+  Http}`.
+- **wasm: full API.** `getAccessToken`; `setSession({access_token,
+  refresh_token})`, which validates the session and resolves to it;
+  `getUser()` without an argument; `getOAuthUrl` is async; the complete
+  storage bucket and file API (`WasmStorageBucket`); functions `setAuth`
+  and `clearAuth`; GraphQL `clearAuth` and `operationName`; TypeScript
+  declarations; features `auth`, `realtime`, `storage`, `functions`,
+  `graphql` and `query`; a `wasm-release` build profile.
+- The sdk prelude re-exports the new types.
+- READMEs are updated for the new APIs. A build without a TLS feature
+  supports only `http://` and `ws://`.
 
 ### Fixed
 
@@ -34,17 +196,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   object (`Accept: application/vnd.pgrst.object+json`), so PostgREST rolls
   the mutation back unless one row is affected; `maybe_single()` treats
   PostgREST's "0 rows" reply as an empty result.
+- Query: mutations send `select=` for `select_columns`; `insert_many`
+  unions keys, sends `columns=` and uses `missing=default`; the `explain`
+  `Accept` header carries the format, `for` and options; `head()` honours
+  the count option; scalar RPC fallback is escaped; error bodies are
+  truncated to 1 KiB; the select cleaner keeps embeds such as
+  `author(name, email)`; `Infinity`/`NaN` in filters is an error;
+  `not(is not null)` no longer double-negates. Derive: `auto_generate` and
+  `read_only` columns are excluded from updates.
 - **Auth: auto-refresh signed the user out after transient errors.** After
   `max_retries` consecutive network or 5xx failures (about 90 seconds
   offline with the defaults) the session was cleared even though the
   refresh token was still valid. Transient failures now keep the session
   and refreshing continues; only a refresh token the server rejects clears
-  it.
+  it. A restart of auto-refresh no longer drops a rotated token.
+- Auth: `SupabaseClient::auth()` returns one shared client (one refresh
+  lock); `get_session` refreshes near expiry; `InitialSession`,
+  `PasswordRecovery` and `MfaChallengeVerified` are emitted; `aal` comes
+  from the JWT; session-slot sync happens under the lock; a `SystemTime`
+  panic in `now_secs` on wasm is fixed; `sb_publishable_` and `sb_secret_`
+  keys are covered by tests.
 - **Functions: custom headers were sent twice.** A `Content-Type` or
   `Authorization` passed with `InvokeOptions::header` was added alongside
   the default (body content type, `set_auth`/session token), so the request
   carried two values. User headers now replace the defaults, as in
-  functions-js: one value per header name.
+  functions-js: one value per header name. `Region::Any` sends no
+  `x-region`, other regions use `?forceFunctionRegion=`, and
+  `with_timeout` is honoured on wasm.
+- GraphQL: filter, `set`, `objects` and `atMost` values are sent as typed
+  variables (`$filter`, `$set`, `$objects`, `$atMost`), so enum columns
+  work and JSON goes through `json_scalar`; `execute::<T>` reports errors
+  before deserializing.
+- Realtime: dropping the last `RealtimeClient` closes the socket and stops
+  its tasks; panicking callbacks are caught; reconnecting continues
+  indefinitely by default (`max_attempts` is opt-in), and giving up leaves
+  the client `Errored` so `connect()` rejoins; the join reply is applied
+  before events, so none are misrouted; postgres_changes bindings are
+  validated against the server; system errors surface as `ChannelError`;
+  sends time out instead of stalling the heartbeat, and the manual pong is
+  gone; a per-channel rejoin timer runs after `phx_error` or a timeout;
+  access-token sync is best-effort per channel; an unsubscribe during a
+  join no longer races; `channels()` is exact; `disconnect` marks the
+  client `Closed` and `connect()` rejoins; presence diffs are buffered and
+  de-duplicated; wasm handlers are torn down.
+- wasm: one shared client per service, so the session persists and the
+  JWT reaches query, storage, functions, GraphQL and realtime;
+  `setAccessToken` applies to all of them.
 
 ### Changed
 
@@ -56,6 +253,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `QueryBuilder` error (they were ignored before).
 - Functions: an invalid `content_type` or region value is reported as
   `FunctionsError::InvalidConfig` before the request is sent.
+- Manifests: removed the redundant `homepage` key; `repository` covers it.
+
+### CI and tooling
+
+- GitHub Actions are pinned by SHA. New jobs: `clippy_wasm`, `native_tls`
+  (macOS and Windows), `wasm_node`, `live_integration`, `coverage` and an
+  informational `semver` check. A weekly `audit.yml` workflow runs the
+  security audit.
+- release-plz is configured with a single version group and leaves the
+  changelog untouched.
+- docs.rs metadata and `doc_cfg` in every crate; new Makefile targets for
+  the CI jobs.
 
 ## [0.3.0] - 2026-11-03
 

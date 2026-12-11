@@ -245,7 +245,36 @@ pub enum FilterCondition {
     Or(Vec<FilterCondition>),
     /// (condition AND condition AND ...) - used inside or_filter
     And(Vec<FilterCondition>),
-    /// Raw SQL fragment (escape hatch)
+    /// column LIKE/ILIKE ALL|ANY ($N) where `$N` is a text array of patterns
+    /// (PostgREST `like(all).{a,b}`).
+    PatternList {
+        column: String,
+        operator: PatternOperator,
+        quantifier: PatternQuantifier,
+        param_index: usize,
+    },
+    /// A filter given in PostgREST syntax by
+    /// [`Filterable::filter`](crate::Filterable::filter) /
+    /// [`Filterable::not`](crate::Filterable::not): sent as
+    /// `column=operator.value` over REST (the operator is validated, the
+    /// value is percent-encoded but otherwise passed through). `sql` is the
+    /// direct-SQL equivalent, or [`FilterCondition::Invalid`] when the
+    /// operator or value has no direct-SQL translation (REST is unaffected).
+    Postgrest {
+        column: String,
+        operator: String,
+        value: String,
+        sql: Box<FilterCondition>,
+    },
+    /// A raw PostgREST `or` filter (`a.eq.1,b.gt.2`), optionally on a
+    /// referenced (embedded) table (`<table>.or=(...)`). REST only.
+    OrRaw {
+        filters: String,
+        referenced_table: Option<String>,
+    },
+    /// Raw SQL fragment (escape hatch, direct SQL only). Wrapped in
+    /// parentheses when generated. See
+    /// [`Filterable::raw_sql_filter`](crate::Filterable::raw_sql_filter).
     Raw(String),
     /// Match multiple column=value conditions (AND)
     Match { conditions: Vec<(String, usize)> },
@@ -277,6 +306,8 @@ pub enum FilterOperator {
     Gte,
     Lt,
     Lte,
+    /// `IS DISTINCT FROM` (PostgREST `isdistinct`).
+    IsDistinct,
 }
 
 impl FilterOperator {
@@ -288,6 +319,33 @@ impl FilterOperator {
             Self::Gte => ">=",
             Self::Lt => "<",
             Self::Lte => "<=",
+            Self::IsDistinct => "IS DISTINCT FROM",
+        }
+    }
+}
+
+/// Quantifier of a pattern list filter (`LIKE ALL` / `LIKE ANY`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatternQuantifier {
+    /// Every pattern must match (`like(all)`).
+    All,
+    /// At least one pattern must match (`like(any)`).
+    Any,
+}
+
+impl PatternQuantifier {
+    pub fn as_sql(&self) -> &'static str {
+        match self {
+            Self::All => "ALL",
+            Self::Any => "ANY",
+        }
+    }
+
+    /// The PostgREST spelling (`all` / `any`).
+    pub fn as_postgrest(&self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Any => "any",
         }
     }
 }
@@ -331,11 +389,15 @@ pub enum TextSearchType {
     Plain,
     Phrase,
     Websearch,
+    /// `to_tsquery` (PostgREST `fts`, the postgrest-js default): the query
+    /// uses tsquery syntax (`'fat' & 'rat'`).
+    Tsquery,
 }
 
 impl TextSearchType {
     pub fn function_name(&self) -> &'static str {
         match self {
+            Self::Tsquery => "to_tsquery",
             Self::Plain => "plainto_tsquery",
             Self::Phrase => "phraseto_tsquery",
             Self::Websearch => "websearch_to_tsquery",
@@ -474,23 +536,71 @@ pub struct SqlParts {
     pub explain: Option<ExplainOptions>,
     /// Head mode: SELECT count(*) only, no rows
     pub head: bool,
+    /// INSERT/UPSERT: when `false`, columns missing from some rows of a bulk
+    /// insert take their column DEFAULT instead of NULL (REST:
+    /// `Prefer: missing=default`). Defaults to `true`.
+    pub default_to_null: bool,
+    /// `order` on a referenced (embedded) table: `(table, clause)`.
+    /// REST only (`<table>.order=...`).
+    pub referenced_orders: Vec<(String, OrderClause)>,
+    /// `limit` on a referenced (embedded) table: `(table, limit)`.
+    /// REST only (`<table>.limit=...`).
+    pub referenced_limits: Vec<(String, i64)>,
+    /// `offset` on a referenced (embedded) table: `(table, offset)`.
+    /// REST only (`<table>.offset=...`).
+    pub referenced_offsets: Vec<(String, i64)>,
 }
 
 /// Options for the EXPLAIN modifier.
+///
+/// The default (like postgrest-js) does not `ANALYZE`, so the query is only
+/// planned, not run. Over REST the options are sent in the
+/// `application/vnd.pgrst.plan` media type (PostgREST must have
+/// `db-plan-enabled`); with direct SQL they become `EXPLAIN (...)` options.
 #[derive(Debug, Clone)]
 pub struct ExplainOptions {
+    /// Run the query and report actual timings (`ANALYZE`).
     pub analyze: bool,
+    /// `VERBOSE` output.
     pub verbose: bool,
+    /// Include modified configuration parameters (`SETTINGS`).
+    pub settings: bool,
+    /// Include buffer usage (`BUFFERS`).
+    pub buffers: bool,
+    /// Include WAL record generation (`WAL`, requires `analyze`).
+    pub wal: bool,
     pub format: ExplainFormat,
 }
 
 impl Default for ExplainOptions {
     fn default() -> Self {
         Self {
-            analyze: true,
+            analyze: false,
             verbose: false,
+            settings: false,
+            buffers: false,
+            wal: false,
             format: ExplainFormat::Json,
         }
+    }
+}
+
+impl ExplainOptions {
+    /// The enabled options in PostgREST spelling, `|`-separated
+    /// (`analyze|verbose`), or an empty string.
+    pub fn postgrest_options(&self) -> String {
+        [
+            (self.analyze, "analyze"),
+            (self.verbose, "verbose"),
+            (self.settings, "settings"),
+            (self.buffers, "buffers"),
+            (self.wal, "wal"),
+        ]
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, name)| *name)
+        .collect::<Vec<_>>()
+        .join("|")
     }
 }
 
@@ -504,6 +614,16 @@ pub enum ExplainFormat {
 }
 
 impl ExplainFormat {
+    /// The PostgREST media type suffix (`application/vnd.pgrst.plan+<suffix>`).
+    pub fn as_postgrest(&self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Json => "json",
+            Self::Xml => "xml",
+            Self::Yaml => "yaml",
+        }
+    }
+
     pub fn as_sql(&self) -> &'static str {
         match self {
             Self::Text => "TEXT",
@@ -541,7 +661,38 @@ impl SqlParts {
             schema_override: None,
             explain: None,
             head: false,
+            default_to_null: true,
+            referenced_orders: Vec::new(),
+            referenced_limits: Vec::new(),
+            referenced_offsets: Vec::new(),
         }
+    }
+
+    /// The columns of an INSERT/UPSERT: the union of the keys of every row
+    /// (`set_clauses` for a single row, `many_rows` for a bulk insert), in
+    /// first-seen order.
+    pub fn insert_columns(&self) -> Vec<&str> {
+        let mut columns: Vec<&str> = Vec::new();
+        let rows: Vec<&Vec<(String, usize)>> = if self.many_rows.is_empty() {
+            vec![&self.set_clauses]
+        } else {
+            self.many_rows.iter().collect()
+        };
+        for row in rows {
+            for (col, _) in row {
+                if !columns.contains(&col.as_str()) {
+                    columns.push(col);
+                }
+            }
+        }
+        columns
+    }
+
+    /// Whether any modifier targets a referenced (embedded) table.
+    pub fn has_referenced_modifiers(&self) -> bool {
+        !self.referenced_orders.is_empty()
+            || !self.referenced_limits.is_empty()
+            || !self.referenced_offsets.is_empty()
     }
 
     /// The message of the first validation error recorded by a filter or
@@ -894,6 +1045,7 @@ mod tests {
         assert_eq!(FilterOperator::Gte.as_sql(), ">=");
         assert_eq!(FilterOperator::Lt.as_sql(), "<");
         assert_eq!(FilterOperator::Lte.as_sql(), "<=");
+        assert_eq!(FilterOperator::IsDistinct.as_sql(), "IS DISTINCT FROM");
     }
 
     // ---- PatternOperator ----
@@ -1040,6 +1192,34 @@ mod tests {
         assert!(parts.schema_override.is_none());
         assert!(parts.explain.is_none());
         assert!(!parts.head);
+        assert!(parts.default_to_null);
+        assert!(!parts.has_referenced_modifiers());
+    }
+
+    #[test]
+    fn test_insert_columns_union_first_seen() {
+        let mut parts = SqlParts::new(SqlOperation::Insert, "public", "t");
+        parts.many_rows = vec![
+            vec![("b".into(), 1), ("a".into(), 2)],
+            vec![("c".into(), 3), ("a".into(), 4)],
+        ];
+        assert_eq!(parts.insert_columns(), vec!["b", "a", "c"]);
+    }
+
+    #[test]
+    fn test_explain_postgrest_options() {
+        let opts = ExplainOptions {
+            analyze: true,
+            verbose: true,
+            settings: true,
+            buffers: true,
+            wal: true,
+            format: ExplainFormat::Text,
+        };
+        assert_eq!(
+            opts.postgrest_options(),
+            "analyze|verbose|settings|buffers|wal"
+        );
     }
 
     #[test]
@@ -1060,7 +1240,9 @@ mod tests {
     #[test]
     fn test_explain_options_default() {
         let opts = ExplainOptions::default();
-        assert!(opts.analyze);
+        assert!(!opts.analyze);
+        assert!(!opts.settings && !opts.buffers && !opts.wal);
+        assert_eq!(opts.postgrest_options(), "");
         assert!(!opts.verbose);
         assert_eq!(opts.format, ExplainFormat::Json);
     }

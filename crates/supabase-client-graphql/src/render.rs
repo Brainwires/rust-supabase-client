@@ -1,26 +1,29 @@
 //! Internal module for rendering GraphQL query strings from builder state.
 //!
-//! Converts `serde_json::Value` trees into GraphQL literal syntax and
-//! assembles complete query/mutation documents.
+//! Every data value (filter operands, `set` values, inserted objects,
+//! pagination arguments, `atMost`) is sent as a typed GraphQL variable, never
+//! inlined into the document. The variable types follow pg_graphql's naming:
+//! `<Type>Filter`, `<Type>InsertInput`, `<Type>UpdateInput`, where `<Type>` is
+//! the table's GraphQL type name (see [`resolve_type_name`]). Sending values as
+//! variables lets the server coerce them to the column's input type, so enum
+//! columns take plain JSON strings.
 //!
-//! Everything that ends up in the document outside a string literal (the
-//! collection name, selected fields, object keys, filter columns, orderBy
-//! columns) must be a GraphQL `Name` (`[_A-Za-z][_0-9A-Za-z]*`); anything else
-//! is rejected with [`GraphqlError::InvalidInput`], so user-controlled keys
-//! cannot inject extra arguments or operations. Every JSON string is rendered
-//! as a quoted, escaped string; enum values (`orderBy` directions and the
-//! `is` filter) come only from the typed [`OrderByDirection`] and
-//! [`IsValue`] enums.
+//! Everything that ends up in the document itself (the collection name,
+//! selected fields, the type name, orderBy columns) must be a GraphQL `Name`
+//! (`[_A-Za-z][_0-9A-Za-z]*`); anything else is rejected with
+//! [`GraphqlError::InvalidInput`]. Filter columns and object keys are checked
+//! the same way, so bad input fails before a request is sent. orderBy
+//! directions come only from the typed [`OrderByDirection`] enum.
 //!
 //! [`OrderByDirection`]: crate::order::OrderByDirection
-//! [`IsValue`]: crate::filter::IsValue
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::fmt::Write;
 
 use crate::error::GraphqlError;
 use crate::filter::GqlFilter;
 use crate::order::OrderByEntry;
+use crate::selection::{Field, FieldKind};
 
 /// Whether `name` is a valid GraphQL `Name`: `^[_A-Za-z][_0-9A-Za-z]*$`.
 pub(crate) fn is_graphql_name(name: &str) -> bool {
@@ -44,70 +47,63 @@ pub(crate) fn validate_name<'a>(name: &'a str, what: &str) -> Result<&'a str, Gr
     }
 }
 
-/// Convert a `serde_json::Value` into a GraphQL literal string.
+/// The pg_graphql type name for a collection.
 ///
-/// - Strings are always rendered quoted and escaped (never as enum values).
-/// - Numbers, booleans, null are rendered as-is.
-/// - Arrays become `[elem1, elem2, ...]`.
-/// - Objects become `{key1: value1, key2: value2}`; every key must be a
-///   valid GraphQL name.
-pub(crate) fn value_to_graphql_literal(value: &Value) -> Result<String, GraphqlError> {
-    Ok(match value {
-        Value::Null => "null".to_string(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => quote_graphql_string(s),
-        Value::Array(arr) => {
-            let items = arr
-                .iter()
-                .map(value_to_graphql_literal)
-                .collect::<Result<Vec<_>, _>>()?;
-            format!("[{}]", items.join(", "))
-        }
-        Value::Object(map) => {
-            let fields = map
-                .iter()
-                .map(|(k, v)| {
-                    Ok(format!(
-                        "{}: {}",
-                        validate_name(k, "object key")?,
-                        value_to_graphql_literal(v)?
-                    ))
-                })
-                .collect::<Result<Vec<_>, GraphqlError>>()?;
-            format!("{{{}}}", fields.join(", "))
-        }
-    })
+/// An explicit `type_name` wins. Otherwise it is the collection name without
+/// its `Collection` suffix (`blogCollection` -> `blog`), which matches
+/// pg_graphql's default (non-inflected) naming for lower-case table names.
+/// Tables whose type name differs (quoted mixed-case names such as `"Blog"`,
+/// `inflect_names` turned on, or a `@graphql({"name": ...})` comment) need an
+/// explicit type name.
+pub(crate) fn resolve_type_name(
+    collection: &str,
+    type_name: Option<&str>,
+) -> Result<String, GraphqlError> {
+    if let Some(t) = type_name {
+        return Ok(validate_name(t, "type name")?.to_string());
+    }
+    match collection.strip_suffix("Collection") {
+        Some(base) if is_graphql_name(base) => Ok(base.to_string()),
+        _ => Err(GraphqlError::InvalidInput(format!(
+            "cannot derive the GraphQL type name from collection {collection:?}; \
+             set it with type_name()"
+        ))),
+    }
 }
 
-/// Render a filter as a GraphQL input object literal.
-pub(crate) fn filter_to_graphql_literal(filter: &GqlFilter) -> Result<String, GraphqlError> {
-    Ok(match filter {
-        GqlFilter::Field { column, op, value } => format!(
-            "{{{}: {{{}: {}}}}}",
-            validate_name(column, "filter column")?,
-            op.as_str(),
-            value_to_graphql_literal(value)?
-        ),
-        GqlFilter::Is { column, value } => format!(
-            "{{{}: {{is: {}}}}}",
-            validate_name(column, "filter column")?,
-            value.as_graphql_literal()
-        ),
-        GqlFilter::And(filters) | GqlFilter::Or(filters) => {
-            let key = if matches!(filter, GqlFilter::And(_)) {
-                "and"
-            } else {
-                "or"
-            };
-            let items = filters
-                .iter()
-                .map(filter_to_graphql_literal)
-                .collect::<Result<Vec<_>, _>>()?;
-            format!("{{{}: [{}]}}", key, items.join(", "))
+/// Check every column name in a filter tree.
+fn validate_filter(filter: &GqlFilter) -> Result<(), GraphqlError> {
+    match filter {
+        GqlFilter::Field { column, .. } | GqlFilter::Is { column, .. } => {
+            validate_name(column, "filter column")?;
         }
-        GqlFilter::Not(inner) => format!("{{not: {}}}", filter_to_graphql_literal(inner)?),
-    })
+        GqlFilter::And(filters) | GqlFilter::Or(filters) => {
+            for f in filters {
+                validate_filter(f)?;
+            }
+        }
+        GqlFilter::Not(inner) => validate_filter(inner)?,
+    }
+    Ok(())
+}
+
+/// The JSON value of a filter, for use as a `<Type>Filter` variable.
+pub(crate) fn filter_to_variable(filter: &GqlFilter) -> Result<Value, GraphqlError> {
+    validate_filter(filter)?;
+    Ok(filter.to_value())
+}
+
+/// Check that `value` is a JSON object whose keys are GraphQL names.
+fn validate_input_object(value: &Value, what: &str) -> Result<(), GraphqlError> {
+    let Value::Object(map) = value else {
+        return Err(GraphqlError::InvalidInput(format!(
+            "{what} must be a JSON object"
+        )));
+    };
+    for key in map.keys() {
+        validate_name(key, "object key")?;
+    }
+    Ok(())
 }
 
 /// Render one orderBy entry as `{column: Direction}`.
@@ -120,48 +116,34 @@ fn order_entry_to_graphql_literal(entry: &OrderByEntry) -> Result<String, Graphq
 }
 
 /// Render a selection set body, validating every field name.
-fn render_selection(fields: &[String], what: &str) -> Result<String, GraphqlError> {
+fn render_selection(fields: &[Field], what: &str) -> Result<String, GraphqlError> {
     if fields.is_empty() {
         return Ok("__typename".to_string());
     }
-    let names = fields
-        .iter()
-        .map(|f| validate_name(f, what))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(names.join(" "))
-}
-
-/// Quote and escape a string as a GraphQL string literal.
-fn quote_graphql_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            c if c.is_control() => {
-                // Remaining C0/C1 controls and DEL: not allowed raw in a
-                // GraphQL string, so use a \uXXXX escape.
-                let _ = write!(out, "\\u{:04X}", c as u32);
+    let mut parts = Vec::with_capacity(fields.len());
+    for field in fields {
+        let name = validate_name(&field.name, what)?;
+        parts.push(match &field.kind {
+            FieldKind::Scalar => name.to_string(),
+            FieldKind::Object(children) => {
+                format!("{} {{ {} }}", name, render_selection(children, what)?)
             }
-            c => out.push(c),
-        }
+            FieldKind::Connection(children) => format!(
+                "{} {{ edges {{ node {{ {} }} }} }}",
+                name,
+                render_selection(children, what)?
+            ),
+        });
     }
-    out.push('"');
-    out
+    Ok(parts.join(" "))
 }
 
 /// Render a collection query.
 ///
 /// Produces a query like:
 /// ```graphql
-/// query {
-///   blogCollection(first: 10, filter: {...}, orderBy: [{...}]) {
+/// query($first: Int, $filter: blogFilter) {
+///   blogCollection(first: $first, filter: $filter, orderBy: [{...}]) {
 ///     edges { cursor node { id title } }
 ///     pageInfo { hasNextPage hasPreviousPage startCursor endCursor }
 ///     totalCount
@@ -171,7 +153,8 @@ fn quote_graphql_string(s: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_collection_query(
     collection: &str,
-    select_fields: &[String],
+    type_name: Option<&str>,
+    select_fields: &[Field],
     filter: Option<&GqlFilter>,
     order_by: &[OrderByEntry],
     first: Option<i64>,
@@ -183,44 +166,48 @@ pub(crate) fn render_collection_query(
 ) -> Result<(String, Value), GraphqlError> {
     let collection = validate_name(collection, "collection name")?;
     let mut query = String::with_capacity(256);
-    let mut variables = serde_json::Map::new();
+    let mut variables = Map::new();
 
     // Build argument list
     let mut args = Vec::new();
-    let mut var_defs = Vec::new();
+    let mut var_defs: Vec<String> = Vec::new();
 
     if let Some(n) = first {
-        var_defs.push("$first: Int");
+        var_defs.push("$first: Int".into());
         args.push("first: $first".to_string());
         variables.insert("first".into(), Value::Number(n.into()));
     }
 
     if let Some(n) = last {
-        var_defs.push("$last: Int");
+        var_defs.push("$last: Int".into());
         args.push("last: $last".to_string());
         variables.insert("last".into(), Value::Number(n.into()));
     }
 
     if let Some(cursor) = after {
-        var_defs.push("$after: Cursor");
+        var_defs.push("$after: Cursor".into());
         args.push("after: $after".to_string());
         variables.insert("after".into(), Value::String(cursor.to_string()));
     }
 
     if let Some(cursor) = before {
-        var_defs.push("$before: Cursor");
+        var_defs.push("$before: Cursor".into());
         args.push("before: $before".to_string());
         variables.insert("before".into(), Value::String(cursor.to_string()));
     }
 
     if let Some(n) = offset {
-        var_defs.push("$offset: Int");
+        var_defs.push("$offset: Int".into());
         args.push("offset: $offset".to_string());
         variables.insert("offset".into(), Value::Number(n.into()));
     }
 
     if let Some(filter) = filter {
-        args.push(format!("filter: {}", filter_to_graphql_literal(filter)?));
+        let value = filter_to_variable(filter)?;
+        let ty = resolve_type_name(collection, type_name)?;
+        var_defs.push(format!("$filter: {ty}Filter"));
+        args.push("filter: $filter".to_string());
+        variables.insert("filter".into(), value);
     }
 
     if !order_by.is_empty() {
@@ -297,55 +284,93 @@ pub(crate) fn mutation_field_name(
 /// Render a mutation query.
 ///
 /// The collection name should match the pg_graphql convention (e.g., `blogCollection`).
-/// See [`mutation_field_name`] for the mutation field derived from it.
+/// See [`mutation_field_name`] for the mutation field derived from it and
+/// [`resolve_type_name`] for the input type names. Produces, for an update:
+/// ```graphql
+/// mutation($set: blogUpdateInput!, $filter: blogFilter, $atMost: Int!) {
+///   updateBlogCollection(set: $set, filter: $filter, atMost: $atMost) {
+///     affectedCount records { id }
+///   }
+/// }
+/// ```
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_mutation(
     collection: &str,
+    type_name: Option<&str>,
     kind: MutationKind,
-    returning_fields: &[String],
+    returning_fields: &[Field],
     filter: Option<&GqlFilter>,
     set: Option<&Value>,
     objects: Option<&Value>,
     at_most: Option<i64>,
 ) -> Result<(String, Value), GraphqlError> {
     let mut query = String::with_capacity(256);
-    let variables = serde_json::Map::new();
+    let mut variables = Map::new();
 
     let mutation_field = mutation_field_name(collection, kind)?;
 
     // Build argument list
     let mut args = Vec::new();
+    let mut var_defs: Vec<String> = Vec::new();
 
     match kind {
         MutationKind::Insert => {
             if let Some(objs) = objects {
-                args.push(format!("objects: {}", value_to_graphql_literal(objs)?));
+                match objs {
+                    Value::Array(items) => {
+                        for item in items {
+                            validate_input_object(item, "each inserted object")?;
+                        }
+                    }
+                    _ => {
+                        return Err(GraphqlError::InvalidInput(
+                            "objects must be a JSON array of objects".into(),
+                        ))
+                    }
+                }
+                let ty = resolve_type_name(collection, type_name)?;
+                var_defs.push(format!("$objects: [{ty}InsertInput!]!"));
+                args.push("objects: $objects".to_string());
+                variables.insert("objects".into(), objs.clone());
             }
         }
         MutationKind::Update => {
             if let Some(set_val) = set {
-                args.push(format!("set: {}", value_to_graphql_literal(set_val)?));
-            }
-            if let Some(filter) = filter {
-                args.push(format!("filter: {}", filter_to_graphql_literal(filter)?));
-            }
-            if let Some(n) = at_most {
-                args.push(format!("atMost: {}", n));
+                validate_input_object(set_val, "set")?;
+                let ty = resolve_type_name(collection, type_name)?;
+                var_defs.push(format!("$set: {ty}UpdateInput!"));
+                args.push("set: $set".to_string());
+                variables.insert("set".into(), set_val.clone());
             }
         }
-        MutationKind::Delete => {
-            if let Some(filter) = filter {
-                args.push(format!("filter: {}", filter_to_graphql_literal(filter)?));
-            }
-            if let Some(n) = at_most {
-                args.push(format!("atMost: {}", n));
-            }
+        MutationKind::Delete => {}
+    }
+
+    if matches!(kind, MutationKind::Update | MutationKind::Delete) {
+        if let Some(filter) = filter {
+            let value = filter_to_variable(filter)?;
+            let ty = resolve_type_name(collection, type_name)?;
+            var_defs.push(format!("$filter: {ty}Filter"));
+            args.push("filter: $filter".to_string());
+            variables.insert("filter".into(), value);
+        }
+        if let Some(n) = at_most {
+            var_defs.push("$atMost: Int!".into());
+            args.push("atMost: $atMost".to_string());
+            variables.insert("atMost".into(), Value::Number(n.into()));
         }
     }
 
     // Selection set for mutations: affectedCount + records
     let record_fields = render_selection(returning_fields, "returning field")?;
 
-    let _ = write!(query, "mutation {{ {}", mutation_field);
+    if var_defs.is_empty() {
+        query.push_str("mutation");
+    } else {
+        let _ = write!(query, "mutation({})", var_defs.join(", "));
+    }
+
+    let _ = write!(query, " {{ {}", mutation_field);
 
     if !args.is_empty() {
         let _ = write!(query, "({})", args.join(", "));
@@ -361,83 +386,25 @@ pub(crate) fn render_mutation(
 }
 
 #[cfg(test)]
-#[allow(clippy::approx_constant)]
 mod tests {
     use super::*;
     use crate::filter::GqlFilter;
     use crate::order::OrderByDirection;
     use serde_json::json;
 
-    fn lit(v: &Value) -> String {
-        value_to_graphql_literal(v).unwrap()
+    fn f(names: &[&str]) -> Vec<Field> {
+        names.iter().map(|n| Field::new(*n)).collect()
     }
 
-    #[test]
-    fn value_to_literal_string() {
-        assert_eq!(lit(&json!("hello")), "\"hello\"");
-    }
-
-    #[test]
-    fn value_to_literal_string_escaped() {
-        assert_eq!(lit(&json!("say \"hi\"")), "\"say \\\"hi\\\"\"");
-    }
-
-    #[test]
-    fn value_to_literal_control_chars_escaped() {
-        assert_eq!(
-            lit(&json!("a\u{0}b\u{8}c\u{c}d\u{1f}e\u{7f}")),
-            "\"a\\u0000b\\bc\\fd\\u001Fe\\u007F\""
-        );
-    }
-
-    #[test]
-    fn value_to_literal_number() {
-        assert_eq!(lit(&json!(42)), "42");
-        assert_eq!(lit(&json!(3.14)), "3.14");
-    }
-
-    #[test]
-    fn value_to_literal_bool() {
-        assert_eq!(lit(&json!(true)), "true");
-        assert_eq!(lit(&json!(false)), "false");
-    }
-
-    #[test]
-    fn value_to_literal_null() {
-        assert_eq!(lit(&Value::Null), "null");
-    }
-
-    #[test]
-    fn value_to_literal_array() {
-        assert_eq!(lit(&json!([1, "two", true])), "[1, \"two\", true]");
-    }
-
-    #[test]
-    fn value_to_literal_object() {
-        let val = json!({"name": "Alice", "age": 30});
-        let literal = lit(&val);
-        // Object key order may vary, check both possibilities
-        assert!(
-            literal == "{age: 30, name: \"Alice\"}" || literal == "{name: \"Alice\", age: 30}",
-            "Unexpected literal: {}",
-            literal
-        );
-    }
-
-    #[test]
-    fn value_to_literal_enum_like_strings_are_quoted() {
-        // Audit M7: user strings equal to enum names used to be emitted bare.
-        for s in ["AscNullsLast", "NULL", "NOT_NULL", "TRUE", "FALSE"] {
-            assert_eq!(lit(&json!(s)), format!("\"{s}\""));
-        }
-    }
-
-    #[test]
-    fn value_to_literal_rejects_invalid_keys() {
-        assert!(value_to_graphql_literal(&json!({"a b": 1})).is_err());
-        assert!(value_to_graphql_literal(&json!([{"ok": {"x}": 1}}])).is_err());
-        assert!(value_to_graphql_literal(&json!({"": 1})).is_err());
-        assert!(value_to_graphql_literal(&json!({"1a": 1})).is_err());
+    fn query(
+        collection: &str,
+        fields: &[Field],
+        filter: Option<&GqlFilter>,
+        order: &[OrderByEntry],
+    ) -> Result<(String, Value), GraphqlError> {
+        render_collection_query(
+            collection, None, fields, filter, order, None, None, None, None, None, false,
+        )
     }
 
     #[test]
@@ -451,10 +418,27 @@ mod tests {
     }
 
     #[test]
+    fn type_name_derivation() {
+        assert_eq!(resolve_type_name("blogCollection", None).unwrap(), "blog");
+        assert_eq!(
+            resolve_type_name("account_holderCollection", None).unwrap(),
+            "account_holder"
+        );
+        assert_eq!(
+            resolve_type_name("blogCollection", Some("Blog")).unwrap(),
+            "Blog"
+        );
+        assert!(resolve_type_name("Collection", None).is_err());
+        assert!(resolve_type_name("blogs", None).is_err());
+        assert!(resolve_type_name("blogCollection", Some("Blog Filter")).is_err());
+    }
+
+    #[test]
     fn render_simple_query() {
         let (query, vars) = render_collection_query(
             "blogCollection",
-            &["id".into(), "title".into()],
+            None,
+            &f(&["id", "title"]),
             None,
             &[],
             Some(10),
@@ -475,16 +459,17 @@ mod tests {
     }
 
     #[test]
-    fn render_query_with_filter_and_order() {
+    fn render_query_filter_is_a_typed_variable() {
         let filter = GqlFilter::eq("status", json!("published"));
         let order = vec![OrderByEntry {
             column: "createdAt".into(),
             direction: OrderByDirection::DescNullsLast,
         }];
 
-        let (query, _) = render_collection_query(
+        let (query, vars) = render_collection_query(
             "blogCollection",
-            &["id".into(), "title".into()],
+            None,
+            &f(&["id", "title"]),
             Some(&filter),
             &order,
             Some(5),
@@ -496,92 +481,96 @@ mod tests {
         )
         .unwrap();
 
-        assert!(query.contains("filter: {status: {eq: \"published\"}}"));
+        assert!(query.contains("$filter: blogFilter"), "{query}");
+        assert!(query.contains("filter: $filter"), "{query}");
+        assert!(!query.contains("published"), "{query}");
+        assert_eq!(vars["filter"], json!({"status": {"eq": "published"}}));
         assert!(query.contains("orderBy: [{createdAt: DescNullsLast}]"));
         assert!(query.contains("totalCount"));
     }
 
     #[test]
-    fn render_is_filter_uses_enum() {
+    fn render_query_filter_uses_explicit_type_name() {
+        let filter = GqlFilter::eq("id", 1);
+        let (query, _) = render_collection_query(
+            "blogCollection",
+            Some("Blog"),
+            &[],
+            Some(&filter),
+            &[],
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(query.contains("query($filter: BlogFilter)"), "{query}");
+    }
+
+    #[test]
+    fn render_is_filter_variable_uses_enum_names() {
         let filter = GqlFilter::and(vec![
             GqlFilter::is_null("deletedAt"),
             GqlFilter::not(GqlFilter::is_not_null("x")),
         ]);
         assert_eq!(
-            filter_to_graphql_literal(&filter).unwrap(),
-            "{and: [{deletedAt: {is: NULL}}, {not: {x: {is: NOT_NULL}}}]}"
+            filter_to_variable(&filter).unwrap(),
+            json!({"and": [{"deletedAt": {"is": "NULL"}}, {"not": {"x": {"is": "NOT_NULL"}}}]})
         );
     }
 
     #[test]
     fn render_rejects_invalid_names() {
         let bad_filter = GqlFilter::eq("id: {eq: 1}}) { x } evil: q(a", json!(1));
-        assert!(render_collection_query(
-            "c",
-            &[],
-            Some(&bad_filter),
-            &[],
-            None,
-            None,
-            None,
-            None,
-            None,
-            false
-        )
-        .is_err());
+        assert!(query("cCollection", &[], Some(&bad_filter), &[]).is_err());
+        let nested_bad = GqlFilter::or(vec![GqlFilter::not(GqlFilter::is_null("a b"))]);
+        assert!(query("cCollection", &[], Some(&nested_bad), &[]).is_err());
         let bad_order = vec![OrderByEntry {
             column: "a}]".into(),
             direction: OrderByDirection::AscNullsFirst,
         }];
-        assert!(render_collection_query(
+        assert!(query("c", &[], None, &bad_order).is_err());
+        assert!(query("c", &f(&["id } evil { x"]), None, &[]).is_err());
+        assert!(query("c(x)", &[], None, &[]).is_err());
+        assert!(query(
             "c",
-            &[],
+            &[Field::object("author", vec![Field::new("x } y")])],
             None,
-            &bad_order,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false
-        )
-        .is_err());
-        assert!(render_collection_query(
-            "c",
-            &["id } evil { x".into()],
-            None,
-            &[],
-            None,
-            None,
-            None,
-            None,
-            None,
-            false
-        )
-        .is_err());
-        assert!(render_collection_query(
-            "c(x)",
-            &[],
-            None,
-            &[],
-            None,
-            None,
-            None,
-            None,
-            None,
-            false
+            &[]
         )
         .is_err());
         assert!(render_mutation(
             "c",
+            None,
             MutationKind::Delete,
-            &["id } x".into()],
+            &f(&["id } x"]),
             None,
             None,
             None,
             None
         )
         .is_err());
+    }
+
+    #[test]
+    fn render_nested_selection() {
+        let fields = vec![
+            Field::new("id"),
+            Field::object("author", vec![Field::new("name")]),
+            Field::collection(
+                "commentCollection",
+                vec![Field::new("body"), Field::object("user", vec![])],
+            ),
+        ];
+        let (q, _) = query("blogCollection", &fields, None, &[]).unwrap();
+        assert!(
+            q.contains(
+                "node { id author { name } commentCollection { edges { node { body user { __typename } } } } }"
+            ),
+            "{q}"
+        );
     }
 
     #[test]
@@ -604,7 +593,8 @@ mod tests {
     fn render_query_with_cursor() {
         let (query, vars) = render_collection_query(
             "blogCollection",
-            &["id".into()],
+            None,
+            &f(&["id"]),
             None,
             &[],
             Some(10),
@@ -623,11 +613,12 @@ mod tests {
 
     #[test]
     fn render_insert_mutation() {
-        let objects = json!([{"title": "New Post", "body": "Content"}]);
-        let (query, _) = render_mutation(
+        let objects = json!([{"title": "New Post", "status": "PUBLISHED"}]);
+        let (query, vars) = render_mutation(
             "blogCollection",
+            None,
             MutationKind::Insert,
-            &["id".into(), "title".into()],
+            &f(&["id", "title"]),
             None,
             None,
             Some(&objects),
@@ -635,9 +626,33 @@ mod tests {
         )
         .unwrap();
 
-        assert!(query.contains("mutation { insertIntoBlogCollection"));
-        assert!(query.contains("objects: ["));
+        assert!(
+            query.starts_with("mutation($objects: [blogInsertInput!]!) { insertIntoBlogCollection(objects: $objects)"),
+            "{query}"
+        );
+        assert!(!query.contains("New Post"), "{query}");
+        assert_eq!(vars["objects"], objects);
         assert!(query.contains("affectedCount records { id title }"));
+    }
+
+    #[test]
+    fn render_insert_rejects_non_objects_and_bad_keys() {
+        for objects in [json!({"a": 1}), json!([1]), json!([{"a b": 1}])] {
+            assert!(
+                render_mutation(
+                    "blogCollection",
+                    None,
+                    MutationKind::Insert,
+                    &[],
+                    None,
+                    None,
+                    Some(&objects),
+                    None
+                )
+                .is_err(),
+                "{objects}"
+            );
+        }
     }
 
     #[test]
@@ -645,10 +660,11 @@ mod tests {
         let set = json!({"title": "Updated"});
         let filter = GqlFilter::eq("id", json!(1));
 
-        let (query, _) = render_mutation(
+        let (query, vars) = render_mutation(
             "blogCollection",
+            Some("Blog"),
             MutationKind::Update,
-            &["id".into(), "title".into()],
+            &f(&["id", "title"]),
             Some(&filter),
             Some(&set),
             None,
@@ -656,20 +672,41 @@ mod tests {
         )
         .unwrap();
 
-        assert!(query.contains("mutation { updateBlogCollection"));
-        assert!(query.contains("set: {title: \"Updated\"}"));
-        assert!(query.contains("filter: {id: {eq: 1}}"));
-        assert!(query.contains("atMost: 1"));
+        assert!(
+            query.starts_with(
+                "mutation($set: BlogUpdateInput!, $filter: BlogFilter, $atMost: Int!) { updateBlogCollection(set: $set, filter: $filter, atMost: $atMost)"
+            ),
+            "{query}"
+        );
+        assert_eq!(vars["set"], set);
+        assert_eq!(vars["filter"], json!({"id": {"eq": 1}}));
+        assert_eq!(vars["atMost"], 1);
+    }
+
+    #[test]
+    fn render_update_rejects_non_object_set() {
+        assert!(render_mutation(
+            "blogCollection",
+            None,
+            MutationKind::Update,
+            &[],
+            None,
+            Some(&json!("x")),
+            None,
+            None
+        )
+        .is_err());
     }
 
     #[test]
     fn render_delete_mutation() {
         let filter = GqlFilter::eq("id", json!(1));
 
-        let (query, _) = render_mutation(
+        let (query, vars) = render_mutation(
             "blogCollection",
+            None,
             MutationKind::Delete,
-            &["id".into()],
+            &f(&["id"]),
             Some(&filter),
             None,
             None,
@@ -677,28 +714,33 @@ mod tests {
         )
         .unwrap();
 
-        assert!(query.contains("mutation { deleteFromBlogCollection"));
-        assert!(query.contains("filter: {id: {eq: 1}}"));
-        assert!(query.contains("atMost: 1"));
+        assert!(query.contains("mutation($filter: blogFilter, $atMost: Int!) { deleteFromBlogCollection(filter: $filter, atMost: $atMost)"), "{query}");
+        assert_eq!(vars["filter"], json!({"id": {"eq": 1}}));
         assert!(query.contains("records { id }"));
     }
 
     #[test]
-    fn render_query_no_fields_uses_typename() {
-        let (query, _) = render_collection_query(
-            "testCollection",
+    fn render_delete_without_filter_needs_no_type_name() {
+        let (query, _) = render_mutation(
+            "items",
+            None,
+            MutationKind::Delete,
             &[],
             None,
-            &[],
             None,
             None,
             None,
-            None,
-            None,
-            false,
         )
         .unwrap();
+        assert_eq!(
+            query,
+            "mutation { deleteFromItems { affectedCount records { __typename } } }"
+        );
+    }
 
+    #[test]
+    fn render_query_no_fields_uses_typename() {
+        let (query, _) = query("testCollection", &[], None, &[]).unwrap();
         assert!(query.contains("node { __typename }"));
     }
 }

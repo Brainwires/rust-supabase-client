@@ -37,6 +37,17 @@ impl<T> Modifiable for InsertBuilder<T> {
 }
 
 impl<T> InsertBuilder<T> {
+    /// Whether a column missing from some rows of a bulk insert is set to
+    /// NULL (`true`, the default) or to its column default (`false`).
+    ///
+    /// Over REST `false` sends `Prefer: missing=default` (with the
+    /// `columns=` list of all row keys), like postgrest-js `defaultToNull`.
+    /// With direct SQL the missing values are `DEFAULT` instead of `NULL`.
+    pub fn default_to_null(mut self, default_to_null: bool) -> Self {
+        self.parts.default_to_null = default_to_null;
+        self
+    }
+
     /// Override the schema for this query.
     ///
     /// Generates `"schema"."table"` instead of the default schema.
@@ -51,25 +62,11 @@ impl<T> InsertBuilder<T> {
         self
     }
 
-    /// Add RETURNING clause with specific columns.
+    /// Return only these columns of the inserted rows (RETURNING with
+    /// direct SQL). Over REST this is sent as `select=`, so PostgREST select
+    /// syntax such as embedded resources works.
     pub fn select_columns(mut self, columns: &str) -> Self {
-        if columns == "*" || columns.is_empty() {
-            self.parts.returning = Some("*".to_string());
-        } else {
-            let quoted = columns
-                .split(',')
-                .map(|c| {
-                    let c = c.trim();
-                    if c.contains('(') || c.contains('*') || c.contains('"') {
-                        c.to_string()
-                    } else {
-                        format!("\"{}\"", c)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            self.parts.returning = Some(quoted);
-        }
+        self.parts.returning = Some(crate::builder::returning_list(columns));
         self
     }
 }
@@ -180,7 +177,7 @@ mod tests {
     #[test]
     fn test_select_columns_specific() {
         let builder = make_insert_builder().select_columns("id, name");
-        assert_eq!(builder.parts.returning.as_deref(), Some("\"id\", \"name\""));
+        assert_eq!(builder.parts.returning.as_deref(), Some("id, name"));
     }
 
     #[test]

@@ -6,11 +6,15 @@ use crate::params::{
     AdminCreateUserParams, AdminUpdateUserParams, CreateOAuthClientParams, GenerateLinkParams,
     UpdateOAuthClientParams,
 };
-use crate::types::{AdminUserListResponse, Factor, OAuthClient, OAuthClientListResponse, User};
+use crate::types::{
+    AdminUserListResponse, Factor, GenerateLinkResponse, OAuthClient, OAuthClientListResponse,
+    SignOutScope, User,
+};
 
 /// Admin client for Supabase GoTrue admin operations.
 ///
-/// Requires a `service_role` key. These operations should only be used server-side.
+/// Requires a privileged key: a legacy `service_role` JWT or a new-style
+/// `sb_secret_...` key. These operations should only be used server-side.
 ///
 /// Mirrors `supabase.auth.admin`.
 ///
@@ -39,6 +43,7 @@ impl std::fmt::Debug for AdminClient<'_> {
 impl<'a> AdminClient<'a> {
     /// Create an admin client using the auth client's API key as the service role key.
     pub(crate) fn new(auth: &'a AuthClient) -> Self {
+        warn_if_not_privileged(auth.api_key());
         Self {
             auth,
             service_role_key: None,
@@ -47,6 +52,7 @@ impl<'a> AdminClient<'a> {
 
     /// Create an admin client with an explicit service role key.
     pub(crate) fn with_key(auth: &'a AuthClient, key: &'a str) -> Self {
+        warn_if_not_privileged(key);
         Self {
             auth,
             service_role_key: Some(key),
@@ -209,11 +215,16 @@ impl<'a> AdminClient<'a> {
         self.auth.handle_user_response(resp).await
     }
 
-    /// Generate a link (signup, invite, magic link, recovery, email change).
+    /// Generate a link (signup, invite, magic link, recovery, email change)
+    /// without sending it.
+    ///
+    /// Mirrors `supabase.auth.admin.generateLink(params)`: the response's
+    /// `properties` hold `action_link`, `email_otp`, `hashed_token`,
+    /// `redirect_to` and `verification_type`; `user` is the user.
     pub async fn generate_link(
         &self,
         params: GenerateLinkParams,
-    ) -> Result<serde_json::Value, AuthError> {
+    ) -> Result<GenerateLinkResponse, AuthError> {
         let url = self.auth.fixed_url(&["admin", "generate_link"]);
         let resp = self
             .auth
@@ -229,8 +240,22 @@ impl<'a> AdminClient<'a> {
             return Err(parse_admin_error(status, resp).await);
         }
 
-        let value: serde_json::Value = resp.json().await?;
-        Ok(value)
+        let link: GenerateLinkResponse = resp.json().await?;
+        Ok(link)
+    }
+
+    /// Sign out the user `jwt` belongs to, server-side only.
+    ///
+    /// Mirrors `supabase.auth.admin.signOut(jwt, scope)`: `POST /logout?scope=...`
+    /// with `jwt` as the bearer token. Unlike [`AuthClient::sign_out`], this
+    /// never touches the auth client's stored session.
+    pub async fn sign_out(&self, jwt: &str, scope: SignOutScope) -> Result<(), AuthError> {
+        let scope_str = scope.to_string();
+        let url = self
+            .auth
+            .fixed_url_with_query(&["logout"], &[("scope", scope_str.as_str())]);
+        let resp = self.auth.http().post(url).bearer_auth(jwt).send().await?;
+        self.auth.handle_empty_response(resp).await
     }
 
     // ─── MFA Admin ─────────────────────────────────────────────
@@ -438,4 +463,18 @@ impl<'a> AdminClient<'a> {
 
 async fn parse_admin_error(status: u16, resp: reqwest::Response) -> AuthError {
     crate::client::parse_gotrue_error(status, resp).await
+}
+
+/// The admin API needs a privileged key (`service_role` JWT or
+/// `sb_secret_...`); an anon / publishable key makes every call fail with
+/// 401 or 403. Warn so a misconfiguration is easy to spot. Unrecognisable
+/// keys (test placeholders, self-hosted setups) are left alone.
+fn warn_if_not_privileged(key: &str) {
+    use supabase_client_core::keys::{classify_key, KeyKind};
+    if classify_key(key) == KeyKind::Public {
+        tracing::warn!(
+            "auth admin API used with a non-privileged key (anon JWT or sb_publishable_...); \
+             admin requests need the service_role / sb_secret_ key"
+        );
+    }
 }

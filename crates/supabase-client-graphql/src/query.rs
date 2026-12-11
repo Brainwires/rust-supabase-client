@@ -6,6 +6,7 @@ use crate::error::GraphqlError;
 use crate::filter::GqlFilter;
 use crate::order::{OrderByDirection, OrderByEntry};
 use crate::render;
+use crate::selection::Field;
 use crate::types::Connection;
 
 /// Builder for GraphQL collection queries.
@@ -26,7 +27,8 @@ use crate::types::Connection;
 pub struct QueryBuilder {
     client: GraphqlClient,
     collection: String,
-    select_fields: Vec<String>,
+    type_name: Option<String>,
+    select_fields: Vec<Field>,
     filter: Option<GqlFilter>,
     order_by: Vec<OrderByEntry>,
     first: Option<i64>,
@@ -42,6 +44,7 @@ impl QueryBuilder {
         Self {
             client,
             collection,
+            type_name: None,
             select_fields: Vec::new(),
             filter: None,
             order_by: Vec::new(),
@@ -56,7 +59,40 @@ impl QueryBuilder {
 
     /// Set the fields to select in each node.
     pub fn select(mut self, fields: &[&str]) -> Self {
-        self.select_fields = fields.iter().map(|s| s.to_string()).collect();
+        self.select_fields = fields.iter().map(|s| Field::new(*s)).collect();
+        self
+    }
+
+    /// Set the fields to select in each node as a [`Field`] tree, which can
+    /// include nested objects and relationship collections.
+    ///
+    /// ```
+    /// # use supabase_client_graphql::{Field, GraphqlClient};
+    /// # let client = GraphqlClient::new("https://example.supabase.co", "key").unwrap();
+    /// let (query, _) = client.collection("blogCollection")
+    ///     .select_fields(vec![
+    ///         Field::new("id"),
+    ///         Field::object("author", vec![Field::new("name")]),
+    ///     ])
+    ///     .build()
+    ///     .unwrap();
+    /// assert!(query.contains("node { id author { name } }"));
+    /// ```
+    pub fn select_fields(mut self, fields: impl IntoIterator<Item = Field>) -> Self {
+        self.select_fields = fields.into_iter().collect();
+        self
+    }
+
+    /// Set the table's GraphQL type name, used for the `<Type>Filter`
+    /// variable type.
+    ///
+    /// By default it is the collection name without its `Collection` suffix
+    /// (`blogCollection` -> `blog`), which is pg_graphql's naming for a
+    /// lower-case table without inflection. Set it when the type name differs,
+    /// e.g. `type_name("Blog")` for a table created as `"Blog"`, or for
+    /// `inflect_names` and `@graphql({"name": ...})` overrides.
+    pub fn type_name(mut self, type_name: &str) -> Self {
+        self.type_name = Some(type_name.to_string());
         self
     }
 
@@ -114,12 +150,14 @@ impl QueryBuilder {
     /// Build the query string and variables without executing.
     ///
     /// Returns `(query_string, variables)` for inspection or debugging, or
-    /// [`GraphqlError::InvalidInput`] when the collection name, a selected
-    /// field, a filter column, an orderBy column or an object key is not a
-    /// valid GraphQL name.
+    /// [`GraphqlError::InvalidInput`] when the collection name, type name, a
+    /// selected field, a filter column or an orderBy column is not a valid
+    /// GraphQL name. Filter values are sent in `variables` (as `$filter`),
+    /// not inlined into the query string.
     pub fn build(&self) -> Result<(String, Value), GraphqlError> {
         render::render_collection_query(
             &self.collection,
+            self.type_name.as_deref(),
             &self.select_fields,
             self.filter.as_ref(),
             &self.order_by,
@@ -194,8 +232,9 @@ mod tests {
             .select(&["id"])
             .filter(GqlFilter::eq("status", json!("published")));
 
-        let (query, _) = builder.build().unwrap();
-        assert!(query.contains("filter: {status: {eq: \"published\"}}"));
+        let (query, vars) = builder.build().unwrap();
+        assert!(query.contains("query($filter: blogFilter)"), "{query}");
+        assert_eq!(vars["filter"], json!({"status": {"eq": "published"}}));
     }
 
     #[test]

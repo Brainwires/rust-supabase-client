@@ -24,13 +24,36 @@ pub(crate) fn apply_auth_headers(
     api_key: &str,
     access_token: Option<&str>,
 ) -> Result<(), SupabaseError> {
-    headers.insert("apikey", header_value("apikey", api_key)?);
+    headers.insert("apikey", sensitive_header_value("apikey", api_key)?);
     let bearer = access_token.unwrap_or(api_key);
     headers.insert(
         "Authorization",
-        header_value("Authorization", &format!("Bearer {}", bearer))?,
+        sensitive_header_value("Authorization", &format!("Bearer {}", bearer))?,
     );
     Ok(())
+}
+
+/// Like [`header_value`], but marks the value sensitive so it is redacted
+/// from `Debug` output (API keys and tokens).
+fn sensitive_header_value(name: &str, value: &str) -> Result<HeaderValue, SupabaseError> {
+    supabase_client_core::http::sensitive_header(value)
+        .map_err(|e| SupabaseError::Config(format!("Invalid {} header value: {}", name, e)))
+}
+
+/// Maximum number of response-body bytes quoted in an error message.
+const MAX_BODY_IN_ERROR: usize = 1024;
+
+/// Truncate a response body for an error message to [`MAX_BODY_IN_ERROR`]
+/// bytes (on a character boundary), noting how much was cut.
+fn truncate_body(body: &str) -> String {
+    if body.len() <= MAX_BODY_IN_ERROR {
+        return body.to_string();
+    }
+    let mut end = MAX_BODY_IN_ERROR;
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}... ({} bytes total)", &body[..end], body.len())
 }
 
 /// Add the auth headers and, when the query does not override the schema and
@@ -225,8 +248,10 @@ pub async fn execute_rest_with_token<T: DeserializeOwned + Send>(
                         // Wrap the scalar in an object keyed by the function/table name.
                         match serde_json::from_str::<JsonValue>(&body_text) {
                             Ok(scalar) if !scalar.is_array() && !scalar.is_object() => {
-                                let wrapped = format!("[{{\"{}\": {}}}]", parts.table, body_text);
-                                match serde_json::from_str::<Vec<T>>(&wrapped) {
+                                let mut obj = serde_json::Map::new();
+                                obj.insert(parts.table.clone(), scalar);
+                                let wrapped = JsonValue::Array(vec![JsonValue::Object(obj)]);
+                                match serde_json::from_value::<Vec<T>>(wrapped) {
                                     Ok(data) => {
                                         let mut resp = build_response_from_operation(data, parts);
                                         if let Some(c) = count {
@@ -243,7 +268,7 @@ pub async fn execute_rest_with_token<T: DeserializeOwned + Send>(
                             }
                             _ => SupabaseResponse::error(SupabaseError::Serialization(format!(
                                 "Failed to parse response: {}",
-                                body_text
+                                truncate_body(&body_text)
                             ))),
                         }
                     }
@@ -337,7 +362,7 @@ fn parse_error_response<T>(status_code: u16, body: &str) -> SupabaseResponse<T> 
     } else {
         SupabaseResponse::error(SupabaseError::postgrest(
             status_code,
-            body.to_string(),
+            truncate_body(body),
             None,
         ))
     }

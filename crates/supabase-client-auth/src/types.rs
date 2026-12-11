@@ -2,8 +2,24 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::fmt;
+use std::sync::Weak;
 use std::time::Duration;
 use tokio::sync::broadcast;
+
+use crate::client::AuthClientInner;
+
+/// Placeholder printed instead of a secret by the `Debug` impls in this crate.
+pub(crate) const REDACTED: &str = "[redacted]";
+
+/// `"[redacted]"` when `value` is set, `"None"` otherwise, for `Debug` impls
+/// of optional secrets.
+pub(crate) fn redact_opt<T>(value: &Option<T>) -> &'static str {
+    if value.is_some() {
+        REDACTED
+    } else {
+        "None"
+    }
+}
 
 /// A user session returned from sign-in, sign-up, or token refresh.
 ///
@@ -177,11 +193,24 @@ pub struct MfaEnrollResponse {
 }
 
 /// TOTP-specific info from MFA enroll.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// The `Debug` output redacts all three fields: the QR code and URI encode
+/// the shared secret.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct MfaTotpInfo {
     pub qr_code: String,
     pub secret: String,
     pub uri: String,
+}
+
+impl fmt::Debug for MfaTotpInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MfaTotpInfo")
+            .field("qr_code", &REDACTED)
+            .field("secret", &REDACTED)
+            .field("uri", &REDACTED)
+            .finish()
+    }
 }
 
 /// Response from MFA challenge.
@@ -412,7 +441,9 @@ pub enum OAuthClientRegistrationType {
 }
 
 /// A registered OAuth client.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// The `Debug` output redacts `client_secret`.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OAuthClient {
     pub client_id: String,
     pub client_name: String,
@@ -432,6 +463,30 @@ pub struct OAuthClient {
     pub scope: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl fmt::Debug for OAuthClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthClient")
+            .field("client_id", &self.client_id)
+            .field("client_name", &self.client_name)
+            .field("client_secret", &redact_opt(&self.client_secret))
+            .field("client_type", &self.client_type)
+            .field(
+                "token_endpoint_auth_method",
+                &self.token_endpoint_auth_method,
+            )
+            .field("registration_type", &self.registration_type)
+            .field("client_uri", &self.client_uri)
+            .field("logo_uri", &self.logo_uri)
+            .field("redirect_uris", &self.redirect_uris)
+            .field("grant_types", &self.grant_types)
+            .field("response_types", &self.response_types)
+            .field("scope", &self.scope)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
 }
 
 /// Paginated list of OAuth clients.
@@ -499,13 +554,23 @@ pub struct OAuthGrant {
 // ─── OAuth Client-Side Flow Types ────────────────────────────
 
 /// PKCE code verifier (random string, 43-128 unreserved characters).
-#[derive(Debug, Clone)]
+///
+/// This is the secret half of the pair: whoever holds it can complete the
+/// code exchange. `Debug` redacts it; `Display` and [`as_str`](Self::as_str)
+/// expose it on purpose.
+#[derive(Clone)]
 pub struct PkceCodeVerifier(pub(crate) String);
 
 impl PkceCodeVerifier {
     /// Get the verifier string.
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl fmt::Debug for PkceCodeVerifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("PkceCodeVerifier").field(&REDACTED).finish()
     }
 }
 
@@ -533,6 +598,8 @@ impl fmt::Display for PkceCodeChallenge {
 }
 
 /// A PKCE verifier/challenge pair for OAuth 2.1 authorization code flow.
+///
+/// `Debug` redacts the verifier.
 #[derive(Debug, Clone)]
 pub struct PkcePair {
     pub verifier: PkceCodeVerifier,
@@ -540,7 +607,9 @@ pub struct PkcePair {
 }
 
 /// OAuth token response from the `/oauth/token` endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `Debug` redacts `access_token`, `refresh_token` and `id_token`.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OAuthTokenResponse {
     pub access_token: String,
     pub token_type: String,
@@ -552,6 +621,19 @@ pub struct OAuthTokenResponse {
     pub scope: Option<String>,
     #[serde(default)]
     pub id_token: Option<String>,
+}
+
+impl fmt::Debug for OAuthTokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthTokenResponse")
+            .field("access_token", &REDACTED)
+            .field("token_type", &self.token_type)
+            .field("expires_in", &self.expires_in)
+            .field("refresh_token", &redact_opt(&self.refresh_token))
+            .field("scope", &self.scope)
+            .field("id_token", &redact_opt(&self.id_token))
+            .finish()
+    }
 }
 
 /// OpenID Connect discovery document.
@@ -694,6 +776,119 @@ impl Web3SignInParams {
     }
 }
 
+/// How the browser-redirect flows (OAuth, magic link, sign-up confirmation,
+/// password recovery, identity linking) hand the session back.
+///
+/// Mirrors the `flowType` option of `supabase-js`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FlowType {
+    /// GoTrue puts the tokens in the redirect URL fragment. The default.
+    #[default]
+    Implicit,
+    /// Proof Key for Code Exchange: the client sends a `code_challenge` with
+    /// the request, keeps the verifier in its [`SessionStore`](crate::SessionStore)
+    /// under `<storage_key>-code-verifier`, and GoTrue redirects back with a
+    /// `code` that [`exchange_code_for_session`](crate::AuthClient::exchange_code_for_session)
+    /// turns into a session.
+    Pkce,
+}
+
+impl fmt::Display for FlowType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Implicit => write!(f, "implicit"),
+            Self::Pkce => write!(f, "pkce"),
+        }
+    }
+}
+
+/// Response from `admin.generate_link()`.
+///
+/// GoTrue answers with the user object plus the link fields at the top
+/// level; like `supabase-js` this splits them into `properties` and `user`.
+/// `Debug` redacts the link, the OTP and the hashed token.
+#[derive(Clone, Serialize)]
+pub struct GenerateLinkResponse {
+    pub properties: GenerateLinkProperties,
+    pub user: User,
+}
+
+/// The link-specific part of a [`GenerateLinkResponse`].
+#[derive(Clone, Serialize, Deserialize)]
+pub struct GenerateLinkProperties {
+    /// The full link to send to the user (carries the token).
+    #[serde(default)]
+    pub action_link: String,
+    /// The OTP the user can type instead of following the link.
+    #[serde(default)]
+    pub email_otp: String,
+    /// Hashed token, for `verify_otp` with `token_hash`.
+    #[serde(default)]
+    pub hashed_token: String,
+    /// Where the link redirects after verification.
+    #[serde(default)]
+    pub redirect_to: String,
+    /// The `type` the link verifies as (`signup`, `magiclink`, `recovery`, ...).
+    #[serde(default)]
+    pub verification_type: String,
+}
+
+impl fmt::Debug for GenerateLinkProperties {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GenerateLinkProperties")
+            .field("action_link", &REDACTED)
+            .field("email_otp", &REDACTED)
+            .field("hashed_token", &REDACTED)
+            .field("redirect_to", &self.redirect_to)
+            .field("verification_type", &self.verification_type)
+            .finish()
+    }
+}
+
+impl fmt::Debug for GenerateLinkResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GenerateLinkResponse")
+            .field("properties", &self.properties)
+            .field("user", &self.user)
+            .finish()
+    }
+}
+
+impl<'de> Deserialize<'de> for GenerateLinkResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error;
+
+        const LINK_FIELDS: [&str; 5] = [
+            "action_link",
+            "email_otp",
+            "hashed_token",
+            "redirect_to",
+            "verification_type",
+        ];
+
+        let mut value = JsonValue::deserialize(deserializer)?;
+        // Nested `{ properties, user }` (e.g. a stored response) is accepted too.
+        if value.get("properties").is_some_and(JsonValue::is_object) && value.get("user").is_some()
+        {
+            let properties = GenerateLinkProperties::deserialize(&value["properties"])
+                .map_err(D::Error::custom)?;
+            let user = User::deserialize(&value["user"]).map_err(D::Error::custom)?;
+            return Ok(Self { properties, user });
+        }
+        let properties = GenerateLinkProperties::deserialize(&value).map_err(D::Error::custom)?;
+        if let Some(obj) = value.as_object_mut() {
+            for field in LINK_FIELDS {
+                obj.remove(field);
+            }
+        }
+        let user = User::deserialize(value).map_err(D::Error::custom)?;
+        Ok(Self { properties, user })
+    }
+}
+
 /// Scope for sign-out operations.
 ///
 /// Matches `SignOutScope` from Supabase JS.
@@ -756,9 +951,10 @@ impl fmt::Display for OtpType {
 /// Emitted when the stored session state changes (sign-in, sign-out, refresh, etc.).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthChangeEvent {
-    /// Initial session loaded (e.g., from set_session).
+    /// The first event every subscription receives: the session the client
+    /// holds at that point (loaded from storage by `initialize()`), or `None`.
     InitialSession,
-    /// User signed in (password, OTP, OAuth, anonymous, MFA verify, etc.).
+    /// User signed in (password, OTP, OAuth, anonymous, ID token, etc.).
     SignedIn,
     /// User signed out.
     SignedOut,
@@ -766,8 +962,12 @@ pub enum AuthChangeEvent {
     TokenRefreshed,
     /// User attributes were updated.
     UserUpdated,
-    /// Password recovery flow initiated.
+    /// The user arrived through a password-recovery link: `verify_otp` with
+    /// `OtpType::Recovery`, or a PKCE code exchange started by
+    /// `reset_password_for_email`. Prompt for a new password.
     PasswordRecovery,
+    /// An MFA challenge was verified; the session is now AAL2.
+    MfaChallengeVerified,
 }
 
 impl fmt::Display for AuthChangeEvent {
@@ -779,6 +979,7 @@ impl fmt::Display for AuthChangeEvent {
             Self::TokenRefreshed => write!(f, "TOKEN_REFRESHED"),
             Self::UserUpdated => write!(f, "USER_UPDATED"),
             Self::PasswordRecovery => write!(f, "PASSWORD_RECOVERY"),
+            Self::MfaChallengeVerified => write!(f, "MFA_CHALLENGE_VERIFIED"),
         }
     }
 }
@@ -794,8 +995,16 @@ pub struct AuthStateChange {
 ///
 /// Created by [`AuthClient::on_auth_state_change()`](crate::AuthClient::on_auth_state_change). Use [`next()`](AuthSubscription::next)
 /// to await the next event.
+///
+/// Like `supabase-js`, the first event delivered is
+/// [`AuthChangeEvent::InitialSession`] with the session the client holds
+/// when `next()` is first awaited (after loading it from the
+/// [`SessionStore`](crate::SessionStore) and refreshing it if it is about
+/// to expire). Events broadcast after the subscription was created follow.
 pub struct AuthSubscription {
     pub(crate) rx: broadcast::Receiver<AuthStateChange>,
+    /// Set until the `InitialSession` event has been delivered.
+    pub(crate) initial: Option<Weak<AuthClientInner>>,
 }
 
 impl AuthSubscription {
@@ -804,6 +1013,20 @@ impl AuthSubscription {
     /// Returns `None` if the sender has been dropped (client deallocated).
     /// Skips over lagged messages automatically.
     pub async fn next(&mut self) -> Option<AuthStateChange> {
+        if let Some(weak) = self.initial.take() {
+            let client = crate::AuthClient {
+                inner: weak.upgrade()?,
+            };
+            let session = match client.get_session().await {
+                Ok(session) => session,
+                // Refresh failed (network, ...): report what is stored.
+                Err(_) => client.stored_session().await,
+            };
+            return Some(AuthStateChange {
+                event: AuthChangeEvent::InitialSession,
+                session,
+            });
+        }
         loop {
             match self.rx.recv().await {
                 Ok(change) => return Some(change),
@@ -820,12 +1043,18 @@ impl fmt::Debug for AuthSubscription {
     }
 }
 
+/// Refresh a session this close to its expiry (`supabase-js`
+/// `EXPIRY_MARGIN_MS`: three 30 s ticks). Used by `get_session()` and as
+/// [`AutoRefreshConfig::refresh_margin`]'s default.
+pub const DEFAULT_REFRESH_MARGIN: Duration = Duration::from_secs(90);
+
 /// Configuration for automatic token refresh.
 #[derive(Debug, Clone)]
 pub struct AutoRefreshConfig {
     /// How often to check if the session needs refreshing (default: 30s).
     pub check_interval: Duration,
-    /// How far before expiry to trigger a refresh (default: 60s).
+    /// How far before expiry to trigger a refresh (default: 90s, see
+    /// [`DEFAULT_REFRESH_MARGIN`]).
     pub refresh_margin: Duration,
     /// Consecutive transient refresh failures (network errors, 5xx) after
     /// which the loop backs off and retries only every `max_retries`-th
@@ -841,7 +1070,7 @@ impl Default for AutoRefreshConfig {
     fn default() -> Self {
         Self {
             check_interval: Duration::from_secs(30),
-            refresh_margin: Duration::from_secs(60),
+            refresh_margin: DEFAULT_REFRESH_MARGIN,
             max_retries: 3,
         }
     }
@@ -1269,6 +1498,101 @@ mod tests {
             AuthChangeEvent::PasswordRecovery.to_string(),
             "PASSWORD_RECOVERY"
         );
+        assert_eq!(
+            AuthChangeEvent::MfaChallengeVerified.to_string(),
+            "MFA_CHALLENGE_VERIFIED"
+        );
+    }
+
+    #[test]
+    fn flow_type_default_and_display() {
+        assert_eq!(FlowType::default(), FlowType::Implicit);
+        assert_eq!(FlowType::Implicit.to_string(), "implicit");
+        assert_eq!(FlowType::Pkce.to_string(), "pkce");
+    }
+
+    #[test]
+    fn generate_link_response_splits_properties_and_user() {
+        let json = serde_json::json!({
+            "id": "u1", "aud": "authenticated", "email": "a@b.c",
+            "action_link": "https://x.supabase.co/auth/v1/verify?token=HASHED-TOKEN&type=magiclink",
+            "email_otp": "123456",
+            "hashed_token": "HASHED-TOKEN",
+            "redirect_to": "https://app/welcome",
+            "verification_type": "magiclink"
+        });
+        let r: GenerateLinkResponse = serde_json::from_value(json).unwrap();
+        assert_eq!(r.user.id, "u1");
+        assert_eq!(r.user.email.as_deref(), Some("a@b.c"));
+        assert_eq!(r.properties.email_otp, "123456");
+        assert_eq!(r.properties.hashed_token, "HASHED-TOKEN");
+        assert_eq!(r.properties.verification_type, "magiclink");
+        assert!(r.properties.action_link.contains("type=magiclink"));
+        let dbg = format!("{:?}", r);
+        assert!(!dbg.contains("HASHED-TOKEN"), "{}", dbg);
+        assert!(!dbg.contains("123456"), "{}", dbg);
+        assert!(dbg.contains("magiclink"), "{}", dbg);
+        // Round-trips through its own serialized shape.
+        let back: GenerateLinkResponse =
+            serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+        assert_eq!(back.properties.hashed_token, "HASHED-TOKEN");
+        assert_eq!(back.user.id, "u1");
+    }
+
+    #[test]
+    fn debug_redacts_secrets_in_response_types() {
+        let totp = MfaTotpInfo {
+            qr_code: "data:image/svg+xml;QR-SECRET".into(),
+            secret: "BASE32SECRET".into(),
+            uri: "otpauth://totp/x?secret=BASE32SECRET".into(),
+        };
+        let dbg = format!("{:?}", totp);
+        assert!(
+            !dbg.contains("BASE32SECRET") && !dbg.contains("QR-SECRET"),
+            "{}",
+            dbg
+        );
+        let enroll = MfaEnrollResponse {
+            id: "f1".into(),
+            factor_type: "totp".into(),
+            friendly_name: None,
+            totp: Some(totp),
+            phone: None,
+        };
+        let dbg = format!("{:?}", enroll);
+        assert!(!dbg.contains("BASE32SECRET"), "{}", dbg);
+
+        let client: OAuthClient = serde_json::from_value(serde_json::json!({
+            "client_id": "abc", "client_name": "App", "client_secret": "CLIENT-SECRET",
+            "client_type": "confidential", "token_endpoint_auth_method": "client_secret_post",
+            "registration_type": "manual", "redirect_uris": [], "grant_types": [],
+            "response_types": [], "created_at": "t", "updated_at": "t"
+        }))
+        .unwrap();
+        let dbg = format!("{:?}", client);
+        assert!(!dbg.contains("CLIENT-SECRET"), "{}", dbg);
+        assert!(dbg.contains("abc"), "{}", dbg);
+
+        let verifier = PkceCodeVerifier("VERIFIER-SECRET".into());
+        assert!(!format!("{:?}", verifier).contains("VERIFIER-SECRET"));
+        let pair = PkcePair {
+            verifier,
+            challenge: PkceCodeChallenge("CHALLENGE".into()),
+        };
+        let dbg = format!("{:?}", pair);
+        assert!(!dbg.contains("VERIFIER-SECRET"), "{}", dbg);
+        assert!(dbg.contains("CHALLENGE"), "{}", dbg);
+
+        let token: OAuthTokenResponse = serde_json::from_value(serde_json::json!({
+            "access_token": "ACCESS-SECRET", "token_type": "bearer",
+            "refresh_token": "REFRESH-SECRET", "id_token": "ID-SECRET", "scope": "openid"
+        }))
+        .unwrap();
+        let dbg = format!("{:?}", token);
+        for secret in ["ACCESS-SECRET", "REFRESH-SECRET", "ID-SECRET"] {
+            assert!(!dbg.contains(secret), "{}", dbg);
+        }
+        assert!(dbg.contains("openid"), "{}", dbg);
     }
 
     #[test]
@@ -1281,7 +1605,8 @@ mod tests {
     fn auto_refresh_config_default() {
         let config = AutoRefreshConfig::default();
         assert_eq!(config.check_interval, Duration::from_secs(30));
-        assert_eq!(config.refresh_margin, Duration::from_secs(60));
+        assert_eq!(config.refresh_margin, Duration::from_secs(90));
+        assert_eq!(config.refresh_margin, DEFAULT_REFRESH_MARGIN);
         assert_eq!(config.max_retries, 3);
     }
 

@@ -46,13 +46,15 @@
 //!
 //! ## Acting as the signed-in user
 //!
-//! The auth client returned by `client.auth()` shares the `SupabaseClient`'s
-//! access-token slot. After a sign-in, query, storage, functions, GraphQL and
-//! realtime clients created from the same `SupabaseClient` send the user's
-//! JWT as `Authorization: Bearer ...` (with the API key as `apikey`), so
-//! row-level security and storage policies apply to that user. Sign-out
-//! clears the slot. You can also set it yourself with
-//! [`SupabaseClient::set_access_token`].
+//! `client.auth()` returns the one auth client of that `SupabaseClient`
+//! (every call hands back the same shared instance), and it shares the
+//! `SupabaseClient`'s access-token slot. After a sign-in, query, storage,
+//! functions, GraphQL and realtime clients created from the same
+//! `SupabaseClient` send the user's JWT as `Authorization: Bearer ...` (with
+//! the API key as `apikey`), so row-level security and storage policies
+//! apply to that user. Sign-out clears the slot. You can also set it
+//! yourself with [`SupabaseClient::set_access_token`]. Pass a session store
+//! or the PKCE flow with `client.auth_with_options(...)`.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
@@ -118,8 +120,8 @@ pub mod prelude {
     #[cfg(feature = "query")]
     pub use supabase_client_query::{
         CountOption, CsvSelectBuilder, ExplainFormat, ExplainOptions, Filterable,
-        GeoJsonSelectBuilder, IsValue, Modifiable, OrderDirection, SupabaseClientQueryExt, Table,
-        TextSearchType,
+        GeoJsonSelectBuilder, IsValue, Modifiable, OrderDirection, PatternQuantifier, RpcMethod,
+        SupabaseClientQueryExt, Table, TextSearchType,
     };
 
     #[cfg(feature = "derive")]
@@ -131,6 +133,7 @@ pub mod prelude {
         // Session state management
         AuthChangeEvent,
         AuthClient,
+        AuthClientOptions,
         AuthError,
         AuthErrorCode,
         AuthResponse,
@@ -142,10 +145,18 @@ pub mod prelude {
         CreateOAuthClientParams,
         FactorStatus,
         FactorType,
+        FlowType,
+        GenerateLinkParams,
+        GenerateLinkProperties,
+        GenerateLinkResponse,
+        GenerateLinkType,
         Jwk,
         JwksResponse,
+        JwtHeader,
         // Identity linking
         LinkIdentityResponse,
+        // Session persistence
+        MemoryStore,
         MfaChallengeParams,
         MfaChallengeResponse,
         // MFA types
@@ -180,15 +191,23 @@ pub mod prelude {
         ResendParams,
         ResendType,
         Session,
+        SessionStore,
+        SignInAnonymouslyParams,
         // ID Token
         SignInWithIdTokenParams,
+        SignInWithOtpParams,
+        SignInWithPasswordParams,
         SignOutScope,
+        SignUpParams,
         // SSO
         SsoSignInParams,
         SsoSignInResponse,
         SupabaseClientAuthExt,
         UpdateOAuthClientParams,
+        UpdateUserParams,
         User,
+        VerifiedClaims,
+        VerifyOtpParams,
         // Web3 auth
         Web3Chain,
         Web3SignInParams,
@@ -205,15 +224,27 @@ pub mod prelude {
     pub use supabase_client_storage::{
         Bucket,
         BucketOptions,
+        CopyObjectMetadata,
+        CopyOptions,
+        DownloadOptions,
         FileInfo,
         FileObject,
         FileOptions,
         ImageFormat,
+        MoveOptions,
+        PurgeCacheOptions,
         ResizeMode,
         SearchOptions,
+        SearchV2Folder,
+        SearchV2Object,
+        SearchV2Options,
+        SearchV2Result,
+        SignedUploadResponse,
+        SignedUploadUrlOptions,
         SignedUploadUrlResponse,
         SignedUrlBatchEntry,
         SignedUrlResponse,
+        SortByV2,
         SortOrder,
         StorageBucketApi,
         StorageClient,
@@ -222,18 +253,23 @@ pub mod prelude {
         // Phase 7: Storage enhancements
         TransformOptions,
         UploadResponse,
+        VersioningStatus,
     };
 
+    #[cfg(all(feature = "functions", not(target_arch = "wasm32")))]
+    pub use supabase_client_functions::StreamBody;
     #[cfg(feature = "functions")]
     pub use supabase_client_functions::{
-        FunctionRegion, FunctionResponse, FunctionsClient, FunctionsError, HttpMethod, InvokeBody,
-        InvokeOptions, SupabaseClientFunctionsExt,
+        FunctionRegion, FunctionResponse, FunctionStream, FunctionsClient, FunctionsError,
+        FunctionsErrorContext, HttpMethod, InvokeBody, InvokeOptions, MultipartForm, MultipartPart,
+        SseEvent, SseStream, SupabaseClientFunctionsExt,
     };
 
     #[cfg(feature = "graphql")]
     pub use supabase_client_graphql::{
-        Connection, Edge, FilterOp, GqlFilter, GraphqlClient, GraphqlError, GraphqlResponse,
-        IsValue as GqlIsValue, MutationBuilder, MutationKind as GqlMutationKind, MutationResult,
-        OrderByDirection, PageInfo, QueryBuilder as GqlQueryBuilder, SupabaseClientGraphqlExt,
+        json_scalar, Connection, Edge, Field, FilterOp, GqlFilter, GraphqlClient, GraphqlError,
+        GraphqlResponse, IsValue as GqlIsValue, MutationBuilder, MutationKind as GqlMutationKind,
+        MutationResult, OrderByDirection, PageInfo, QueryBuilder as GqlQueryBuilder,
+        SupabaseClientGraphqlExt,
     };
 }

@@ -23,17 +23,36 @@
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+pub mod analytics;
 pub mod bucket_api;
 pub mod client;
 pub mod error;
 mod path;
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(docsrs, doc(cfg(not(target_arch = "wasm32"))))]
+pub mod resumable;
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(docsrs, doc(cfg(not(target_arch = "wasm32"))))]
+pub mod stream;
 pub mod types;
+pub mod vectors;
 
 // Re-exports for convenient access
+pub use analytics::{
+    AnalyticBucket, AnalyticsCatalog, CommitTableResponse, CreateTableRequest,
+    ListAnalyticsBucketsOptions, ListNamespacesOptions, ListNamespacesResponse, ListTablesOptions,
+    ListTablesResponse, LoadTableResult, NamespaceMetadata, StorageAnalyticsClient,
+    TableIdentifier, UpdateNamespacePropertiesResponse,
+};
 pub use bucket_api::StorageBucketApi;
 pub use client::StorageClient;
 pub use error::{StorageApiErrorResponse, StorageError};
+#[cfg(not(target_arch = "wasm32"))]
+pub use resumable::{ResumableUpload, ResumableUploadResult, TUS_CHUNK_SIZE};
+#[cfg(not(target_arch = "wasm32"))]
+pub use stream::ByteStream;
 pub use types::*;
+pub use vectors::{StorageVectorsClient, VectorBucketScope, VectorIndexScope};
 
 use supabase_client_core::SupabaseClient;
 

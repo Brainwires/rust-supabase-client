@@ -13,8 +13,9 @@ A Rust client for [Supabase](https://supabase.com/) with a fluent, Supabase JS-l
 ## Features
 
 **Query Builder** - Fluent API for SELECT, INSERT, UPDATE, DELETE, and UPSERT
-- 20+ filter methods (`eq`, `neq`, `gt`, `lt`, `like`, `ilike`, `in_`, `is`, `contains`, `overlaps`, `text_search`, `or_`, `not_`, ...)
-- Modifiers: `order`, `limit`, `range`, `single`, `count`, `head`, `explain`
+- 20+ filter methods (`eq`, `neq`, `gt`, `lt`, `like`, `ilike`, `in_`, `is`, `is_distinct`, `contains`, `overlaps`, `text_search`, `or_filter`, `not_filter`, ...)
+- postgrest-js style `filter(column, operator, value)`, `not(column, operator, value)` and `or_raw("a.eq.1,b.gt.2")`; raw SQL conditions (direct-sql) via `raw_sql_filter`
+- Modifiers: `order`, `limit`, `range`, `single`, `count`, `head`, `explain` (plan only by default; `analyze` is opt-in via `ExplainOptions`)
 - Count options: `exact`, `planned`, `estimated` via `count_option()`
 - Response format overrides: `.csv()` (returns `String`) and `.geojson()` (returns `Value`)
 - Per-query `.schema()` override for multi-schema databases
@@ -32,8 +33,8 @@ A Rust client for [Supabase](https://supabase.com/) with a fluent, Supabase JS-l
 - Web3 wallet auth (Ethereum/Solana) via `sign_in_with_web3()`
 - SSO (SAML), ID token (external OIDC), identity linking/unlinking
 - Token refresh, password recovery, user management, `get_user_identities()`
-- JWT claims extraction via `get_claims()` (no network call)
-- Session state management: `get_session()`, `set_session()`, `on_auth_state_change()`
+- Verified JWT claims via `get_claims()`: RS256/ES256/EdDSA tokens are checked locally against the project's JWKS (`jwt-verify` feature, on by default), others through `GET /user`; `decode_claims_unverified()` only decodes
+- Session state management: `get_session()` (refreshes an expiring session), `set_session(access, refresh)` (validates the tokens like supabase-js), `on_auth_state_change()`
 - Auto-refresh with configurable intervals via `start_auto_refresh()`
 - Admin API (list/create/update/delete users, MFA factor management)
 - MFA: TOTP enroll/challenge/verify, phone factors, AAL detection
@@ -51,19 +52,25 @@ A Rust client for [Supabase](https://supabase.com/) with a fluent, Supabase JS-l
 **Storage** - HTTP client for Supabase Object Storage
 - Bucket management: create, list, get, update, empty, delete
 - File operations: upload, download, update, list, move, copy, remove (including cross-bucket)
-- File metadata (`info`) and existence checking (`exists`)
+- File metadata (`info`) and existence checking (`exists`, which reads the object info, so a missing bucket or bad token is an error rather than `false`)
+- Object paths are normalized like storage-js (leading, trailing and repeated slashes dropped; `.`/`..` segments rejected; each segment percent-encoded)
 - Signed URLs for time-limited access and delegated uploads
 - Public URL construction for public buckets (with optional download disposition)
 - Image transform options (resize, quality, format) on download, public URL, and signed URLs
+- Move/copy options, `list_v2` cursor pagination, CDN cache purge, streaming and TUS resumable uploads (native), vector and analytics buckets
 
 **Edge Functions** - HTTP client for Supabase Edge Functions
 - Invoke deployed Deno/TypeScript functions
-- JSON, binary, and text request/response bodies
-- Custom headers, authorization override, and region routing
+- JSON, binary, text, `multipart/form-data` (`MultipartForm`) and streamed (native) request bodies
+- Streamed responses (`invoke_stream`) and Server-Sent Events (`invoke_sse`)
+- Errors keep the response status, headers and body (`FunctionsError::context()`)
+- Custom headers, authorization override, and region routing (`FunctionRegion::Any` sends no `x-region`)
 - `set_auth()` to update default token for subsequent invocations
 - Full HTTP method support (GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD)
 
 **GraphQL** - Client for `pg_graphql` with typed query and mutation builders
+- Nested selections with `Field`; `json_scalar` encodes a value for a JSON column
+- `execute` returns an error when the response has `errors`, even next to partial `data`; `execute_raw` returns both
 
 **Signed-in user context** - after `auth.sign_in_*()`, the query, storage, functions, GraphQL and realtime clients created from the same `SupabaseClient` send the user's JWT, so row-level security and storage policies apply to that user. See [Acting as the signed-in user](#acting-as-the-signed-in-user).
 
@@ -89,13 +96,19 @@ Building the default `rustls` backend compiles AWS-LC (`aws-lc-sys`), which
 needs a C compiler; CMake is also needed on targets without pre-generated
 bindings and for FIPS builds.
 
+A native build with neither `rustls` nor `native-tls` has no TLS at all: it
+can only reach plain `http://` and `ws://` URLs (for example a local
+`supabase start` stack), and `https://` / `wss://` requests fail. On wasm32
+the browser's `fetch` and `WebSocket` provide TLS, so no TLS feature is needed
+there.
+
 ### Feature Flags
 
 | Feature | Default | Description |
 |---------|---------|-------------|
 | `query` | Yes | Query builder (select, insert, update, delete, upsert, rpc) |
 | `derive` | Yes | `#[derive(Table)]` proc macro |
-| `auth` | No | GoTrue authentication client |
+| `auth` | No | GoTrue authentication client (with local JWT verification for `get_claims`) |
 | `realtime` | No | WebSocket realtime subscriptions |
 | `storage` | No | Object storage client |
 | `functions` | No | Edge Functions client |
@@ -317,8 +330,11 @@ println!("Access token: {}", session.access_token);
 let user = auth.get_user(&session.access_token).await?;
 
 // Session state management
-auth.set_session(session.clone()).await;
-let current = auth.get_session().await; // Option<Session>
+// Restore a saved session: the tokens are validated with GoTrue first
+// (GET /user, or a refresh if the access token has expired).
+let restored = auth.set_session(&session.access_token, &session.refresh_token).await?;
+// The current session, refreshed first if it is about to expire.
+let current: Option<Session> = auth.get_session().await?;
 
 // Listen for auth state changes
 let mut subscription = auth.on_auth_state_change();
@@ -331,9 +347,12 @@ tokio::spawn(async move {
 // Auto-refresh tokens in the background
 auth.start_auto_refresh();
 
-// Extract JWT claims without a network call
-let claims = AuthClient::get_claims(&session.access_token)?;
-println!("User ID: {}", claims["sub"]);
+// Verified JWT claims (of the current session's token when `None`).
+// Asymmetric tokens are verified locally against the cached JWKS.
+let verified = auth.get_claims(Some(&session.access_token)).await?;
+println!("User ID: {}", verified.claims["sub"]);
+// Decode without verifying (no network call; do not trust the result)
+let unverified = AuthClient::decode_claims_unverified(&session.access_token)?;
 
 // Admin operations (requires service_role key)
 let admin = auth.admin();
@@ -717,36 +736,41 @@ pkg/
 
 ### WASM API Reference
 
-The WASM bindings expose a thin, JS-friendly wrapper around the full Rust SDK. Each class maps to a sub-client:
+The WASM bindings expose a thin, JS-friendly wrapper around the full Rust SDK. Method names are camelCase like supabase-js, values cross the boundary as plain objects, and errors are JS `Error` objects with `name`, `message` and, for API errors, `status` / `code`. The generated `.d.ts` has the full signatures. Each class maps to a sub-client:
 
 **`WasmSupabaseClient`** — main entry point
 
 | Method | Description |
 |--------|-------------|
-| `new(url, key)` | Create a new client |
-| `from_select(table, columns)` | SELECT query — returns JSON rows |
-| `from_insert(table, data)` | INSERT a single row (JSON object) |
-| `from_update(table, data, column, value)` | UPDATE rows matching `column = value` |
-| `from_delete(table, column, value)` | DELETE rows matching `column = value` |
-| `auth()` | Get a `WasmAuthClient` |
-| `realtime()` | Get a `WasmRealtimeClient` |
-| `storage()` | Get a `WasmStorageClient` |
-| `functions()` | Get a `WasmFunctionsClient` |
+| `new WasmSupabaseClient(url, key)` | Create a new client |
+| `fromSelect(table, columns)` | SELECT query — returns rows |
+| `fromInsert(table, data)` | INSERT a single row (object) |
+| `fromUpdate(table, data, column, value)` | UPDATE rows matching `column = value` |
+| `fromDelete(table, column, value)` | DELETE rows matching `column = value` |
+| `setAccessToken(token)` / `getAccessToken()` | Set or read the shared user JWT |
+| `auth()` | Get the `WasmAuthClient` |
+| `realtime()` | Get the `WasmRealtimeClient` |
+| `storage()` | Get the `WasmStorageClient` |
+| `functions()` | Get the `WasmFunctionsClient` |
+| `graphql()` | Get the `WasmGraphqlClient` |
+
+Every `auth()`, `realtime()`, ... call returns a handle to the same sub-client, so the session (and the realtime connection) is shared.
 
 **`WasmAuthClient`** — authentication
 
 | Method | Description |
 |--------|-------------|
-| `sign_up(email, password)` | Email/password sign-up |
-| `sign_in_with_password(email, password)` | Email/password sign-in — returns session JSON |
-| `sign_in_anonymous()` | Anonymous sign-in — returns session JSON |
-| `sign_in_with_otp(email)` | Send a magic link / OTP email |
-| `get_session()` | Current session (JSON or `null`) |
-| `refresh_session()` | Refresh the current session |
-| `sign_out()` | Sign out the current user |
-| `get_user(access_token)` | Fetch user for a given token |
-| `reset_password_for_email(email)` | Send a password reset email |
-| `get_oauth_url(provider)` | OAuth sign-in URL (`"github"`, `"google"`, etc.) |
+| `signUp(email, password)` | Email/password sign-up — resolves to `{ user, session }` |
+| `signInWithPassword(email, password)` | Email/password sign-in — resolves to the session |
+| `signInAnonymously()` | Anonymous sign-in — resolves to the session |
+| `signInWithOtp(email)` | Send a magic link / OTP email |
+| `getSession()` | Current session (refreshed first if it is about to expire), or `null` |
+| `setSession({ access_token, refresh_token })` | Validate saved tokens with GoTrue and store the session |
+| `refreshSession()` | Refresh the current session |
+| `signOut()` | Sign out the current user |
+| `getUser(accessToken?)` | Fetch the user for a token, or for the current session |
+| `resetPasswordForEmail(email)` | Send a password reset email |
+| `getOAuthUrl(provider)` | OAuth sign-in URL (`"github"`, `"google"`, etc.) — async |
 
 **`WasmRealtimeClient`** — WebSocket realtime
 
@@ -754,20 +778,33 @@ The WASM bindings expose a thin, JS-friendly wrapper around the full Rust SDK. E
 |--------|-------------|
 | `connect()` | Connect to the Realtime server |
 | `disconnect()` | Disconnect from the Realtime server |
-| `is_connected()` | Check connection status |
+| `isConnected()` | Check connection status |
+| `setAuth(token)` | Use a different access token |
 
-**`WasmStorageClient`** — object storage
+**`WasmStorageClient`** / **`WasmStorageBucket`** — object storage
 
 | Method | Description |
 |--------|-------------|
-| `list_buckets()` | List all buckets — returns JSON array |
-| `get_bucket(id)` | Get a bucket by ID — returns JSON object |
+| `listBuckets()`, `getBucket(id)`, `createBucket(id, options)`, `updateBucket(id, options)`, `emptyBucket(id)`, `deleteBucket(id)` | Bucket management |
+| `from(bucket)` | Get a `WasmStorageBucket` |
+| `upload(path, data, options)`, `update(...)`, `download(path)` | Upload/replace (`Uint8Array`) and download (resolves to a `Uint8Array`) |
+| `list(path, options)`, `exists(path)`, `move(from, to)`, `copy(from, to)`, `remove(paths)` | File operations |
+| `createSignedUrl(path, expiresIn)`, `createSignedUrls(paths, expiresIn)`, `getPublicUrl(path)` | Signed and public URLs |
+| `createSignedUploadUrl(path)`, `uploadToSignedUrl(path, token, data, options)` | Signed uploads |
 
 **`WasmFunctionsClient`** — edge functions
 
 | Method | Description |
 |--------|-------------|
-| `invoke(function_name, body)` | Invoke a function with JSON body — returns JSON response |
+| `invoke(functionName, { body, headers, method, region })` | Invoke a function; JSON responses come back parsed, text as a string, anything else as a `Uint8Array` |
+| `setAuth(token)` / `clearAuth()` | Override the token for this client |
+
+**`WasmGraphqlClient`** — pg_graphql
+
+| Method | Description |
+|--------|-------------|
+| `execute(query, variables, operationName?)` | Run a query — resolves to `{ data, errors }` |
+| `setAuth(token)` / `clearAuth()` | Override the token for this client |
 
 ### Usage from JavaScript/TypeScript
 
@@ -782,53 +819,70 @@ const client = new WasmSupabaseClient(
 );
 
 // ── Query (CRUD) ───────────────────────────────────────────
-const rows = await client.from_select('cities', '*');
+const rows = await client.fromSelect('cities', '*');
 console.log('Cities:', rows);
 
-await client.from_insert('cities', { name: 'Tokyo', country_id: 1 });
-await client.from_update('cities', { name: 'New Tokyo' }, 'id', '1');
-await client.from_delete('cities', 'id', '1');
+await client.fromInsert('cities', { name: 'Tokyo', country_id: 1 });
+await client.fromUpdate('cities', { name: 'New Tokyo' }, 'id', '1');
+await client.fromDelete('cities', 'id', '1');
 
 // ── Auth ───────────────────────────────────────────────────
 const auth = client.auth();
 
 // Sign in (email/password or anonymous)
-const session = await auth.sign_in_with_password('user@example.com', 'password');
+const session = await auth.signInWithPassword('user@example.com', 'password');
 console.log('Access token:', session.access_token);
 
-const anonSession = await auth.sign_in_anonymous();
+const anonSession = await auth.signInAnonymously();
 
 // Session management
-const current = await auth.get_session();   // JSON or null
-await auth.refresh_session();
+const current = await auth.getSession();   // Session or null
+await auth.refreshSession();
+// Restore saved tokens (validated with GoTrue, like supabase-js setSession)
+await auth.setSession({
+  access_token: saved.access_token,
+  refresh_token: saved.refresh_token,
+});
 
 // User info
-const user = await auth.get_user(session.access_token);
+const user = await auth.getUser();          // the current session's user
 console.log('User ID:', user.id);
 
 // OAuth
-const githubUrl = auth.get_oauth_url('github');
+const githubUrl = await auth.getOAuthUrl('github');
 // → redirect the user to githubUrl
 
 // Password reset & sign-out
-await auth.reset_password_for_email('user@example.com');
-await auth.sign_out();
+await auth.resetPasswordForEmail('user@example.com');
+await auth.signOut();
 
 // ── Realtime ───────────────────────────────────────────────
 const realtime = client.realtime();
 await realtime.connect();
-console.log('Connected:', realtime.is_connected());
+console.log('Connected:', realtime.isConnected());
 await realtime.disconnect();
 
 // ── Storage ────────────────────────────────────────────────
 const storage = client.storage();
-const buckets = await storage.list_buckets();
-const bucket = await storage.get_bucket('photos');
+const buckets = await storage.listBuckets();
+const avatars = storage.from('avatars');
+await avatars.upload('me.png', pngBytes, { contentType: 'image/png', upsert: true });
+const url = await avatars.createSignedUrl('me.png', 60);
 
 // ── Edge Functions ─────────────────────────────────────────
 const functions = client.functions();
-const result = await functions.invoke('hello', { name: 'World' });
+const result = await functions.invoke('hello', { body: { name: 'World' } });
 console.log('Function result:', result);
+
+// ── GraphQL ────────────────────────────────────────────────
+const { data, errors } = await client.graphql().execute('query { __typename }', null);
+
+// ── Errors ─────────────────────────────────────────────────
+try {
+  await auth.signInWithPassword('user@example.com', 'wrong');
+} catch (err) {
+  console.log(err.name, err.status, err.code); // "AuthApiError" 400 "invalid_credentials"
+}
 ```
 
 > **Note:** The WASM bindings (`supabase-client-wasm`) are a thin JS-friendly wrapper that exposes a subset of the full Rust SDK through `wasm_bindgen`. If you're building a Rust application targeting WASM, you can use the full SDK directly (see below) and get access to all features, filters, modifiers, and typed queries — not just the simplified JS API.

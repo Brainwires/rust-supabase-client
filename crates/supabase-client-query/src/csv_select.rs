@@ -55,6 +55,14 @@ impl CsvSelectBuilder {
 
                 // Override Accept to text/csv
                 headers.insert("Accept", HeaderValue::from_static("text/csv"));
+                // explain(): ask for the plan of the text/csv response instead
+                if let Some(ref opts) = self.parts.explain {
+                    headers.insert(
+                        "Accept",
+                        crate::postgrest::build_explain_accept(opts, "text/csv")
+                            .map_err(SupabaseError::QueryBuilder)?,
+                    );
+                }
 
                 // Standard auth headers
                 use crate::postgrest_execute::{apply_auth_headers, header_value};

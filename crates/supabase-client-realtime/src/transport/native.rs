@@ -129,33 +129,42 @@ pub(crate) async fn send_close(sink: &mut WsSink) -> Result<(), RealtimeError> {
     Ok(())
 }
 
+/// Close a sink from a synchronous context (the client's `Drop`).
+///
+/// Sends the close frame on a detached task when a tokio runtime is
+/// available; otherwise the sink is just dropped, which closes the TCP
+/// stream once the read half (owned by the aborted reader task) is gone too.
+pub(crate) fn close_detached(mut sink: WsSink) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let _ = sink.send(Message::Close(None)).await;
+        });
+    }
+}
+
 /// Receive the next message from the WebSocket stream.
 ///
 /// Returns `None` when the stream ends.
-/// Pong, binary and raw frames are skipped: they are not end of stream.
+/// Ping, pong, binary and raw frames are skipped: they are not end of
+/// stream, and tungstenite answers pings itself while the stream is read.
 pub(crate) async fn recv_message(read: &mut WsRead) -> Option<Result<WsMessage, RealtimeError>> {
     loop {
         return match read.next().await? {
             Ok(Message::Text(text)) => Some(Ok(WsMessage::Text(text.to_string()))),
             Ok(Message::Close(_)) => Some(Ok(WsMessage::Close)),
-            Ok(Message::Ping(data)) => Some(Ok(WsMessage::Ping(data.to_vec()))),
-            Ok(Message::Pong(_)) | Ok(Message::Binary(_)) | Ok(Message::Frame(_)) => continue,
+            Ok(Message::Ping(_))
+            | Ok(Message::Pong(_))
+            | Ok(Message::Binary(_))
+            | Ok(Message::Frame(_)) => continue,
             Err(e) => Some(Err(RealtimeError::WebSocket(e))),
         };
     }
-}
-
-/// Send a pong response.
-pub(crate) async fn send_pong(sink: &mut WsSink, data: Vec<u8>) -> Result<(), RealtimeError> {
-    sink.send(Message::Pong(data.into())).await?;
-    Ok(())
 }
 
 /// Platform-neutral WebSocket message type.
 pub(crate) enum WsMessage {
     Text(String),
     Close,
-    Ping(Vec<u8>),
 }
 
 #[cfg(all(test, feature = "rustls"))]

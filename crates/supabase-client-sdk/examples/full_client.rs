@@ -87,7 +87,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     println!("Session token: {}...", &session.access_token[..20]);
 
-    let claims = AuthClient::get_claims(&session.access_token)?;
+    let claims = auth.get_claims(Some(&session.access_token)).await?.claims;
     println!("JWT role: {}", claims["role"]);
 
     auth.sign_out_current().await?;

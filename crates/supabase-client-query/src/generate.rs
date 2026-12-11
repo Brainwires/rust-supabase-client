@@ -14,9 +14,10 @@ impl SqlParts {
             validate_identifier(s, "Schema override")?;
         }
         self.check_mutation_modifiers()?;
+        self.check_no_referenced_modifiers()?;
 
         match self.operation {
-            SqlOperation::Select => self.build_select(),
+            SqlOperation::Select => self.build_select_from(&self.qualified_table()),
             SqlOperation::Insert => self.build_insert(),
             SqlOperation::Update => self.build_update(),
             SqlOperation::Delete => self.build_delete(),
@@ -42,9 +43,26 @@ impl SqlParts {
         Ok(())
     }
 
-    fn build_select(&self) -> Result<String, SupabaseError> {
-        let table = self.qualified_table();
+    /// Build `SELECT ... FROM <function call>` for an RPC call with filters
+    /// and modifiers. `call` is the already-validated, quoted function call.
+    pub(crate) fn build_function_select(&self, call: &str) -> Result<String, SupabaseError> {
+        self.check_valid()?;
+        self.check_no_referenced_modifiers()?;
+        self.build_select_from(call)
+    }
 
+    /// Modifiers on referenced (embedded) tables only exist in PostgREST.
+    fn check_no_referenced_modifiers(&self) -> Result<(), SupabaseError> {
+        if self.has_referenced_modifiers() {
+            return Err(SupabaseError::query_builder(
+                "order/limit/range on a referenced table are only supported with the REST \
+                 (PostgREST) backend",
+            ));
+        }
+        Ok(())
+    }
+
+    fn build_select_from(&self, table: &str) -> Result<String, SupabaseError> {
         let mut sql = if self.head {
             // Head mode: count only, no rows
             let mut s = format!("SELECT count(*) FROM {}", table);
@@ -73,44 +91,61 @@ impl SqlParts {
         if self.many_rows.is_empty() && self.set_clauses.is_empty() {
             return Err(SupabaseError::query_builder("No values to insert"));
         }
+        let (_, mut sql) = self.build_insert_values()?;
+        self.append_returning(&mut sql)?;
+        Ok(sql)
+    }
 
+    /// `INSERT INTO table (cols) VALUES (...), (...)` for INSERT and UPSERT.
+    ///
+    /// The column list is the union of the keys of every row (first-seen
+    /// order). A column missing from a row is `NULL`, or `DEFAULT` when
+    /// `default_to_null` is false. Returns the columns and the SQL.
+    fn build_insert_values(&self) -> Result<(Vec<&str>, String), SupabaseError> {
         let rows = if self.many_rows.is_empty() {
             vec![&self.set_clauses]
         } else {
             self.many_rows.iter().collect()
         };
 
-        // Use columns from the first row
-        let columns: Vec<&str> = rows[0].iter().map(|(c, _)| c.as_str()).collect();
+        let columns = self.insert_columns();
         for col in &columns {
             validate_column_name(col)?;
         }
 
         let col_list = columns
             .iter()
-            .map(|c| format!("\"{}\"", c))
+            .map(|c| quote_ident(c))
             .collect::<Vec<_>>()
             .join(", ");
 
+        let missing = if self.default_to_null {
+            "NULL"
+        } else {
+            "DEFAULT"
+        };
         let value_groups: Vec<String> = rows
             .iter()
             .map(|row| {
-                let placeholders: Vec<String> =
-                    row.iter().map(|(_, idx)| format!("${}", idx)).collect();
-                format!("({})", placeholders.join(", "))
+                let values: Vec<String> = columns
+                    .iter()
+                    .map(|col| match row.iter().find(|(c, _)| c == col) {
+                        Some((_, idx)) => format!("${}", idx),
+                        None => missing.to_string(),
+                    })
+                    .collect();
+                format!("({})", values.join(", "))
             })
             .collect();
 
         let table = self.qualified_table();
-        let mut sql = format!(
+        let sql = format!(
             "INSERT INTO {} ({}) VALUES {}",
             table,
             col_list,
             value_groups.join(", ")
         );
-
-        self.append_returning(&mut sql)?;
-        Ok(sql)
+        Ok((columns, sql))
     }
 
     fn build_update(&self) -> Result<String, SupabaseError> {
@@ -148,39 +183,8 @@ impl SqlParts {
             return Err(SupabaseError::query_builder("No values to upsert"));
         }
 
-        let rows = if self.many_rows.is_empty() {
-            vec![&self.set_clauses]
-        } else {
-            self.many_rows.iter().collect()
-        };
-
-        let columns: Vec<&str> = rows[0].iter().map(|(c, _)| c.as_str()).collect();
-        for col in &columns {
-            validate_column_name(col)?;
-        }
-
-        let col_list = columns
-            .iter()
-            .map(|c| format!("\"{}\"", c))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        let value_groups: Vec<String> = rows
-            .iter()
-            .map(|row| {
-                let placeholders: Vec<String> =
-                    row.iter().map(|(_, idx)| format!("${}", idx)).collect();
-                format!("({})", placeholders.join(", "))
-            })
-            .collect();
-
-        let table = self.qualified_table();
-        let mut sql = format!(
-            "INSERT INTO {} ({}) VALUES {}",
-            table,
-            col_list,
-            value_groups.join(", ")
-        );
+        let (columns, mut sql) = self.build_insert_values()?;
+        let has_target = self.conflict_constraint.is_some() || !self.conflict_columns.is_empty();
 
         // ON CONFLICT clause
         if let Some(ref constraint) = self.conflict_constraint {
@@ -200,8 +204,7 @@ impl SqlParts {
                 .collect::<Result<Vec<_>, SupabaseError>>()?;
             sql.push_str(&format!(" ON CONFLICT ({})", conflict_cols.join(", ")));
         } else {
-            // Default: use primary key columns if we have them, otherwise just use all columns
-            // The caller should set conflict_columns
+            // No conflict target: only valid with DO NOTHING (checked below).
             sql.push_str(" ON CONFLICT");
         }
 
@@ -218,6 +221,13 @@ impl SqlParts {
 
             if update_cols.is_empty() {
                 sql.push_str(" DO NOTHING");
+            } else if !has_target {
+                // `ON CONFLICT DO UPDATE` requires a conflict target.
+                return Err(SupabaseError::query_builder(
+                    "Upsert with the direct-SQL backend needs a conflict target: call \
+                     on_conflict(&[...]) or on_conflict_constraint(...), mark a \
+                     #[primary_key] on a typed table, or use ignore_duplicates()",
+                ));
             } else {
                 sql.push_str(&format!(" DO UPDATE SET {}", update_cols.join(", ")));
             }
@@ -294,6 +304,15 @@ impl SqlParts {
                 if opts.verbose {
                     options.push("VERBOSE".to_string());
                 }
+                if opts.settings {
+                    options.push("SETTINGS".to_string());
+                }
+                if opts.buffers {
+                    options.push("BUFFERS".to_string());
+                }
+                if opts.wal {
+                    options.push("WAL".to_string());
+                }
                 options.push(format!("FORMAT {}", opts.format.as_sql()));
                 Ok(format!("EXPLAIN ({}) {}", options.join(", "), sql))
             }
@@ -309,7 +328,7 @@ impl SqlParts {
 /// without embedded quotes (what the query builders produce). Expressions,
 /// aliases, casts and PostgREST embedded resources are rejected: they would
 /// be pasted into the SQL verbatim.
-fn render_column_list(list: Option<&str>, kind: &str) -> Result<String, SupabaseError> {
+pub(crate) fn render_column_list(list: Option<&str>, kind: &str) -> Result<String, SupabaseError> {
     let list = match list.map(str::trim) {
         None | Some("") | Some("*") => return Ok("*".to_string()),
         Some(l) => l,
@@ -441,7 +460,29 @@ fn build_filter_sql(condition: &FilterCondition) -> Result<String, SupabaseError
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(format!("({})", parts.join(" AND ")))
         }
-        FilterCondition::Raw(sql) => Ok(sql.clone()),
+        FilterCondition::PatternList {
+            column,
+            operator,
+            quantifier,
+            param_index,
+        } => {
+            validate_column_name(column)?;
+            Ok(format!(
+                "\"{}\" {} {} (${})",
+                column,
+                operator.as_sql(),
+                quantifier.as_sql(),
+                param_index
+            ))
+        }
+        FilterCondition::Postgrest { sql, .. } => build_filter_sql(sql),
+        FilterCondition::OrRaw { .. } => Err(SupabaseError::query_builder(
+            "or_raw()/or_raw_referenced() take PostgREST syntax and are only supported with \
+             the REST (PostgREST) backend; use or_filter() instead",
+        )),
+        // Parenthesised so a raw `a OR b` cannot escape the AND with the
+        // other filters.
+        FilterCondition::Raw(sql) => Ok(format!("({})", sql)),
         FilterCondition::Invalid(msg) => Err(SupabaseError::query_builder(msg.clone())),
         FilterCondition::Match { conditions } => {
             let parts: Vec<String> = conditions
@@ -782,7 +823,25 @@ mod tests {
         let sql = parts.build_sql().unwrap();
         assert_eq!(
             sql,
-            "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM \"public\".\"cities\""
+            "EXPLAIN (FORMAT JSON) SELECT * FROM \"public\".\"cities\""
+        );
+    }
+
+    #[test]
+    fn test_explain_all_options() {
+        let mut parts = SqlParts::new(SqlOperation::Select, "public", "cities");
+        parts.explain = Some(ExplainOptions {
+            analyze: true,
+            verbose: true,
+            settings: true,
+            buffers: true,
+            wal: true,
+            format: ExplainFormat::Yaml,
+        });
+        let sql = parts.build_sql().unwrap();
+        assert_eq!(
+            sql,
+            "EXPLAIN (ANALYZE, VERBOSE, SETTINGS, BUFFERS, WAL, FORMAT YAML) SELECT * FROM \"public\".\"cities\""
         );
     }
 
@@ -793,6 +852,7 @@ mod tests {
             analyze: true,
             verbose: true,
             format: ExplainFormat::Text,
+            ..Default::default()
         });
         let sql = parts.build_sql().unwrap();
         assert_eq!(
@@ -808,6 +868,7 @@ mod tests {
             analyze: false,
             verbose: false,
             format: ExplainFormat::Json,
+            ..Default::default()
         });
         let sql = parts.build_sql().unwrap();
         assert_eq!(
@@ -874,6 +935,7 @@ mod tests {
             let base = {
                 let mut p = SqlParts::new(op, "public", "cities");
                 p.set_clauses = vec![("id".to_string(), 1)];
+                p.conflict_columns = vec!["id".to_string()];
                 p
             };
             assert!(base.build_sql().is_ok(), "{op:?}");
@@ -894,5 +956,107 @@ mod tests {
             });
             assert!(p.build_sql().is_err(), "{op:?} + order");
         }
+    }
+
+    #[test]
+    fn test_raw_sql_filter_is_parenthesised() {
+        let mut parts = SqlParts::new(SqlOperation::Delete, "public", "t");
+        parts.filters.push(FilterCondition::Comparison {
+            column: "owner".into(),
+            operator: FilterOperator::Eq,
+            param_index: 1,
+        });
+        parts
+            .filters
+            .push(FilterCondition::Raw("a = 1 OR b = 2".into()));
+        let sql = parts.build_sql().unwrap();
+        assert_eq!(
+            sql,
+            "DELETE FROM \"public\".\"t\" WHERE \"owner\" = $1 AND (a = 1 OR b = 2)"
+        );
+    }
+
+    #[test]
+    fn test_insert_many_union_columns_null_or_default() {
+        let mut parts = SqlParts::new(SqlOperation::Insert, "public", "t");
+        parts.many_rows = vec![
+            vec![("a".into(), 1), ("b".into(), 2)],
+            vec![("a".into(), 3), ("c".into(), 4)],
+        ];
+        assert_eq!(
+            parts.build_sql().unwrap(),
+            "INSERT INTO \"public\".\"t\" (\"a\", \"b\", \"c\") VALUES ($1, $2, NULL), ($3, NULL, $4)"
+        );
+        parts.default_to_null = false;
+        assert_eq!(
+            parts.build_sql().unwrap(),
+            "INSERT INTO \"public\".\"t\" (\"a\", \"b\", \"c\") VALUES ($1, $2, DEFAULT), ($3, DEFAULT, $4)"
+        );
+    }
+
+    #[test]
+    fn test_upsert_without_conflict_target_is_an_error() {
+        let mut parts = SqlParts::new(SqlOperation::Upsert, "public", "t");
+        parts.set_clauses = vec![("a".into(), 1)];
+        let err = parts.build_sql().unwrap_err().to_string();
+        assert!(err.contains("conflict target"), "{err}");
+        parts.ignore_duplicates = true;
+        assert!(parts
+            .build_sql()
+            .unwrap()
+            .ends_with("ON CONFLICT DO NOTHING"));
+    }
+
+    #[test]
+    fn test_new_filter_variants_sql() {
+        let mut parts = SqlParts::new(SqlOperation::Select, "public", "t");
+        parts.filters.push(FilterCondition::PatternList {
+            column: "name".into(),
+            operator: PatternOperator::ILike,
+            quantifier: PatternQuantifier::Any,
+            param_index: 1,
+        });
+        parts.filters.push(FilterCondition::Comparison {
+            column: "x".into(),
+            operator: FilterOperator::IsDistinct,
+            param_index: 2,
+        });
+        parts.filters.push(FilterCondition::Postgrest {
+            column: "y".into(),
+            operator: "eq".into(),
+            value: "1".into(),
+            sql: Box::new(FilterCondition::Comparison {
+                column: "y".into(),
+                operator: FilterOperator::Eq,
+                param_index: 3,
+            }),
+        });
+        assert_eq!(
+            parts.build_sql().unwrap(),
+            "SELECT * FROM \"public\".\"t\" WHERE \"name\" ILIKE ANY ($1) AND \"x\" IS DISTINCT FROM $2 AND \"y\" = $3"
+        );
+    }
+
+    #[test]
+    fn test_rest_only_constructs_are_errors() {
+        let mut parts = SqlParts::new(SqlOperation::Select, "public", "t");
+        parts.filters.push(FilterCondition::OrRaw {
+            filters: "a.eq.1".into(),
+            referenced_table: None,
+        });
+        assert!(parts.build_sql().is_err());
+
+        let mut parts = SqlParts::new(SqlOperation::Select, "public", "t");
+        parts.referenced_limits.push(("c".into(), 1));
+        assert!(parts.build_sql().is_err());
+
+        let mut parts = SqlParts::new(SqlOperation::Select, "public", "t");
+        parts.filters.push(FilterCondition::Postgrest {
+            column: "y".into(),
+            operator: "match".into(),
+            value: "^a".into(),
+            sql: Box::new(FilterCondition::Invalid("no".into())),
+        });
+        assert!(parts.build_sql().is_err());
     }
 }

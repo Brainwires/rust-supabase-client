@@ -21,7 +21,6 @@ license = "MIT OR Apache-2.0"
 # resolution) needs 1.89. CI checks the libraries with this toolchain.
 rust-version = "1.89"
 repository = "https://github.com/Brainwires/rust-supabase-client"
-homepage = "https://github.com/Brainwires/rust-supabase-client"
 authors = ["Brainwires"]
 
 [workspace.dependencies]
@@ -94,3 +93,12 @@ proc-macro2 = "1"
 
 # Testing
 wiremock = "0.6"
+
+# Size-optimized profile for the wasm bindings:
+# `cargo build -p supabase-client-wasm --target wasm32-unknown-unknown --profile wasm-release`
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

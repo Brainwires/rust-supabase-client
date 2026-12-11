@@ -5,18 +5,39 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 description = "WASM/TypeScript bindings for supabase-client-sdk"
 readme = "README.md"
 keywords = ["supabase", "wasm", "typescript", "webassembly", "javascript"]
 categories = ["wasm", "web-programming"]
 
+[package.metadata.docs.rs]
+all-features = true
+targets = ["wasm32-unknown-unknown"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["auth", "realtime", "storage", "functions", "graphql", "query"]
+## GoTrue auth client (`client.auth()`).
+auth = ["supabase-client-sdk/auth"]
+## Realtime WebSocket client (`client.realtime()`).
+realtime = ["supabase-client-sdk/realtime"]
+## Storage client (`client.storage()`).
+storage = ["supabase-client-sdk/storage"]
+## Edge Functions client (`client.functions()`).
+functions = ["supabase-client-sdk/functions"]
+## GraphQL client (`client.graphql()`).
+graphql = ["supabase-client-sdk/graphql"]
+## PostgREST query methods (`fromSelect`, `fromInsert`, ...).
+query = ["supabase-client-sdk/query"]
+
 [dependencies]
-supabase-client-sdk = { workspace = true, features = ["full"] }
+# Default features off: each service is pulled in by the feature of the same
+# name above, so bundles can leave out what they do not use.
+supabase-client-sdk = { workspace = true }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 js-sys.workspace = true

@@ -37,6 +37,20 @@ pub enum RealtimeError {
     #[error("Subscribe timed out after {0:?}")]
     SubscribeTimeout(Duration),
 
+    /// Writing a message to the WebSocket (or the HTTP broadcast fallback)
+    /// took longer than `RealtimeConfig::send_timeout`.
+    #[error("Send timed out after {0:?}")]
+    SendTimeout(Duration),
+
+    /// A broadcast sent with `broadcast_ack(true)` was not acknowledged by
+    /// the server within the channel's timeout.
+    #[error("Broadcast not acknowledged within {0:?}")]
+    AckTimeout(Duration),
+
+    /// The HTTP broadcast fallback failed at the transport level.
+    #[error("HTTP error: {0}")]
+    Http(#[from] reqwest::Error),
+
     #[error("Connection closed")]
     ConnectionClosed,
 

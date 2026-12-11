@@ -15,6 +15,8 @@
 //! - `direct-sql` — Execute queries directly against PostgreSQL via sqlx
 //!   instead of going through PostgREST.
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 pub mod backend;
 pub mod builder;
 pub mod csv_select;
@@ -45,7 +47,7 @@ pub use filter::{FilterCollector, Filterable};
 pub use geojson_select::GeoJsonSelectBuilder;
 pub use insert::InsertBuilder;
 pub use modifier::Modifiable;
-pub use rpc::{RpcBuilder, TypedRpcBuilder};
+pub use rpc::{RpcBuilder, RpcMethod, TypedRpcBuilder};
 pub use select::SelectBuilder;
 pub use sql::*;
 pub use table::Table;
@@ -76,6 +78,17 @@ pub trait SupabaseClientQueryExt {
         function: &str,
         args: JsonValue,
     ) -> Result<RpcBuilder, supabase_client_core::SupabaseError>;
+
+    /// Call a stored procedure/function with `GET`, sending the arguments as
+    /// query parameters (for `STABLE` / `IMMUTABLE` functions). Same as
+    /// `rpc(function, args)?.get()`.
+    fn rpc_get(
+        &self,
+        function: &str,
+        args: JsonValue,
+    ) -> Result<RpcBuilder, supabase_client_core::SupabaseError> {
+        self.rpc(function, args).map(RpcBuilder::get)
+    }
 
     /// Call a stored procedure/function with typed return.
     fn rpc_typed<T>(

@@ -1,6 +1,30 @@
 use serde::{Deserialize, Serialize};
 
-use crate::error::GraphqlApiError;
+use crate::error::{GraphqlApiError, GraphqlError};
+
+/// Encode a value for a pg_graphql `JSON` scalar (a `json` or `jsonb` column).
+///
+/// pg_graphql's `JSON` scalar is a *string* holding serialized JSON, both in
+/// responses and in inputs. Use this for `json`/`jsonb` columns in
+/// [`MutationBuilder::objects`](crate::MutationBuilder::objects) and
+/// [`MutationBuilder::set`](crate::MutationBuilder::set):
+///
+/// ```
+/// use serde_json::json;
+/// use supabase_client_graphql::json_scalar;
+///
+/// let row = json!({
+///     "title": "Hello",
+///     "config": json_scalar(&json!({"palette": "dark-mode"})).unwrap(),
+/// });
+/// assert_eq!(row["config"], "{\"palette\":\"dark-mode\"}");
+/// ```
+///
+/// Enum columns need no helper: values are sent as GraphQL variables, where
+/// enum values are plain JSON strings.
+pub fn json_scalar<T: Serialize + ?Sized>(value: &T) -> Result<serde_json::Value, GraphqlError> {
+    Ok(serde_json::Value::String(serde_json::to_string(value)?))
+}
 
 /// Raw GraphQL response envelope.
 ///
@@ -55,6 +79,16 @@ pub struct MutationResult<T> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn json_scalar_serializes_to_string() {
+        assert_eq!(
+            json_scalar(&json!({"a": [1, 2]})).unwrap(),
+            json!("{\"a\":[1,2]}")
+        );
+        assert_eq!(json_scalar(&json!("x")).unwrap(), json!("\"x\""));
+        assert_eq!(json_scalar(&json!(null)).unwrap(), json!("null"));
+    }
 
     #[test]
     fn deserialize_connection() {

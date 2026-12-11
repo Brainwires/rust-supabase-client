@@ -92,7 +92,11 @@ impl SupabaseClient {
     pub fn from_pool(pool: PgPool, config: SupabaseConfig) -> Self {
         Self {
             config: Arc::new(config),
-            http: reqwest::Client::new(),
+            // Like `reqwest::Client::new()`, panics only if the TLS backend
+            // cannot be initialized.
+            http: crate::http::client_builder()
+                .build()
+                .expect("failed to build the HTTP client"),
             access_token: AccessToken::new(),
             pool: Some(Arc::new(pool)),
         }
@@ -212,18 +216,10 @@ fn check_privileged_key(config: &SupabaseConfig, is_wasm: bool) -> SupabaseResul
     Ok(())
 }
 
-/// Time allowed to establish a TCP connection. Native targets only: reqwest's
-/// wasm backend has no connect timeout. No total request timeout is set, since
-/// long-running requests (edge functions, large transfers) are legitimate.
-#[cfg(not(target_arch = "wasm32"))]
-const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Build the shared HTTP client with the crate's default settings.
+/// Build the shared HTTP client with the crate's default settings (see
+/// [`crate::http::client_builder`]).
 fn build_http_client() -> SupabaseResult<reqwest::Client> {
-    let builder = reqwest::Client::builder();
-    #[cfg(not(target_arch = "wasm32"))]
-    let builder = builder.connect_timeout(CONNECT_TIMEOUT);
-    builder
+    crate::http::client_builder()
         .build()
         .map_err(|err| SupabaseError::Http(err.to_string()))
 }

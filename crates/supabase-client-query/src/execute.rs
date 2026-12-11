@@ -177,7 +177,7 @@ async fn count_matching_rows(
 }
 
 /// Build a response applying single/maybe_single/count semantics.
-fn build_response<T>(data: Vec<T>, parts: &SqlParts) -> SupabaseResponse<T> {
+pub(crate) fn build_response<T>(data: Vec<T>, parts: &SqlParts) -> SupabaseResponse<T> {
     let status = match parts.operation {
         crate::sql::SqlOperation::Insert | crate::sql::SqlOperation::Upsert => StatusCode::Created,
         _ => StatusCode::Ok,

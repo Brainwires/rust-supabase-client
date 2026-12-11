@@ -9,11 +9,12 @@ Realtime WebSocket client for supabase-client.
 - **`SupabaseClientRealtimeExt`** extension trait — adds `.realtime()` to `SupabaseClient`
 - **`RealtimeClient`** — Phoenix Channels v1.0.0 protocol over WebSocket
 - **Postgres Changes**: listen for INSERT, UPDATE, DELETE events with table/column filters
-- **Broadcast**: send/receive ephemeral messages between clients
+- **Broadcast**: send/receive ephemeral messages between clients (`"*"` wildcard bindings, optional server acknowledgement, HTTP fallback while the channel is not joined)
 - **Presence**: track and sync online user state with join/leave callbacks
 - `set_auth()` to update token on existing connections
 - Custom headers for WebSocket handshake via `RealtimeConfig`
-- Automatic heartbeat and auto-reconnect with configurable backoff
+- Automatic heartbeat and auto-reconnect with configurable backoff (forever by default, `ReconnectConfig::max_attempts` to cap); channels rejoin by themselves after `phx_error` or a join timeout
+- `system` message callbacks (`on_system`); a dropped client closes its socket and stops its tasks
 - Works on both native (tokio-tungstenite) and WASM (web-sys WebSocket) targets
 
 ## Usage

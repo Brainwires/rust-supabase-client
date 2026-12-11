@@ -57,12 +57,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── Session management ──
     println!("\n=== Session state ===");
-    let stored = auth.get_session().await;
-    println!("  Session stored: {}", stored.is_some(),);
+    let stored = auth.get_session().await?;
+    println!("  Session stored: {}", stored.is_some());
 
     // ── JWT claims extraction ──
     println!("\n=== JWT claims ===");
-    let claims = AuthClient::get_claims(&session.access_token)?;
+    let claims = auth.get_claims(Some(&session.access_token)).await?.claims;
     println!(
         "  Role: {}",
         claims.get("role").unwrap_or(&serde_json::Value::Null)

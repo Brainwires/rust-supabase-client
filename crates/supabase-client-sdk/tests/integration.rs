@@ -446,7 +446,7 @@ mod dynamic {
         let resp = client
             .from("cities")
             .select("*")
-            .not(|f| f.eq("is_capital", true))
+            .not_filter(|f| f.eq("is_capital", true))
             .execute()
             .await;
         let rows = resp.into_result().unwrap();

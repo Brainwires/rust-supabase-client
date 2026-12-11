@@ -62,6 +62,7 @@ mod unit {
                 },
                 presence: PresenceConfig {
                     key: "user-1".to_string(),
+                    enabled: true,
                 },
                 postgres_changes: vec![
                     PostgresChangesFilter::new("public", "messages")
@@ -78,6 +79,7 @@ mod unit {
         assert_eq!(json_val["config"]["broadcast"]["self"], true);
         assert_eq!(json_val["config"]["broadcast"]["ack"], false);
         assert_eq!(json_val["config"]["presence"]["key"], "user-1");
+        assert_eq!(json_val["config"]["presence"]["enabled"], true);
         assert_eq!(
             json_val["config"]["postgres_changes"]
                 .as_array()

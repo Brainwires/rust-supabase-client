@@ -8,7 +8,7 @@ use url::Url;
 
 use crate::client::StorageClient;
 use crate::error::StorageError;
-use crate::path::{bucket_segment, object_segments};
+use crate::path::{bucket_segment, normalize_object_path, object_segments};
 use crate::types::*;
 
 /// File operations API scoped to a specific bucket.
@@ -16,8 +16,10 @@ use crate::types::*;
 /// Created via `StorageClient::from("bucket_name")`.
 ///
 /// Object paths are split on `/` and each segment is percent-encoded, so
-/// names may contain spaces, `?`, `#` or `%`. Paths with empty, `.` or `..`
-/// segments are rejected with [`StorageError::InvalidPath`].
+/// names may contain spaces, `?`, `#` or `%`. Leading, trailing and repeated
+/// slashes are ignored (`"/a//b/"` is `a/b`, as in storage-js). Paths with
+/// `.` or `..` segments, or with no segments at all, are rejected with
+/// [`StorageError::InvalidPath`].
 ///
 /// # Example
 /// ```ignore
@@ -46,7 +48,7 @@ impl StorageBucketApi {
     }
 
     /// URL for `<prefix...>/<bucket>/<path...>`, validating bucket and path.
-    fn object_url(&self, prefix: &[&str], path: &str) -> Result<Url, StorageError> {
+    pub(crate) fn object_url(&self, prefix: &[&str], path: &str) -> Result<Url, StorageError> {
         let bucket = bucket_segment(&self.bucket_id)?;
         let mut segments: Vec<&str> = prefix.to_vec();
         segments.push(bucket);
@@ -62,9 +64,10 @@ impl StorageBucketApi {
         Ok(self.client.endpoint(&segments))
     }
 
-    /// Public-URL builder: like `object_url` but infallible. `.`/`..` and
-    /// empty segments are dropped by `PathSegmentsMut::push`, so the result
-    /// always stays under `<prefix>/<bucket>/`.
+    /// Public-URL builder for the infallible `get_public_url*` methods: like
+    /// `object_url` but `.`/`..` and empty segments are dropped by
+    /// `PathSegmentsMut::push`, so the result always stays under
+    /// `<prefix>/<bucket>/`. The `try_*` methods use `object_url` instead.
     fn public_url(&self, prefix: &[&str], path: &str) -> Url {
         let mut segments: Vec<&str> = prefix.to_vec();
         segments.push(&self.bucket_id);
@@ -72,12 +75,12 @@ impl StorageBucketApi {
         self.client.endpoint(&segments)
     }
 
-    fn apply_file_options(
+    pub(crate) fn apply_file_options(
         mut req: reqwest::RequestBuilder,
         opts: &FileOptions,
     ) -> Result<reqwest::RequestBuilder, StorageError> {
         if let Some(cache) = &opts.cache_control {
-            req = req.header("cache-control", header_value(cache)?);
+            req = req.header("cache-control", header_value(&cache_control_header(cache))?);
         }
         if let Some(upsert) = opts.upsert {
             req = req.header("x-upsert", if upsert { "true" } else { "false" });
@@ -85,7 +88,15 @@ impl StorageBucketApi {
         if let Some(metadata) = &opts.metadata {
             req = req.header("x-metadata", encode_metadata(metadata)?);
         }
+        if let Some(encoding) = &opts.content_encoding {
+            req = req.header("content-encoding", header_value(encoding)?);
+        }
         Ok(req)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn client(&self) -> &StorageClient {
+        &self.client
     }
 
     /// Upload a file to the bucket.
@@ -189,16 +200,61 @@ impl StorageBucketApi {
         self.client.handle_response(resp).await
     }
 
+    /// List objects with cursor pagination and optional folder grouping.
+    ///
+    /// Mirrors `supabase.storage.from('bucket').listV2(options)`
+    /// (`POST /object/list-v2/<bucket>`). Pass the returned
+    /// [`next_cursor`](SearchV2Result::next_cursor) as
+    /// [`SearchV2Options::cursor`] to fetch the next page while
+    /// [`has_next`](SearchV2Result::has_next) is `true`. With
+    /// [`with_delimiter(true)`](SearchV2Options::with_delimiter), keys are
+    /// grouped by `/` into [`folders`](SearchV2Result::folders).
+    pub async fn list_v2(
+        &self,
+        options: Option<SearchV2Options>,
+    ) -> Result<SearchV2Result, StorageError> {
+        let url = self.bucket_url(&["object", "list-v2"])?;
+        let body = options.unwrap_or_default();
+        let resp = self
+            .client
+            .request(Method::POST, url)
+            .json(&body)
+            .send()
+            .await?;
+        self.client.handle_response(resp).await
+    }
+
     /// Move a file within the bucket.
     ///
-    /// Mirrors `supabase.storage.from('bucket').move(from, to)`.
+    /// Mirrors `supabase.storage.from('bucket').move(from, to)`. Both keys
+    /// are normalized and validated like every other object path.
     pub async fn move_file(&self, from: &str, to: &str) -> Result<(), StorageError> {
+        self.move_with_options(from, to, &MoveOptions::default())
+            .await
+    }
+
+    /// Move a file, optionally into another bucket or from a specific
+    /// version of a versioned object.
+    ///
+    /// Mirrors `supabase.storage.from('bucket').move(from, to, { destinationBucket, sourceVersionId })`.
+    pub async fn move_with_options(
+        &self,
+        from: &str,
+        to: &str,
+        options: &MoveOptions,
+    ) -> Result<(), StorageError> {
         let url = self.client.endpoint(&["object", "move"]);
-        let body = json!({
-            "bucketId": self.bucket_id,
-            "sourceKey": from,
-            "destinationKey": to,
+        let mut body = json!({
+            "bucketId": bucket_segment(&self.bucket_id)?,
+            "sourceKey": normalize_object_path(from)?,
+            "destinationKey": normalize_object_path(to)?,
         });
+        if let Some(bucket) = &options.destination_bucket {
+            body["destinationBucket"] = json!(bucket_segment(bucket)?);
+        }
+        if let Some(v) = &options.source_version_id {
+            body["sourceVersionId"] = json!(v);
+        }
 
         let resp = self
             .client
@@ -211,14 +267,47 @@ impl StorageBucketApi {
 
     /// Copy a file within the bucket.
     ///
-    /// Returns the key of the new file.
+    /// Returns the key of the new file. Both keys are normalized and
+    /// validated like every other object path.
     pub async fn copy(&self, from: &str, to: &str) -> Result<String, StorageError> {
+        self.copy_with_options(from, to, &CopyOptions::default())
+            .await
+    }
+
+    /// Copy a file, optionally into another bucket, from a specific version,
+    /// or with new metadata instead of the source's.
+    ///
+    /// Returns the key of the new file (the server's `Key`,
+    /// `<bucket>/<path>`, falling back to the normalized destination path).
+    ///
+    /// Mirrors `supabase.storage.from('bucket').copy(from, to, { destinationBucket, sourceVersionId, copyMetadata, metadata })`.
+    pub async fn copy_with_options(
+        &self,
+        from: &str,
+        to: &str,
+        options: &CopyOptions,
+    ) -> Result<String, StorageError> {
         let url = self.client.endpoint(&["object", "copy"]);
-        let body = json!({
-            "bucketId": self.bucket_id,
-            "sourceKey": from,
-            "destinationKey": to,
+        let to_key = normalize_object_path(to)?;
+        let mut body = json!({
+            "bucketId": bucket_segment(&self.bucket_id)?,
+            "sourceKey": normalize_object_path(from)?,
+            "destinationKey": to_key,
         });
+        if let Some(bucket) = &options.destination_bucket {
+            body["destinationBucket"] = json!(bucket_segment(bucket)?);
+        }
+        if let Some(v) = &options.source_version_id {
+            body["sourceVersionId"] = json!(v);
+        }
+        if let Some(copy) = options.copy_metadata {
+            body["copyMetadata"] = json!(copy);
+            if !copy {
+                if let Some(meta) = &options.metadata {
+                    body["metadata"] = serde_json::to_value(meta)?;
+                }
+            }
+        }
 
         let resp = self
             .client
@@ -231,17 +320,23 @@ impl StorageBucketApi {
             .get("Key")
             .or_else(|| result.get("key"))
             .and_then(|v| v.as_str())
-            .unwrap_or(to)
-            .to_string())
+            .map(str::to_string)
+            .unwrap_or(to_key))
     }
 
     /// Remove files from the bucket.
     ///
-    /// Mirrors `supabase.storage.from('bucket').remove([paths])`.
+    /// Mirrors `supabase.storage.from('bucket').remove([paths])`. Every path
+    /// is normalized and validated; one invalid path fails the whole call
+    /// before any request is sent.
     pub async fn remove(&self, paths: Vec<&str>) -> Result<Vec<FileObject>, StorageError> {
         let url = self.bucket_url(&["object"])?;
+        let prefixes = paths
+            .iter()
+            .map(|p| normalize_object_path(p))
+            .collect::<Result<Vec<_>, _>>()?;
         let body = json!({
-            "prefixes": paths,
+            "prefixes": prefixes,
         });
 
         let resp = self
@@ -251,6 +346,29 @@ impl StorageBucketApi {
             .send()
             .await?;
         self.client.handle_response(resp).await
+    }
+
+    /// Purge the CDN cache for one object.
+    ///
+    /// Mirrors `supabase.storage.from('bucket').purgeCache(path, { transformations })`
+    /// (`DELETE /cdn/<bucket>/<path>`). Only available on the hosted platform
+    /// with a CDN.
+    pub async fn purge_cache(
+        &self,
+        path: &str,
+        options: &PurgeCacheOptions,
+    ) -> Result<(), StorageError> {
+        let mut url = self.object_url(&["cdn"], path)?;
+        if options.transformations {
+            url.query_pairs_mut().append_pair("transformations", "true");
+        }
+        let resp = self
+            .client
+            .request(Method::DELETE, url)
+            .json(&json!({}))
+            .send()
+            .await?;
+        self.client.handle_empty_response(resp).await
     }
 
     /// Create a signed URL for time-limited access to a file.
@@ -304,6 +422,27 @@ impl StorageBucketApi {
         Ok(results)
     }
 
+    /// Create signed URLs for multiple files with a download filename and/or
+    /// cache nonce appended to each URL.
+    ///
+    /// Mirrors `supabase.storage.from('bucket').createSignedUrls(paths, expiresIn, { download, cacheNonce })`.
+    /// `options.transform` and `options.version_id` are not supported by the
+    /// batch endpoint and are ignored.
+    pub async fn create_signed_urls_with_options(
+        &self,
+        paths: Vec<&str>,
+        expires_in: u64,
+        options: &DownloadOptions,
+    ) -> Result<Vec<SignedUrlBatchEntry>, StorageError> {
+        let mut results = self.create_signed_urls(paths, expires_in).await?;
+        for entry in &mut results {
+            if let Some(signed_url) = entry.signed_url.as_mut() {
+                *signed_url = append_url_options(signed_url, options);
+            }
+        }
+        Ok(results)
+    }
+
     /// Prefix a server-relative signed URL with the storage base URL.
     fn absolute(&self, signed_url: &str) -> String {
         if signed_url.starts_with('/') {
@@ -317,27 +456,188 @@ impl StorageBucketApi {
     /// Get the public URL for a file (no HTTP call, just URL construction).
     ///
     /// Only works for files in public buckets. Each path segment is
-    /// percent-encoded; empty, `.` and `..` segments are dropped.
+    /// percent-encoded; empty, `.` and `..` segments are dropped, so an
+    /// invalid path silently yields a URL for a different object. Prefer
+    /// [`try_get_public_url`](Self::try_get_public_url), which validates the
+    /// bucket id and path like every request method does.
     pub fn get_public_url(&self, path: &str) -> String {
         self.public_url(&["object", "public"], path).to_string()
     }
 
+    /// Get the public URL for a file, validating the bucket id and path.
+    ///
+    /// Same URL as [`get_public_url`](Self::get_public_url) for valid
+    /// paths; returns [`StorageError::InvalidPath`] for paths with `.`/`..`
+    /// segments, empty paths, or an invalid bucket id instead of dropping
+    /// segments.
+    pub fn try_get_public_url(&self, path: &str) -> Result<String, StorageError> {
+        Ok(self.object_url(&["object", "public"], path)?.to_string())
+    }
+
+    /// Get the public URL for a file with a transform and/or download
+    /// filename, validating the bucket id and path.
+    ///
+    /// Mirrors `supabase.storage.from('bucket').getPublicUrl(path, { transform, download })`:
+    /// with a non-empty transform the URL points at `/render/image/public/`.
+    pub fn get_public_url_with_options(
+        &self,
+        path: &str,
+        options: &DownloadOptions,
+    ) -> Result<String, StorageError> {
+        let transform = options.effective_transform();
+        let prefix: &[&str] = if transform.is_some() {
+            &["render", "image", "public"]
+        } else {
+            &["object", "public"]
+        };
+        let mut url = self.object_url(prefix, path)?;
+        {
+            let mut q = url.query_pairs_mut();
+            if let Some(name) = &options.download {
+                q.append_pair("download", name);
+            }
+            if let Some(t) = transform {
+                append_transform_pairs(&mut q, t);
+            }
+            if let Some(nonce) = &options.cache_nonce {
+                q.append_pair("cacheNonce", nonce);
+            }
+            if let Some(v) = &options.version_id {
+                q.append_pair("versionId", v);
+            }
+        }
+        if url.query() == Some("") {
+            url.set_query(None);
+        }
+        Ok(url.to_string())
+    }
+
+    /// Create a signed URL with a transform, download filename, cache nonce
+    /// and/or object version.
+    ///
+    /// Mirrors `supabase.storage.from('bucket').createSignedUrl(path, expiresIn, { transform, download, cacheNonce, versionId })`:
+    /// `transform` and `versionId` go in the request body, `download` and
+    /// `cacheNonce` are appended to the returned URL.
+    pub async fn create_signed_url_with_options(
+        &self,
+        path: &str,
+        expires_in: u64,
+        options: &DownloadOptions,
+    ) -> Result<SignedUrlResponse, StorageError> {
+        let url = self.object_url(&["object", "sign"], path)?;
+        let mut body = json!({ "expiresIn": expires_in });
+        if let Some(t) = options.effective_transform() {
+            body["transform"] = t.to_json();
+        }
+        if let Some(v) = &options.version_id {
+            body["versionId"] = json!(v);
+        }
+        let resp = self
+            .client
+            .request(Method::POST, url)
+            .json(&body)
+            .send()
+            .await?;
+        let mut result: SignedUrlResponse = self.client.handle_response(resp).await?;
+        result.signed_url = append_url_options(&self.absolute(&result.signed_url), options);
+        Ok(result)
+    }
+
+    /// Download a file, applying a server-side transform when one is set.
+    ///
+    /// Mirrors `supabase.storage.from('bucket').download(path, { transform })`.
+    /// `download` (the filename) only affects the response's
+    /// `Content-Disposition` header.
+    pub async fn download_with_options(
+        &self,
+        path: &str,
+        options: &DownloadOptions,
+    ) -> Result<Vec<u8>, StorageError> {
+        let url = self.download_url(path, options)?;
+        let resp = self.client.request(Method::GET, url).send().await?;
+        self.client.handle_bytes_response(resp).await
+    }
+
+    /// URL for an authenticated download with `options`.
+    pub(crate) fn download_url(
+        &self,
+        path: &str,
+        options: &DownloadOptions,
+    ) -> Result<Url, StorageError> {
+        let transform = options.effective_transform();
+        let prefix: &[&str] = if transform.is_some() {
+            &["render", "image", "authenticated"]
+        } else {
+            &["object"]
+        };
+        let mut url = self.object_url(prefix, path)?;
+        {
+            let mut q = url.query_pairs_mut();
+            if let Some(t) = transform {
+                append_transform_pairs(&mut q, t);
+            }
+            if let Some(name) = &options.download {
+                q.append_pair("download", name);
+            }
+            if let Some(nonce) = &options.cache_nonce {
+                q.append_pair("cacheNonce", nonce);
+            }
+            if let Some(v) = &options.version_id {
+                q.append_pair("versionId", v);
+            }
+        }
+        if url.query() == Some("") {
+            url.set_query(None);
+        }
+        Ok(url)
+    }
+
     /// Create a signed upload URL for delegated uploads.
+    ///
+    /// The returned [`token`](SignedUploadUrlResponse::token) is passed to
+    /// [`upload_to_signed_url`](Self::upload_to_signed_url).
     pub async fn create_signed_upload_url(
         &self,
         path: &str,
     ) -> Result<SignedUploadUrlResponse, StorageError> {
+        self.create_signed_upload_url_with_options(path, &SignedUploadUrlOptions::default())
+            .await
+    }
+
+    /// Create a signed upload URL, optionally allowing it to overwrite an
+    /// existing object.
+    ///
+    /// Mirrors `supabase.storage.from('bucket').createSignedUploadUrl(path, { upsert })`.
+    /// Fails with [`StorageError::InvalidConfig`] if the server response
+    /// carries no token.
+    pub async fn create_signed_upload_url_with_options(
+        &self,
+        path: &str,
+        options: &SignedUploadUrlOptions,
+    ) -> Result<SignedUploadUrlResponse, StorageError> {
         let url = self.object_url(&["object", "upload", "sign"], path)?;
-        let resp = self
-            .client
-            .request(Method::POST, url)
-            .json(&json!({}))
-            .send()
-            .await?;
-        self.client.handle_response(resp).await
+        let mut req = self.client.request(Method::POST, url).json(&json!({}));
+        if options.upsert {
+            req = req.header("x-upsert", "true");
+        }
+        let resp = req.send().await?;
+        let mut result: SignedUploadUrlResponse = self.client.handle_response(resp).await?;
+        if result.token.is_empty() {
+            return Err(StorageError::InvalidConfig(
+                "No token returned by API".to_string(),
+            ));
+        }
+        if result.path.is_none() {
+            result.path = Some(normalize_object_path(path)?);
+        }
+        Ok(result)
     }
 
     /// Upload a file using a previously created signed upload URL.
+    ///
+    /// Honors `content_type` (default `application/octet-stream`),
+    /// `cache_control`, `upsert` and `metadata` from `options`. Returns the
+    /// object path and the `Key` the server reports.
     ///
     /// Transport errors are returned without the request URL, so the upload
     /// token does not end up in logs.
@@ -347,7 +647,8 @@ impl StorageBucketApi {
         path: &str,
         data: Vec<u8>,
         options: Option<FileOptions>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<SignedUploadResponse, StorageError> {
+        let clean_path = normalize_object_path(path)?;
         let mut url = self.object_url(&["object", "upload", "sign"], path)?;
         url.query_pairs_mut().append_pair("token", token);
 
@@ -357,49 +658,78 @@ impl StorageBucketApi {
             .as_deref()
             .unwrap_or("application/octet-stream");
 
-        let mut req = self
+        let req = self
             .client
             .request(Method::PUT, url)
             .header("content-type", header_value(content_type)?)
             .body(data);
-
-        if let Some(cache) = &opts.cache_control {
-            req = req.header("cache-control", header_value(cache)?);
-        }
-        if let Some(upsert) = opts.upsert {
-            req = req.header("x-upsert", if upsert { "true" } else { "false" });
-        }
+        let req = Self::apply_file_options(req, &opts)?;
 
         let resp = req.send().await.map_err(|e| e.without_url())?;
-        self.client.handle_empty_response(resp).await
+        let status = resp.status().as_u16();
+        if status >= 400 {
+            return Err(self.client.parse_error(status, resp).await);
+        }
+        let body = resp.bytes().await.map_err(|e| e.without_url())?;
+        let full_path = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| {
+                v.get("Key")
+                    .or_else(|| v.get("key"))
+                    .and_then(|k| k.as_str())
+                    .map(str::to_string)
+            });
+        Ok(SignedUploadResponse {
+            path: clean_path,
+            full_path,
+        })
     }
 
     /// Get file metadata.
     ///
     /// Mirrors `supabase.storage.from('bucket').info(path)`.
     pub async fn info(&self, path: &str) -> Result<FileInfo, StorageError> {
-        let url = self.object_url(&["object", "info", "authenticated"], path)?;
+        self.info_with_version(path, None).await
+    }
+
+    /// Get the metadata of a file, or of one version of a versioned object.
+    ///
+    /// Mirrors `supabase.storage.from('bucket').info(path, { versionId })`.
+    pub async fn info_with_version(
+        &self,
+        path: &str,
+        version_id: Option<&str>,
+    ) -> Result<FileInfo, StorageError> {
+        let mut url = self.object_url(&["object", "info", "authenticated"], path)?;
+        if let Some(v) = version_id {
+            url.query_pairs_mut().append_pair("versionId", v);
+        }
         let resp = self.client.request(Method::GET, url).send().await?;
         self.client.handle_response(resp).await
     }
 
     /// Check if a file exists.
     ///
-    /// Mirrors `supabase.storage.from('bucket').exists(path)`.
-    /// Returns `true` if the file exists, `false` if it does not (404).
+    /// Mirrors `supabase.storage.from('bucket').exists(path)`: reads the
+    /// object's info (`GET /object/info/authenticated/...`) rather than
+    /// sending a `HEAD`, whose empty error body cannot tell a missing object
+    /// from a missing bucket or a rejected token. Returns `false` when the
+    /// server reports error code `NoSuchKey`, or a 404 without an error
+    /// code; every other error (missing bucket, invalid JWT, 5xx, ...) is
+    /// returned as an error.
     pub async fn exists(&self, path: &str) -> Result<bool, StorageError> {
-        let url = self.object_url(&["object"], path)?;
-        let resp = self.client.request(Method::HEAD, url).send().await?;
+        let url = self.object_url(&["object", "info", "authenticated"], path)?;
+        let resp = self.client.request(Method::GET, url).send().await?;
         let status = resp.status().as_u16();
-        if (200..300).contains(&status) {
-            Ok(true)
-        } else if status == 404 || status == 400 {
+        if status < 400 {
+            return Ok(true);
+        }
+        let (err, body) = self.client.parse_error_body(status, resp).await;
+        let body_code = body.as_ref().and_then(|b| b.code.as_deref());
+        if err.code() == Some("NoSuchKey") || (status == 404 && body_code.is_none()) {
             Ok(false)
         } else {
-            Err(StorageError::Api {
-                status,
-                message: format!("HTTP {}", status),
-            })
+            Err(err)
         }
     }
 
@@ -492,27 +822,19 @@ impl StorageBucketApi {
     /// Move a file to a different bucket.
     ///
     /// Mirrors `supabase.storage.from('bucket').move(from, to, { destinationBucket })`.
+    /// Shorthand for [`move_with_options`](Self::move_with_options).
     pub async fn move_to_bucket(
         &self,
         from: &str,
         to_bucket: &str,
         to_path: &str,
     ) -> Result<(), StorageError> {
-        let url = self.client.endpoint(&["object", "move"]);
-        let body = json!({
-            "bucketId": self.bucket_id,
-            "sourceKey": from,
-            "destinationBucket": to_bucket,
-            "destinationKey": to_path,
-        });
-
-        let resp = self
-            .client
-            .request(Method::POST, url)
-            .json(&body)
-            .send()
-            .await?;
-        self.client.handle_empty_response(resp).await
+        self.move_with_options(
+            from,
+            to_path,
+            &MoveOptions::new().destination_bucket(to_bucket),
+        )
+        .await
     }
 
     /// Copy a file to a different bucket.
@@ -520,33 +842,19 @@ impl StorageBucketApi {
     /// Returns the key of the new file.
     ///
     /// Mirrors `supabase.storage.from('bucket').copy(from, to, { destinationBucket })`.
+    /// Shorthand for [`copy_with_options`](Self::copy_with_options).
     pub async fn copy_to_bucket(
         &self,
         from: &str,
         to_bucket: &str,
         to_path: &str,
     ) -> Result<String, StorageError> {
-        let url = self.client.endpoint(&["object", "copy"]);
-        let body = json!({
-            "bucketId": self.bucket_id,
-            "sourceKey": from,
-            "destinationBucket": to_bucket,
-            "destinationKey": to_path,
-        });
-
-        let resp = self
-            .client
-            .request(Method::POST, url)
-            .json(&body)
-            .send()
-            .await?;
-        let result: serde_json::Value = self.client.handle_response(resp).await?;
-        Ok(result
-            .get("Key")
-            .or_else(|| result.get("key"))
-            .and_then(|v| v.as_str())
-            .unwrap_or(to_path)
-            .to_string())
+        self.copy_with_options(
+            from,
+            to_path,
+            &CopyOptions::new().destination_bucket(to_bucket),
+        )
+        .await
     }
 
     /// Get a public URL with optional download disposition.
@@ -579,13 +887,7 @@ impl StorageBucketApi {
     ) -> Result<SignedUrlResponse, StorageError> {
         let mut result = self.create_signed_url(path, expires_in).await?;
         if let Some(name) = filename {
-            let separator = if result.signed_url.contains('?') {
-                "&"
-            } else {
-                "?"
-            };
-            let encoded: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
-            result.signed_url = format!("{}{}download={}", result.signed_url, separator, encoded);
+            result.signed_url = append_download(&result.signed_url, name);
         }
         Ok(result)
     }
@@ -596,16 +898,59 @@ impl StorageBucketApi {
     }
 }
 
-fn header_value(value: &str) -> Result<HeaderValue, StorageError> {
+pub(crate) fn header_value(value: &str) -> Result<HeaderValue, StorageError> {
     HeaderValue::from_str(value)
         .map_err(|e| StorageError::InvalidConfig(format!("Invalid header value: {}", e)))
 }
 
 /// The storage server expects `x-metadata` to be base64 of the JSON text.
-fn encode_metadata(metadata: &serde_json::Value) -> Result<HeaderValue, StorageError> {
+pub(crate) fn encode_metadata(metadata: &serde_json::Value) -> Result<HeaderValue, StorageError> {
     let json = serde_json::to_string(metadata)?;
     let encoded = base64::engine::general_purpose::STANDARD.encode(json);
     header_value(&encoded)
+}
+
+/// Append a form-encoded `download=<name>` parameter to a signed URL.
+fn append_download(signed_url: &str, name: &str) -> String {
+    let separator = if signed_url.contains('?') { "&" } else { "?" };
+    let encoded: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
+    format!("{}{}download={}", signed_url, separator, encoded)
+}
+
+/// Append the `download` and `cacheNonce` options to a signed URL (in that
+/// order, like storage-js).
+fn append_url_options(signed_url: &str, options: &DownloadOptions) -> String {
+    let mut out = match &options.download {
+        Some(name) => append_download(signed_url, name),
+        None => signed_url.to_string(),
+    };
+    if let Some(nonce) = &options.cache_nonce {
+        let separator = if out.contains('?') { "&" } else { "?" };
+        let encoded: String = url::form_urlencoded::byte_serialize(nonce.as_bytes()).collect();
+        out = format!("{}{}cacheNonce={}", out, separator, encoded);
+    }
+    out
+}
+
+fn append_transform_pairs(
+    q: &mut url::form_urlencoded::Serializer<'_, url::UrlQuery<'_>>,
+    t: &TransformOptions,
+) {
+    if let Some(w) = t.width {
+        q.append_pair("width", &w.to_string());
+    }
+    if let Some(h) = t.height {
+        q.append_pair("height", &h.to_string());
+    }
+    if let Some(r) = &t.resize {
+        q.append_pair("resize", r.as_str());
+    }
+    if let Some(quality) = t.quality {
+        q.append_pair("quality", &quality.to_string());
+    }
+    if let Some(f) = &t.format {
+        q.append_pair("format", f.as_str());
+    }
 }
 
 fn set_transform_query(url: &mut Url, transform: &TransformOptions) {
@@ -626,5 +971,593 @@ mod tests {
             .decode(v.as_bytes())
             .unwrap();
         assert_eq!(decoded, br#"{"k":"v"}"#);
+    }
+
+    use wiremock::matchers::{body_json, header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn client(server: &MockServer) -> StorageClient {
+        StorageClient::new(&server.uri(), "k").unwrap()
+    }
+
+    #[tokio::test]
+    async fn list_v2_posts_options_and_parses_page() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/list-v2/b"))
+            .and(body_json(json!({"prefix": "dir/", "cursor": "c1", "with_delimiter": true, "limit": 2})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "hasNext": true, "nextCursor": "c2",
+                "folders": [{"name": "sub", "key": "dir/sub"}],
+                "objects": [{"name": "a.txt", "key": "dir/a.txt", "id": "1", "metadata": {"size": 3}}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/list-v2/b"))
+            .and(body_json(json!({})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "hasNext": false, "folders": [], "objects": []
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = client(&server).from("b");
+        let page = api
+            .list_v2(Some(
+                SearchV2Options::new()
+                    .prefix("dir/")
+                    .cursor("c1")
+                    .with_delimiter(true)
+                    .limit(2),
+            ))
+            .await
+            .unwrap();
+        assert!(page.has_next);
+        assert_eq!(page.next_cursor.as_deref(), Some("c2"));
+        assert_eq!(page.folders[0].name, "sub");
+        assert_eq!(page.objects[0].key.as_deref(), Some("dir/a.txt"));
+        let empty = api.list_v2(None).await.unwrap();
+        assert!(!empty.has_next && empty.next_cursor.is_none());
+    }
+
+    #[tokio::test]
+    async fn api_error_keeps_code_and_status_code() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/b/f.txt"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "statusCode": "409", "error": "Duplicate", "message": "The resource already exists"
+            })))
+            .mount(&server)
+            .await;
+        let err = client(&server)
+            .from("b")
+            .upload("f.txt", b"x".to_vec(), FileOptions::new())
+            .await
+            .unwrap_err();
+        match &err {
+            StorageError::Api {
+                status,
+                message,
+                code,
+                status_code,
+            } => {
+                assert_eq!(*status, 400);
+                assert_eq!(message, "The resource already exists");
+                assert_eq!(code.as_deref(), Some("Duplicate"));
+                assert_eq!(status_code.as_deref(), Some("409"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(err.code(), Some("Duplicate"));
+    }
+
+    #[tokio::test]
+    async fn cache_control_digits_sent_as_max_age() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/b/a"))
+            .and(header("cache-control", "max-age=3600"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/storage/v1/object/b/a"))
+            .and(header("cache-control", "no-cache"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = client(&server).from("b");
+        api.upload("a", b"x".to_vec(), FileOptions::new().cache_control("3600"))
+            .await
+            .unwrap();
+        api.update(
+            "a",
+            b"x".to_vec(),
+            Some(FileOptions::new().cache_control("no-cache")),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn object_paths_are_normalized_in_requests() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/storage/v1/object/b/dir/f.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"ok".to_vec()))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let api = client(&server).from("b");
+        assert_eq!(api.download("/dir//f.txt/").await.unwrap(), b"ok");
+        assert_eq!(api.download("dir/f.txt").await.unwrap(), b"ok");
+        assert!(matches!(
+            api.download("dir/../f.txt").await.unwrap_err(),
+            StorageError::InvalidPath(_)
+        ));
+    }
+
+    #[test]
+    fn try_get_public_url_validates() {
+        let st = StorageClient::new("https://x.supabase.co", "k").unwrap();
+        assert_eq!(
+            st.from("b").try_get_public_url("/dir//a b.png").unwrap(),
+            "https://x.supabase.co/storage/v1/object/public/b/dir/a%20b.png"
+        );
+        for bad in ["../../auth/v1/x", "a/./b", "", "/"] {
+            assert!(
+                matches!(
+                    st.from("b").try_get_public_url(bad),
+                    Err(StorageError::InvalidPath(_))
+                ),
+                "{bad}"
+            );
+        }
+        assert!(st.from("..").try_get_public_url("a").is_err());
+        assert!(st
+            .from("b")
+            .get_public_url_with_options("..", &DownloadOptions::new())
+            .is_err());
+    }
+
+    #[test]
+    fn public_url_with_options() {
+        let st = StorageClient::new("https://x.supabase.co", "k").unwrap();
+        let api = st.from("b");
+        assert_eq!(
+            api.get_public_url_with_options("p.png", &DownloadOptions::new())
+                .unwrap(),
+            "https://x.supabase.co/storage/v1/object/public/b/p.png"
+        );
+        assert_eq!(
+            api.get_public_url_with_options(
+                "p.png",
+                &DownloadOptions::new().download("my file.png")
+            )
+            .unwrap(),
+            "https://x.supabase.co/storage/v1/object/public/b/p.png?download=my+file.png"
+        );
+        assert_eq!(
+            api.get_public_url_with_options(
+                "p.png",
+                &DownloadOptions::new()
+                    .download("")
+                    .transform(TransformOptions::new().width(100).resize(ResizeMode::Contain))
+            )
+            .unwrap(),
+            "https://x.supabase.co/storage/v1/render/image/public/b/p.png?download=&width=100&resize=contain"
+        );
+        // An empty transform does not switch to the render endpoint.
+        assert_eq!(
+            api.get_public_url_with_options(
+                "p.png",
+                &DownloadOptions::new().transform(TransformOptions::new())
+            )
+            .unwrap(),
+            "https://x.supabase.co/storage/v1/object/public/b/p.png"
+        );
+    }
+
+    #[tokio::test]
+    async fn signed_url_and_download_with_options() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/sign/b/p.png"))
+            .and(body_json(
+                json!({"expiresIn": 60, "transform": {"width": 50}}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"signedURL": "/render/image/sign/b/p.png?token=t"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/storage/v1/render/image/authenticated/b/p.png"))
+            .and(query_param("width", "50"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"img".to_vec()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = client(&server).from("b");
+        let opts = DownloadOptions::new()
+            .transform(TransformOptions::new().width(50))
+            .download("x.png");
+        let signed = api
+            .create_signed_url_with_options("p.png", 60, &opts)
+            .await
+            .unwrap();
+        assert_eq!(
+            signed.signed_url,
+            format!(
+                "{}/storage/v1/render/image/sign/b/p.png?token=t&download=x.png",
+                server.uri()
+            )
+        );
+        assert_eq!(
+            api.download_with_options("p.png", &opts).await.unwrap(),
+            b"img"
+        );
+    }
+
+    #[tokio::test]
+    async fn signed_upload_url_upsert_and_token_from_url() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/upload/sign/b/dir/f.txt"))
+            .and(header("x-upsert", "true"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"url": "/object/upload/sign/b/dir/f.txt?token=tok123"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = client(&server).from("b");
+        let resp = api
+            .create_signed_upload_url_with_options(
+                "/dir/f.txt",
+                &SignedUploadUrlOptions::new().upsert(true),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.token, "tok123");
+        assert_eq!(resp.path.as_deref(), Some("dir/f.txt"));
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+
+        // No token anywhere is an error, as in storage-js.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"url": "/x"})))
+            .mount(&server)
+            .await;
+        let err = client(&server)
+            .from("b")
+            .create_signed_upload_url("f")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StorageError::InvalidConfig(_)), "{err:?}");
+
+        // Without upsert, no x-upsert header is sent.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"url": "/u?token=a", "token": "b"})),
+            )
+            .mount(&server)
+            .await;
+        let resp = client(&server)
+            .from("b")
+            .create_signed_upload_url("f")
+            .await
+            .unwrap();
+        assert_eq!(resp.token, "b");
+        let reqs = server.received_requests().await.unwrap();
+        assert!(reqs[0].headers.get("x-upsert").is_none());
+    }
+
+    #[tokio::test]
+    async fn upload_to_signed_url_sends_options_and_returns_path() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/storage/v1/object/upload/sign/b/dir/f.txt"))
+            .and(query_param("token", "tok"))
+            .and(header("content-type", "text/plain"))
+            .and(header("cache-control", "max-age=120"))
+            .and(header("x-upsert", "true"))
+            .and(header("x-metadata", "eyJrIjoidiJ9"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Key": "b/dir/f.txt"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let resp = client(&server)
+            .from("b")
+            .upload_to_signed_url(
+                "tok",
+                "dir//f.txt",
+                b"hi".to_vec(),
+                Some(
+                    FileOptions::new()
+                        .content_type("text/plain")
+                        .cache_control("120")
+                        .upsert(true)
+                        .metadata(json!({"k": "v"})),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp,
+            SignedUploadResponse {
+                path: "dir/f.txt".into(),
+                full_path: Some("b/dir/f.txt".into()),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn move_copy_remove_normalize_keys() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/move"))
+            .and(body_json(json!({
+                "bucketId": "b", "sourceKey": "dir/a.txt", "destinationKey": "dir/b.txt"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"message": "ok"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/copy"))
+            .and(body_json(json!({
+                "bucketId": "b", "sourceKey": "a.txt", "destinationKey": "x/c.txt"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/storage/v1/object/b"))
+            .and(body_json(json!({"prefixes": ["a.txt", "dir/b.txt"]})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = client(&server).from("b");
+        api.move_file("/dir//a.txt", "dir/b.txt/").await.unwrap();
+        // No `Key` in the response: falls back to the normalized key.
+        assert_eq!(api.copy("a.txt", "//x/c.txt").await.unwrap(), "x/c.txt");
+        api.remove(vec!["/a.txt", "dir//b.txt"]).await.unwrap();
+
+        for (from, to) in [("../a", "b"), ("a", "x/../y"), ("", "b"), ("a", "/")] {
+            assert!(matches!(
+                api.move_file(from, to).await.unwrap_err(),
+                StorageError::InvalidPath(_)
+            ));
+            assert!(matches!(
+                api.copy(from, to).await.unwrap_err(),
+                StorageError::InvalidPath(_)
+            ));
+        }
+        assert!(matches!(
+            api.remove(vec!["ok.txt", "a/../b"]).await.unwrap_err(),
+            StorageError::InvalidPath(_)
+        ));
+        assert!(matches!(
+            api.move_to_bucket("a", "../x", "b").await.unwrap_err(),
+            StorageError::InvalidPath(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn copy_and_move_options() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/copy"))
+            .and(body_json(json!({
+                "bucketId": "b", "sourceKey": "a.txt", "destinationKey": "c.txt",
+                "destinationBucket": "other", "sourceVersionId": "v1",
+                "copyMetadata": false,
+                "metadata": {"cacheControl": "max-age=60", "contentEncoding": "gzip", "mimetype": "text/plain"}
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Key": "other/c.txt"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/copy"))
+            .and(body_json(json!({
+                "bucketId": "b", "sourceKey": "a.txt", "destinationKey": "d.txt",
+                "copyMetadata": true
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Key": "b/d.txt"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/move"))
+            .and(body_json(json!({
+                "bucketId": "b", "sourceKey": "a.txt", "destinationKey": "e.txt",
+                "destinationBucket": "other", "sourceVersionId": "v2"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"message": "ok"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = client(&server).from("b");
+        let key = api
+            .copy_with_options(
+                "a.txt",
+                "c.txt",
+                &CopyOptions::new()
+                    .destination_bucket("other")
+                    .source_version_id("v1")
+                    .metadata(
+                        CopyObjectMetadata::new()
+                            .cache_control("max-age=60")
+                            .content_encoding("gzip")
+                            .mimetype("text/plain"),
+                    ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(key, "other/c.txt");
+        // `metadata` is dropped when copy_metadata is true.
+        let mut opts = CopyOptions::new().metadata(CopyObjectMetadata::new().mimetype("x/y"));
+        opts.copy_metadata = Some(true);
+        assert_eq!(
+            api.copy_with_options("a.txt", "d.txt", &opts)
+                .await
+                .unwrap(),
+            "b/d.txt"
+        );
+        api.move_with_options(
+            "a.txt",
+            "e.txt",
+            &MoveOptions::new()
+                .destination_bucket("other")
+                .source_version_id("v2"),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn content_encoding_header_on_upload() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/b/f.json.gz"))
+            .and(header("content-encoding", "gzip"))
+            .and(header("content-type", "application/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Key": "b/f.json.gz"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        client(&server)
+            .from("b")
+            .upload(
+                "f.json.gz",
+                vec![1, 2],
+                FileOptions::new()
+                    .content_type("application/json")
+                    .content_encoding("gzip"),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cache_nonce_and_version_id() {
+        let st = StorageClient::new("https://x.supabase.co", "k").unwrap();
+        let opts = DownloadOptions::new()
+            .download("f.png")
+            .transform(TransformOptions::new().width(10))
+            .cache_nonce("n 1")
+            .version_id("v1");
+        assert_eq!(
+            st.from("b").get_public_url_with_options("p.png", &opts).unwrap(),
+            "https://x.supabase.co/storage/v1/render/image/public/b/p.png?download=f.png&width=10&cacheNonce=n+1&versionId=v1"
+        );
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/sign/b/p.png"))
+            .and(body_json(json!({"expiresIn": 60, "versionId": "v1"})))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"signedURL": "/object/sign/b/p.png?token=t"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/sign/b"))
+            .and(body_json(json!({"expiresIn": 60, "paths": ["p.png"]})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"path": "p.png", "signedURL": "/object/sign/b/p.png?token=t", "error": null}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/storage/v1/object/b/p.png"))
+            .and(query_param("cacheNonce", "abc"))
+            .and(query_param("versionId", "v1"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"x".to_vec()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/storage/v1/object/info/authenticated/b/p.png"))
+            .and(query_param("versionId", "v1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"name": "p.png", "version": "v1"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = client(&server).from("b");
+        let opts = DownloadOptions::new().cache_nonce("abc").version_id("v1");
+        let signed = api
+            .create_signed_url_with_options("p.png", 60, &opts)
+            .await
+            .unwrap();
+        assert_eq!(
+            signed.signed_url,
+            format!(
+                "{}/storage/v1/object/sign/b/p.png?token=t&cacheNonce=abc",
+                server.uri()
+            )
+        );
+        let batch = api
+            .create_signed_urls_with_options(vec!["p.png"], 60, &opts.clone().download(""))
+            .await
+            .unwrap();
+        assert_eq!(
+            batch[0].signed_url.as_deref().unwrap(),
+            format!(
+                "{}/storage/v1/object/sign/b/p.png?token=t&download=&cacheNonce=abc",
+                server.uri()
+            )
+        );
+        assert_eq!(
+            api.download_with_options("p.png", &opts).await.unwrap(),
+            b"x"
+        );
+        let info = api.info_with_version("p.png", Some("v1")).await.unwrap();
+        assert_eq!(info.version.as_deref(), Some("v1"));
+    }
+
+    #[tokio::test]
+    async fn purge_object_cache() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/storage/v1/cdn/b/dir/a%20b.png"))
+            .and(query_param("transformations", "true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"message": "ok"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = client(&server).from("b");
+        api.purge_cache(
+            "/dir/a b.png",
+            &PurgeCacheOptions::new().transformations(true),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            api.purge_cache("../x", &PurgeCacheOptions::new())
+                .await
+                .unwrap_err(),
+            StorageError::InvalidPath(_)
+        ));
     }
 }

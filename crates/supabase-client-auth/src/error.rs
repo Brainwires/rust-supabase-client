@@ -96,6 +96,16 @@ pub enum AuthError {
     /// or `..`).
     #[error("Invalid input: {0}")]
     InvalidInput(String),
+
+    /// The [`SessionStore`](crate::SessionStore) failed to read or write.
+    #[error("Session storage error: {0}")]
+    Storage(String),
+
+    /// `exchange_code_for_session` was called in the PKCE flow but no code
+    /// verifier was given and none is in the session store (the flow was not
+    /// started by this client, or the store was cleared).
+    #[error("PKCE code verifier not found in session storage")]
+    PkceVerifierMissing,
 }
 
 /// Known GoTrue error codes for programmatic matching.

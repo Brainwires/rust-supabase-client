@@ -316,6 +316,226 @@ async fn delete_maybe_single_multiple_rows_is_an_error() {
     assert!(resp.error.is_some());
 }
 
+fn qb(server: &MockServer, table: &str) -> QueryBuilder {
+    QueryBuilder::new(rest(&server.uri(), "public"), "public".into(), table.into())
+}
+
+/// Wave 2: `select_columns()` on a mutation used to be ignored over REST
+/// (only `return=representation` was sent), so no projection or embed.
+#[tokio::test]
+async fn mutation_select_columns_sends_select_param() {
+    let server = MockServer::start().await;
+    Mock::given(method("PATCH"))
+        .and(path("/rest/v1/posts"))
+        .and(query_param("select", "id,author(name)"))
+        .and(query_param("id", "eq.1"))
+        .and(header("prefer", "return=representation"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"id": 1}])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut row = supabase_client_core::Row::new();
+    row.set("title", json!("x"));
+    let resp = qb(&server, "posts")
+        .update(row)
+        .eq("id", 1)
+        .select_columns("id, author(name)")
+        .execute()
+        .await;
+    assert!(resp.error.is_none(), "{:?}", resp.error);
+}
+
+/// Wave 2: insert_many used the first row's keys only, silently dropping
+/// keys that only appear in later rows.
+#[tokio::test]
+async fn insert_many_unions_columns_and_can_default_missing() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/t"))
+        .and(query_param("columns", "a,b"))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut r1 = supabase_client_core::Row::new();
+    r1.set("a", json!(1));
+    let mut r2 = supabase_client_core::Row::new();
+    r2.set("b", json!(2));
+    let resp = qb(&server, "t")
+        .insert_many(vec![r1, r2])
+        .default_to_null(false)
+        .execute()
+        .await;
+    assert!(resp.error.is_none(), "{:?}", resp.error);
+    let reqs = server.received_requests().await.unwrap();
+    let prefer = reqs[0].headers.get("prefer").unwrap().to_str().unwrap();
+    assert_eq!(prefer, "return=minimal,missing=default");
+    let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    assert_eq!(body, json!([{"a": 1}, {"b": 2}]));
+}
+
+/// Wave 2: explain() always sent a fixed `plan+json` Accept, ignoring the
+/// options.
+#[tokio::test]
+async fn explain_sends_plan_media_type_with_options() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(header(
+            "accept",
+            "application/vnd.pgrst.plan+json; for=\"application/json\"; options=analyze|wal",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let resp = qb(&server, "t")
+        .select("*")
+        .explain_with(ExplainOptions {
+            analyze: true,
+            wal: true,
+            ..Default::default()
+        })
+        .execute()
+        .await;
+    assert!(resp.error.is_none(), "{:?}", resp.error);
+}
+
+/// Wave 2: postgrest-js style filter()/not()/or_raw() and referenced-table
+/// modifiers reach PostgREST unchanged.
+#[tokio::test]
+async fn postgrest_syntax_filters_and_referenced_modifiers() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/countries"))
+        .and(query_param("id", "in.(1,2)"))
+        .and(query_param("status", "not.eq.closed"))
+        .and(query_param("or", "(a.eq.1,b.gt.2)"))
+        .and(query_param("cities.order", "name.desc"))
+        .and(query_param("cities.limit", "3"))
+        .and(query_param("deleted_at", "is.null"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let resp = qb(&server, "countries")
+        .select("name, cities(name)")
+        .filter("id", "in", "(1,2)")
+        .not("status", "eq", "closed")
+        .or_raw("a.eq.1,b.gt.2")
+        .not_filter(|f| f.is("deleted_at", IsValue::NotNull))
+        .order_referenced("cities", "name", OrderDirection::Descending)
+        .limit_referenced("cities", 3)
+        .execute()
+        .await;
+    assert!(resp.error.is_none(), "{:?}", resp.error);
+}
+
+#[tokio::test]
+async fn unknown_filter_operator_is_never_sent() {
+    let server = MockServer::start().await;
+    catch_all(&server, 200).await;
+    let resp = qb(&server, "t")
+        .delete()
+        .filter("id", "eq&id=gt", "0")
+        .execute()
+        .await;
+    assert!(resp.error.is_some());
+    let resp = qb(&server, "t").select("*").range(5, 1).execute().await;
+    assert!(resp.error.is_some());
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+/// Wave 2: RPC over GET with filters/modifiers on a set-returning function.
+#[tokio::test]
+async fn rpc_get_with_filters() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/rpc/list_cities"))
+        .and(query_param("country", "NZ"))
+        .and(query_param("population", "gt.1000"))
+        .and(query_param("limit", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"name": "Auckland"}])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let resp = RpcBuilder::new(
+        rest(&server.uri(), "public"),
+        "public".into(),
+        "list_cities".into(),
+        json!({"country": "NZ"}),
+    )
+    .unwrap()
+    .get()
+    .gt("population", 1000)
+    .limit(2)
+    .execute()
+    .await;
+    assert!(resp.error.is_none(), "{:?}", resp.error);
+    assert_eq!(resp.data.len(), 1);
+}
+
+#[tokio::test]
+async fn rpc_head_returns_count() {
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .and(path("/rest/v1/rpc/f"))
+        .and(header("prefer", "count=planned"))
+        .respond_with(ResponseTemplate::new(200).insert_header("content-range", "*/42"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let resp = RpcBuilder::new(
+        rest(&server.uri(), "public"),
+        "public".into(),
+        "f".into(),
+        json!({}),
+    )
+    .unwrap()
+    .head()
+    .count_option(CountOption::Planned)
+    .execute()
+    .await;
+    assert!(resp.error.is_none(), "{:?}", resp.error);
+    assert_eq!(resp.count, Some(42));
+}
+
+/// Wave 2: the scalar-RPC fallback spliced the function name into JSON
+/// text unescaped.
+#[tokio::test]
+async fn scalar_rpc_fallback_escapes_function_name() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("7"))
+        .mount(&server)
+        .await;
+    // `validate_identifier` allows a backslash; it must not break the JSON.
+    let resp = RpcBuilder::new(
+        rest(&server.uri(), "public"),
+        "public".into(),
+        "odd\\name".into(),
+        json!({}),
+    )
+    .unwrap()
+    .execute()
+    .await;
+    assert!(resp.error.is_none(), "{:?}", resp.error);
+    assert_eq!(resp.data[0].get_value("odd\\name"), Some(&json!(7)));
+}
+
+#[tokio::test]
+async fn unparseable_body_is_truncated_in_error() {
+    let server = MockServer::start().await;
+    let big = format!("<html>{}</html>", "x".repeat(10_000));
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(big))
+        .mount(&server)
+        .await;
+    let resp = qb(&server, "t").select("*").execute().await;
+    let msg = resp.error.expect("must fail").to_string();
+    assert!(msg.len() < 1200, "error message is {} bytes", msg.len());
+    assert!(msg.contains("bytes total"), "{msg}");
+}
+
 #[cfg(feature = "direct-sql")]
 mod direct_sql {
     use supabase_client_query::*;

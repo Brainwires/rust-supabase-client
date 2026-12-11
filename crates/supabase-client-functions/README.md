@@ -8,8 +8,10 @@ Edge Functions client for supabase-client.
 
 - **`SupabaseClientFunctionsExt`** extension trait — adds `.functions()` to `SupabaseClient`
 - **`FunctionsClient`** — HTTP client for invoking Supabase Edge Functions (Deno/TypeScript)
-- JSON, binary, and text request/response bodies
-- Custom headers, authorization override, and region routing
+- JSON, binary, text, `multipart/form-data`, and streamed (native) request bodies
+- Streamed responses (`invoke_stream`) and Server-Sent Events (`invoke_sse`)
+- Errors keep the response status, headers and body (`FunctionsError::context()`)
+- Custom headers, authorization override, region routing (`FunctionRegion::Any` sends no `x-region`), and per-invocation timeouts
 - `set_auth()` to update default token for subsequent invocations; clients from `client.functions()` follow the signed-in session
 - Full HTTP method support (GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD)
 

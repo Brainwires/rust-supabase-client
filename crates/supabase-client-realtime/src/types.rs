@@ -226,6 +226,11 @@ pub struct BroadcastConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PresenceConfig {
     pub key: String,
+    /// Whether the server should track presence for this channel. Set when a
+    /// presence callback is registered or `ChannelBuilder::presence_enabled`
+    /// is called (realtime-js `config.presence.enabled`).
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 // ── Realtime Client Config ────────────────────────────────────────────────────
@@ -249,6 +254,12 @@ pub struct RealtimeConfig {
     pub headers: HashMap<String, String>,
     /// Timeout for establishing the WebSocket connection (default: 10s).
     pub connect_timeout: Duration,
+    /// Timeout for writing a single message to the WebSocket, and for the
+    /// HTTP broadcast fallback (default: 10s). A write that takes longer is
+    /// treated as a dead connection: it fails with
+    /// [`RealtimeError::SendTimeout`](crate::RealtimeError::SendTimeout) and
+    /// the client reconnects.
+    pub send_timeout: Duration,
 }
 
 impl RealtimeConfig {
@@ -261,12 +272,25 @@ impl RealtimeConfig {
             reconnect: ReconnectConfig::default(),
             headers: HashMap::new(),
             connect_timeout: Duration::from_secs(10),
+            send_timeout: Duration::from_secs(10),
         }
     }
 
     /// Set the WebSocket connect timeout.
     pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = timeout;
+        self
+    }
+
+    /// Set the per-message send timeout.
+    pub fn with_send_timeout(mut self, timeout: Duration) -> Self {
+        self.send_timeout = timeout;
+        self
+    }
+
+    /// Set the reconnect / channel rejoin backoff configuration.
+    pub fn with_reconnect(mut self, reconnect: ReconnectConfig) -> Self {
+        self.reconnect = reconnect;
         self
     }
 
@@ -287,6 +311,7 @@ impl fmt::Debug for RealtimeConfig {
             .field("reconnect", &self.reconnect)
             .field("headers", &RedactedHeaders(&self.headers))
             .field("connect_timeout", &self.connect_timeout)
+            .field("send_timeout", &self.send_timeout)
             .finish()
     }
 }
@@ -304,12 +329,37 @@ impl fmt::Debug for RedactedHeaders<'_> {
 }
 
 /// Reconnection backoff configuration.
+///
+/// The same backoff schedule is used for reconnecting the WebSocket and for
+/// rejoining a single channel after a `phx_error` or a join timeout
+/// (realtime-js `reconnectAfterMs`).
 #[derive(Debug, Clone)]
 pub struct ReconnectConfig {
     /// Backoff intervals to try in order.
     pub intervals: Vec<Duration>,
     /// Fallback interval once all intervals are exhausted.
     pub fallback: Duration,
+    /// Maximum number of consecutive reconnect attempts before the client
+    /// gives up (default `None`: retry forever with the capped backoff).
+    /// When it gives up, every channel is marked `Errored` and its status
+    /// callback gets `ChannelError`; a later `connect()` rejoins them.
+    pub max_attempts: Option<u32>,
+}
+
+impl ReconnectConfig {
+    /// Limit the number of consecutive reconnect attempts (`None` = forever).
+    pub fn with_max_attempts(mut self, max_attempts: Option<u32>) -> Self {
+        self.max_attempts = max_attempts;
+        self
+    }
+
+    /// Backoff delay before the zero-based `attempt`.
+    pub fn delay_for(&self, attempt: usize) -> Duration {
+        self.intervals
+            .get(attempt)
+            .copied()
+            .unwrap_or(self.fallback)
+    }
 }
 
 impl Default for ReconnectConfig {
@@ -322,6 +372,7 @@ impl Default for ReconnectConfig {
                 Duration::from_secs(10),
             ],
             fallback: Duration::from_secs(10),
+            max_attempts: None,
         }
     }
 }

@@ -22,11 +22,13 @@
 
 pub mod client;
 pub mod error;
+pub mod stream;
 pub mod types;
 
 // Re-exports for convenient access
 pub use client::FunctionsClient;
-pub use error::{FunctionsApiErrorResponse, FunctionsError};
+pub use error::{FunctionsApiErrorResponse, FunctionsError, FunctionsErrorContext};
+pub use stream::{FunctionStream, SseEvent, SseStream, MAX_SSE_BUFFER_BYTES};
 pub use types::*;
 
 use supabase_client_core::SupabaseClient;

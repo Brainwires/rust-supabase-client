@@ -19,8 +19,24 @@ pub trait Table: Sized + Send + serde::de::DeserializeOwned {
     /// All column names (including primary key).
     fn column_names() -> &'static [&'static str];
 
-    /// Columns that can be inserted (excludes auto-generated columns).
+    /// Columns that can be inserted (excludes auto-generated and read-only
+    /// columns).
     fn insertable_columns() -> &'static [&'static str];
+
+    /// Columns set by a typed UPDATE, in the order of
+    /// [`bind_update`](Self::bind_update).
+    ///
+    /// The default is every non-primary-key column of
+    /// [`column_names`](Self::column_names). `#[derive(Table)]` overrides it
+    /// to also leave out `auto_generate` and `read_only` columns.
+    fn updatable_columns() -> Vec<&'static str> {
+        let pk = Self::primary_key_columns();
+        Self::column_names()
+            .iter()
+            .filter(|c| !pk.contains(c))
+            .copied()
+            .collect()
+    }
 
     /// Map a Rust field name to its database column name.
     fn field_to_column(field: &str) -> Option<&'static str>;
@@ -31,7 +47,8 @@ pub trait Table: Sized + Send + serde::de::DeserializeOwned {
     /// Extract insert values as SqlParam in the order of `insertable_columns()`.
     fn bind_insert(&self) -> Vec<SqlParam>;
 
-    /// Extract all non-primary-key values as SqlParam for UPDATE SET clauses.
+    /// Extract the values of [`updatable_columns`](Self::updatable_columns)
+    /// as SqlParam for UPDATE SET clauses.
     fn bind_update(&self) -> Vec<SqlParam>;
 
     /// Extract primary key values as SqlParam.

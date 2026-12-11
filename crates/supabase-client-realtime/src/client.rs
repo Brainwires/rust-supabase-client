@@ -1,14 +1,15 @@
 use std::collections::HashMap;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use futures_util::future::{select, Either};
 use serde_json::{json, Value};
 use supabase_client_core::platform::{self, SpawnHandle};
 use supabase_client_core::AccessToken;
-use tokio::sync::{broadcast, oneshot, Mutex, Notify, RwLock};
-use tracing::{debug, info, trace, warn};
+use tokio::sync::{broadcast, oneshot, Mutex, Notify};
+use tracing::{debug, error, info, trace, warn};
 
 use crate::callback::Binding;
 use crate::channel::{ChannelBuilder, RealtimeChannel};
@@ -18,7 +19,7 @@ use crate::protocol::{self, RefCounter};
 use crate::transport::{self, WsMessage, WsRead, WsSink};
 use crate::types::{
     BroadcastConfig, ChannelState, PhoenixMessage, PostgresChangePayload, PostgresChangesEvent,
-    PresenceDiff, RealtimeConfig, SubscriptionStatus,
+    PostgresChangesFilter, PresenceDiff, RealtimeConfig, SubscriptionStatus,
 };
 
 // ── ClientSender ──────────────────────────────────────────────────────────────
@@ -39,6 +40,13 @@ impl ClientSender {
         self.inner.upgrade().ok_or(RealtimeError::ConnectionClosed)
     }
 
+    /// Whether the client exists and its WebSocket is up.
+    pub(crate) fn is_connected(&self) -> bool {
+        self.inner
+            .upgrade()
+            .is_some_and(|inner| inner.connected.load(Ordering::SeqCst))
+    }
+
     /// Register a channel and send phx_join, waiting for acknowledgement.
     ///
     /// The channel is only kept registered if the join succeeds.
@@ -51,40 +59,135 @@ impl ClientSender {
         let topic = channel.topic().to_string();
 
         // Check and register under one lock so two concurrent subscribes to
-        // the same topic cannot both pass the check.
+        // the same topic cannot both pass the check. The channel is stamped
+        // with the current connection generation here, so the rejoin task
+        // of a connection established just before does not take it for a
+        // channel of an older connection and join it a second time.
         {
-            let mut channels = inner.channels.write().await;
+            let mut channels = inner.channels_mut();
             if channels.contains_key(&topic) {
                 return Err(RealtimeError::ChannelAlreadyExists(topic));
             }
-            channels.insert(topic.clone(), channel.clone());
+            channel
+                .inner
+                .join_gen
+                .store(inner.conn_gen.load(Ordering::SeqCst), Ordering::SeqCst);
+            channels.insert(topic, channel.clone());
         }
+        drop(inner);
 
-        let result = join_channel(&inner, &channel, timeout_dur).await;
+        let result = join_channel(&self.inner, &channel, timeout_dur).await;
         if result.is_err() {
-            forget_channel(&inner, &channel).await;
+            if let Some(inner) = self.inner.upgrade() {
+                inner.unregister(&channel);
+            }
         }
         result
     }
 
     /// Remove a channel from the client's registry (if it is still the one
     /// registered under its topic).
-    pub(crate) async fn forget_channel(&self, channel: &RealtimeChannel) {
+    pub(crate) fn forget_channel(&self, channel: &RealtimeChannel) {
         if let Some(inner) = self.inner.upgrade() {
-            forget_channel(&inner, channel).await;
+            inner.unregister(channel);
         }
     }
 
+    /// Send a broadcast over the WebSocket. With `ack` set, wait that long
+    /// for the server's reply.
     pub(crate) async fn send_broadcast(
         &self,
         topic: &str,
         event: &str,
         payload: Value,
         join_ref: &str,
+        ack: Option<Duration>,
     ) -> Result<(), RealtimeError> {
         let inner = self.upgrade()?;
         let msg = protocol::build_broadcast(topic, event, payload, join_ref, &inner.ref_counter);
-        send_message(&inner, msg).await
+        let Some(ack_timeout) = ack else {
+            return send_message(&inner, msg).await;
+        };
+
+        let ref_id = msg
+            .msg_ref
+            .clone()
+            .ok_or_else(|| RealtimeError::Internal("broadcast without ref".to_string()))?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        inner.pending_replies().insert(ref_id.clone(), reply_tx);
+        if let Err(e) = send_message(&inner, msg).await {
+            inner.pending_replies().remove(&ref_id);
+            return Err(e);
+        }
+        drop(inner);
+
+        match platform::timeout(ack_timeout, reply_rx).await {
+            Ok(Ok(reply)) => {
+                if reply_status(&reply) == "ok" {
+                    Ok(())
+                } else {
+                    Err(RealtimeError::ServerError(reply_error_reason(&reply)))
+                }
+            }
+            // Reply sender dropped: the connection went away.
+            Ok(Err(_)) => Err(RealtimeError::ConnectionClosed),
+            Err(_) => {
+                if let Some(inner) = self.inner.upgrade() {
+                    inner.pending_replies().remove(&ref_id);
+                }
+                Err(RealtimeError::AckTimeout(ack_timeout))
+            }
+        }
+    }
+
+    /// Broadcast through the REST endpoint (`POST /realtime/v1/api/broadcast`)
+    /// for a channel that is not joined; realtime-js does the same.
+    pub(crate) async fn send_broadcast_http(
+        &self,
+        sub_topic: &str,
+        event: &str,
+        payload: Value,
+        is_private: bool,
+        timeout_dur: Duration,
+    ) -> Result<(), RealtimeError> {
+        let inner = self.upgrade()?;
+        let url = build_broadcast_http_url(&inner.config.url)?;
+        let api_key = inner.config.api_key.clone();
+        let token = inner
+            .current_access_token()
+            .unwrap_or_else(|| api_key.clone());
+        let body = json!({
+            "messages": [{
+                "topic": sub_topic,
+                "event": event,
+                "payload": payload,
+                "private": is_private,
+            }]
+        });
+        let request = inner
+            .http_client()?
+            .post(url)
+            .header("apikey", api_key)
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&body)
+            .send();
+        drop(inner);
+
+        debug!(
+            topic = sub_topic,
+            event, "Sending broadcast over HTTP (channel not joined)"
+        );
+        let response = platform::timeout(timeout_dur, request)
+            .await
+            .map_err(|_| RealtimeError::SendTimeout(timeout_dur))??;
+        let status = response.status();
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(RealtimeError::ServerError(format!(
+                "broadcast rejected with HTTP {status}"
+            )))
+        }
     }
 
     pub(crate) async fn send_presence_track(
@@ -130,41 +233,82 @@ impl ClientSender {
     }
 }
 
+/// Write one message to the WebSocket, bounded by `config.send_timeout`
+/// (the wait for the sink lock included, so one stalled write cannot block
+/// the heartbeat forever). A timed-out write means the connection is dead:
+/// the reader is told to reconnect.
 async fn send_message(
     inner: &RealtimeClientInner,
     msg: PhoenixMessage,
 ) -> Result<(), RealtimeError> {
     let text = serde_json::to_string(&msg)?;
-    let mut ws = inner.ws_write.lock().await;
-    let sink = ws.as_mut().ok_or(RealtimeError::ConnectionClosed)?;
-    trace!(topic = %msg.topic, event = %msg.event, "Sending WS message");
-    transport::send_text(sink, text).await
-}
-
-/// Remove `channel` from the registry if it is the entry under its topic.
-async fn forget_channel(inner: &RealtimeClientInner, channel: &RealtimeChannel) {
-    let mut channels = inner.channels.write().await;
-    if channels
-        .get(channel.topic())
-        .is_some_and(|c| Arc::ptr_eq(&c.inner, &channel.inner))
-    {
-        channels.remove(channel.topic());
+    let send_timeout = inner.config.send_timeout;
+    let send = async {
+        let mut ws = inner.ws_write.lock().await;
+        let sink = ws.as_mut().ok_or(RealtimeError::ConnectionClosed)?;
+        trace!(topic = %msg.topic, event = %msg.event, "Sending WS message");
+        transport::send_text(sink, text).await
+    };
+    match platform::timeout(send_timeout, send).await {
+        Ok(result) => result,
+        Err(_) => {
+            warn!(
+                topic = %msg.topic,
+                event = %msg.event,
+                "WebSocket send timed out; dropping connection to reconnect"
+            );
+            inner.force_reconnect.notify_waiters();
+            Err(RealtimeError::SendTimeout(send_timeout))
+        }
     }
 }
 
+fn reply_status(reply: &PhoenixMessage) -> &str {
+    reply
+        .payload
+        .get("status")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+}
+
+/// Human-readable reason of an error reply: `response.reason`, otherwise
+/// the whole response.
+fn reply_error_reason(reply: &PhoenixMessage) -> String {
+    let response = reply.payload.get("response");
+    response
+        .and_then(|r| r.get("reason"))
+        .and_then(|r| r.as_str())
+        .map(str::to_owned)
+        .or_else(|| {
+            response
+                .filter(|r| !r.is_null() && r.as_object().is_none_or(|o| !o.is_empty()))
+                .map(|r| r.to_string())
+        })
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+// ── Join ──────────────────────────────────────────────────────────────────────
+
 /// Send `phx_join` for a registered channel and wait for the reply.
 ///
-/// Used for the first subscribe and for every rejoin after a reconnect, so
-/// both store the new `join_ref`, register the pending reply, rebuild the
-/// postgres_changes id map and move the channel to `Joined`. The join payload
-/// carries the client's current access token (see
+/// Used for the first subscribe and for every rejoin, so both store the new
+/// `join_ref`, register the pending reply, rebuild the postgres_changes id
+/// map and move the channel to `Joined`. The join payload carries the
+/// client's current access token (see
 /// [`RealtimeClientInner::managed_access_token`]).
+///
+/// The client is held only while sending and after the reply, so a join
+/// waiting for its reply does not keep a dropped client alive.
 async fn join_channel(
-    inner: &RealtimeClientInner,
+    weak: &Weak<RealtimeClientInner>,
     channel: &RealtimeChannel,
     timeout_dur: Duration,
 ) -> Result<(), RealtimeError> {
+    let inner = weak.upgrade().ok_or(RealtimeError::ConnectionClosed)?;
     let topic = channel.topic().to_string();
+    if !inner.is_registered(channel) {
+        return Err(RealtimeError::ChannelNotFound(topic));
+    }
 
     let join_payload = {
         let mut jp = channel.inner.join_payload.write().await;
@@ -174,7 +318,16 @@ async fn join_channel(
         jp.clone()
     };
 
-    *channel.inner.state.write().await = ChannelState::Joining;
+    {
+        let mut state = channel.inner.state.write().await;
+        if *state == ChannelState::Leaving {
+            return Err(RealtimeError::InvalidChannelState {
+                expected: ChannelState::Joining,
+                actual: ChannelState::Leaving,
+            });
+        }
+        *state = ChannelState::Joining;
+    }
 
     let join_msg = protocol::build_join(&topic, &join_payload, &inner.ref_counter);
     let join_ref = join_msg
@@ -188,76 +341,191 @@ async fn join_channel(
         .store(inner.conn_gen.load(Ordering::SeqCst), Ordering::SeqCst);
 
     let (reply_tx, reply_rx) = oneshot::channel();
-    inner
-        .pending_replies
-        .lock()
-        .await
-        .insert(join_ref.clone(), reply_tx);
+    inner.pending_replies().insert(join_ref.clone(), reply_tx);
 
-    if let Err(e) = send_message(inner, join_msg).await {
-        inner.pending_replies.lock().await.remove(&join_ref);
-        *channel.inner.state.write().await = ChannelState::Errored;
+    if let Err(e) = send_message(&inner, join_msg).await {
+        inner.pending_replies().remove(&join_ref);
+        fail_join(channel, &join_ref).await;
         return Err(e);
     }
+    drop(inner);
 
     match platform::timeout(timeout_dur, reply_rx).await {
         Ok(Ok(reply)) => {
-            let status = reply
-                .payload
-                .get("status")
-                .and_then(|s| s.as_str())
-                .unwrap_or("");
-            if status == "ok" {
-                // Server-assigned postgres_changes IDs change on every join.
-                {
-                    let mut id_map = channel.inner.pg_change_id_map.write().await;
-                    id_map.clear();
-                    if let Some(pg_changes) = reply
-                        .payload
-                        .get("response")
-                        .and_then(|r| r.get("postgres_changes"))
-                        .and_then(|pc| pc.as_array())
-                    {
-                        for (index, entry) in pg_changes.iter().enumerate() {
-                            if let Some(server_id) = entry.get("id").and_then(|id| id.as_u64()) {
-                                id_map.insert(server_id, index);
-                            }
-                        }
-                    }
-                }
+            let Some(inner) = weak.upgrade() else {
+                fail_join(channel, &join_ref).await;
+                return Err(RealtimeError::ConnectionClosed);
+            };
+            // The channel may have been unsubscribed / removed, or rejoined
+            // by a newer join, while this join was in flight: its reply then
+            // must not revive it (no `Joined`, no `Subscribed` callback).
+            if !is_current_join(&inner, channel, &join_ref).await {
+                debug!(topic = %topic, "Ignoring join reply for a withdrawn join");
+                return Err(RealtimeError::ChannelNotFound(topic));
+            }
 
-                *channel.inner.state.write().await = ChannelState::Joined;
-                notify_status(channel, SubscriptionStatus::Subscribed, None).await;
-                Ok(())
-            } else {
+            if reply_status(&reply) != "ok" {
+                let reason = reply_error_reason(&reply);
                 *channel.inner.state.write().await = ChannelState::Errored;
-                let reason = reply
-                    .payload
-                    .get("response")
-                    .and_then(|r| r.get("reason"))
-                    .and_then(|r| r.as_str())
-                    .unwrap_or("unknown")
-                    .to_string();
                 notify_status(
                     channel,
                     SubscriptionStatus::ChannelError,
                     Some(RealtimeError::ServerError(reason.clone())),
                 )
                 .await;
-                Err(RealtimeError::ServerError(reason))
+                return Err(RealtimeError::ServerError(reason));
             }
+
+            if let Err(reason) = apply_join_reply(channel, &reply).await {
+                // Like realtime-js: leave the server-side channel we cannot
+                // route events for, and report the mismatch.
+                *channel.inner.state.write().await = ChannelState::Errored;
+                let leave = protocol::build_leave(&topic, &join_ref, &inner.ref_counter);
+                let _ = send_message(&inner, leave).await;
+                notify_status(
+                    channel,
+                    SubscriptionStatus::ChannelError,
+                    Some(RealtimeError::ServerError(reason.clone())),
+                )
+                .await;
+                return Err(RealtimeError::ServerError(reason));
+            }
+
+            *channel.inner.state.write().await = ChannelState::Joined;
+            channel.inner.cancel_rejoin();
+            notify_status(channel, SubscriptionStatus::Subscribed, None).await;
+            Ok(())
         }
         Ok(Err(_)) => {
             // Reply sender dropped: the connection went away.
-            *channel.inner.state.write().await = ChannelState::Errored;
+            fail_join(channel, &join_ref).await;
             Err(RealtimeError::ConnectionClosed)
         }
         Err(_) => {
-            *channel.inner.state.write().await = ChannelState::Errored;
-            inner.pending_replies.lock().await.remove(&join_ref);
-            notify_status(channel, SubscriptionStatus::TimedOut, None).await;
+            if let Some(inner) = weak.upgrade() {
+                inner.pending_replies().remove(&join_ref);
+            }
+            if fail_join(channel, &join_ref).await {
+                notify_status(channel, SubscriptionStatus::TimedOut, None).await;
+            }
             Err(RealtimeError::SubscribeTimeout(timeout_dur))
         }
+    }
+}
+
+/// Whether `join_ref` is still the channel's in-flight join: registered,
+/// `Joining`, and not replaced by a newer join.
+async fn is_current_join(
+    inner: &RealtimeClientInner,
+    channel: &RealtimeChannel,
+    join_ref: &str,
+) -> bool {
+    inner.is_registered(channel)
+        && *channel.inner.state.read().await == ChannelState::Joining
+        && channel.inner.join_ref.read().await.as_deref() == Some(join_ref)
+}
+
+/// Mark the in-flight join `join_ref` as failed (`Errored`), unless the
+/// channel moved on meanwhile (unsubscribed, closed by `disconnect()`, or
+/// rejoined). Returns whether the state was changed.
+async fn fail_join(channel: &RealtimeChannel, join_ref: &str) -> bool {
+    if channel.inner.join_ref.read().await.as_deref() != Some(join_ref) {
+        return false;
+    }
+    let mut state = channel.inner.state.write().await;
+    if *state != ChannelState::Joining {
+        return false;
+    }
+    *state = ChannelState::Errored;
+    true
+}
+
+/// Validate an `ok` join reply against the channel's postgres_changes
+/// bindings and rebuild the server-id → binding map. Idempotent: the reader
+/// applies it before forwarding the reply (so events that follow the reply
+/// on the wire are routed), and the join task applies it again to decide
+/// the outcome. On a mismatch the map is cleared and the reason returned.
+async fn apply_join_reply(channel: &RealtimeChannel, reply: &PhoenixMessage) -> Result<(), String> {
+    let filters = channel
+        .inner
+        .join_payload
+        .read()
+        .await
+        .config
+        .postgres_changes
+        .clone();
+    let server = reply
+        .payload
+        .get("response")
+        .and_then(|r| r.get("postgres_changes"))
+        .and_then(|pc| pc.as_array());
+    let result = match_server_bindings(&filters, server);
+    let mut id_map = channel.inner.pg_change_id_map.write().await;
+    match result {
+        Ok(map) => {
+            *id_map = map;
+            Ok(())
+        }
+        Err(reason) => {
+            id_map.clear();
+            Err(reason)
+        }
+    }
+}
+
+const BINDING_MISMATCH: &str = "mismatch between server and client bindings for postgres changes";
+
+/// Match the server's `postgres_changes` list (join reply) against the
+/// client's filters by position, as realtime-js does, and collect the
+/// server ids. The server echoes event/schema/table/filter with an `id`
+/// added; every field must agree. No list from the server means no
+/// postgres_changes bindings to validate.
+fn match_server_bindings(
+    client: &[PostgresChangesFilter],
+    server: Option<&Vec<Value>>,
+) -> Result<HashMap<u64, usize>, String> {
+    let mut id_map = HashMap::new();
+    let Some(server) = server else {
+        return Ok(id_map);
+    };
+    let field = |entry: &Value, name: &str| -> Option<String> {
+        entry.get(name).and_then(|v| v.as_str()).map(str::to_owned)
+    };
+    // `None` and `"*"` both mean "all tables"; an absent filter is no filter.
+    let norm = |v: Option<String>| v.filter(|s| !s.is_empty() && s != "*");
+
+    for (index, filter) in client.iter().enumerate() {
+        let Some(entry) = server.get(index) else {
+            return Err(BINDING_MISMATCH.to_string());
+        };
+        let event_ok = field(entry, "event").is_some_and(|e| e.eq_ignore_ascii_case(&filter.event));
+        let schema_ok = field(entry, "schema").is_some_and(|s| s == filter.schema);
+        let table_ok = norm(field(entry, "table")) == norm(filter.table.clone());
+        let filter_ok = norm(field(entry, "filter")) == norm(filter.filter.clone());
+        if !(event_ok && schema_ok && table_ok && filter_ok) {
+            warn!(
+                index,
+                client = ?filter,
+                server = %entry,
+                "postgres_changes binding returned by the server does not match the client's"
+            );
+            return Err(BINDING_MISMATCH.to_string());
+        }
+        if let Some(server_id) = entry.get("id").and_then(|id| id.as_u64()) {
+            id_map.insert(server_id, index);
+        }
+    }
+    Ok(id_map)
+}
+
+/// Run a user callback, containing a panic so the reader task survives it.
+fn guarded<F: FnOnce()>(topic: &str, callback: &str, f: F) {
+    if panic::catch_unwind(AssertUnwindSafe(f)).is_err() {
+        error!(
+            topic,
+            callback,
+            "Realtime callback panicked; the panic was caught and the reader keeps running"
+        );
     }
 }
 
@@ -266,9 +534,9 @@ pub(crate) async fn notify_status(
     status: SubscriptionStatus,
     error: Option<RealtimeError>,
 ) {
-    let status_cb = channel.inner.registry.status_callback.read().await;
-    if let Some(cb) = status_cb.as_ref() {
-        cb(status, error);
+    let status_cb = channel.inner.registry.status_callback.read().await.clone();
+    if let Some(cb) = status_cb {
+        guarded(channel.topic(), "status", || cb(status, error));
     }
 }
 
@@ -300,9 +568,12 @@ fn abort_task(handle: &mut SpawnHandle) {
 struct RealtimeClientInner {
     config: RealtimeConfig,
     ws_write: Mutex<Option<WsSink>>,
-    channels: RwLock<HashMap<String, RealtimeChannel>>,
+    /// Registered channels by topic. A std lock, never held across an
+    /// `.await`, so `RealtimeClient::channels()` can read it synchronously.
+    channels: std::sync::RwLock<HashMap<String, RealtimeChannel>>,
     ref_counter: RefCounter,
-    pending_replies: Mutex<HashMap<String, oneshot::Sender<PhoenixMessage>>>,
+    /// Waiters for `phx_reply` by `ref` (joins, acknowledged broadcasts).
+    pending_replies: std::sync::Mutex<HashMap<String, oneshot::Sender<PhoenixMessage>>>,
     connected: AtomicBool,
     intentional_disconnect: AtomicBool,
     shutdown_tx: broadcast::Sender<()>,
@@ -321,12 +592,15 @@ struct RealtimeClientInner {
     /// `ref` of the last heartbeat not yet acknowledged by the server.
     pending_heartbeat: std::sync::Mutex<Option<String>>,
     /// Wakes the reader loop to drop a connection that stopped answering
-    /// heartbeats, so it reconnects.
-    force_reconnect: Notify,
-    /// Handles of the background tasks, aborted on reconnect/disconnect.
+    /// heartbeats (or accepting writes), so it reconnects. Shared with the
+    /// reader task, which holds the client weakly.
+    force_reconnect: Arc<Notify>,
+    /// Handles of the background tasks, aborted on reconnect/disconnect/drop.
     tasks: std::sync::Mutex<Tasks>,
     /// Serializes `connect()` and `disconnect()`.
     connect_lock: Mutex<()>,
+    /// Client for the HTTP broadcast fallback, built on first use.
+    http: OnceLock<reqwest::Client>,
 }
 
 impl RealtimeClientInner {
@@ -369,11 +643,89 @@ impl RealtimeClientInner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
     }
+
+    fn pending_replies(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, oneshot::Sender<PhoenixMessage>>> {
+        self.pending_replies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn channels(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, RealtimeChannel>> {
+        self.channels.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn channels_mut(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, RealtimeChannel>> {
+        self.channels.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn channel_list(&self) -> Vec<RealtimeChannel> {
+        self.channels().values().cloned().collect()
+    }
+
+    fn channel_by_topic(&self, topic: &str) -> Option<RealtimeChannel> {
+        self.channels().get(topic).cloned()
+    }
+
+    /// Whether `channel` is the entry registered under its topic.
+    fn is_registered(&self, channel: &RealtimeChannel) -> bool {
+        self.channels()
+            .get(channel.topic())
+            .is_some_and(|c| Arc::ptr_eq(&c.inner, &channel.inner))
+    }
+
+    /// Remove `channel` from the registry if it is the entry under its topic.
+    fn unregister(&self, channel: &RealtimeChannel) {
+        let mut channels = self.channels_mut();
+        if channels
+            .get(channel.topic())
+            .is_some_and(|c| Arc::ptr_eq(&c.inner, &channel.inner))
+        {
+            channels.remove(channel.topic());
+        }
+    }
+
+    fn http_client(&self) -> Result<reqwest::Client, RealtimeError> {
+        if let Some(client) = self.http.get() {
+            return Ok(client.clone());
+        }
+        let client = supabase_client_core::http::client_builder().build()?;
+        Ok(self.http.get_or_init(|| client).clone())
+    }
+}
+
+impl Drop for RealtimeClientInner {
+    /// The last `RealtimeClient` handle is gone (background tasks hold the
+    /// client weakly, so they cannot keep it alive): stop the tasks and
+    /// close the socket instead of leaking both.
+    fn drop(&mut self) {
+        self.tasks
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .abort_all();
+        for channel in self
+            .channels
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            channel.inner.cancel_rejoin();
+        }
+        if let Some(sink) = self.ws_write.get_mut().take() {
+            transport::close_detached(sink);
+        }
+    }
 }
 
 /// Client for Supabase Realtime WebSocket connections.
 ///
-/// Wraps `Arc<Inner>` — cheaply cloneable, `Send + Sync`.
+/// Wraps `Arc<Inner>`: cheaply cloneable, and `Send + Sync` on native
+/// targets. On wasm32 it is neither (it owns a `web_sys::WebSocket`), like
+/// every value that holds a JS object.
+///
+/// Dropping the last handle stops the background tasks and closes the
+/// socket; channel handles do not keep the client alive.
 #[derive(Clone)]
 pub struct RealtimeClient {
     inner: Arc<RealtimeClientInner>,
@@ -401,13 +753,17 @@ impl RealtimeClient {
 
         let (shutdown_tx, _) = broadcast::channel(1);
 
+        // wasm32 is single-threaded and some fields are deliberately not Send/Sync
+        // there (the browser WebSocket and task handles);
+        // on native targets the inner struct is Send + Sync.
+        #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
         Ok(Self {
             inner: Arc::new(RealtimeClientInner {
                 config,
                 ws_write: Mutex::new(None),
-                channels: RwLock::new(HashMap::new()),
+                channels: std::sync::RwLock::new(HashMap::new()),
                 ref_counter: RefCounter::new(),
-                pending_replies: Mutex::new(HashMap::new()),
+                pending_replies: std::sync::Mutex::new(HashMap::new()),
                 connected: AtomicBool::new(false),
                 intentional_disconnect: AtomicBool::new(false),
                 shutdown_tx,
@@ -417,9 +773,10 @@ impl RealtimeClient {
                 conn_gen: AtomicU64::new(0),
                 reader_gen: AtomicU64::new(0),
                 pending_heartbeat: std::sync::Mutex::new(None),
-                force_reconnect: Notify::new(),
+                force_reconnect: Arc::new(Notify::new()),
                 tasks: std::sync::Mutex::new(Tasks::default()),
                 connect_lock: Mutex::new(()),
+                http: OnceLock::new(),
             }),
         })
     }
@@ -466,13 +823,12 @@ impl RealtimeClient {
         *self.inner.ws_write.lock().await = Some(write);
         self.inner.connected.store(true, Ordering::SeqCst);
 
-        // Spawn the reconnection-aware reader loop
+        // Spawn the reconnection-aware reader loop. It holds the client
+        // weakly: dropping the last handle must stop it, not the reverse.
         let reader_gen = self.inner.conn_gen.load(Ordering::SeqCst) + 1;
         self.inner.reader_gen.store(reader_gen, Ordering::SeqCst);
-        let inner = Arc::clone(&self.inner);
-        let reader = platform::spawn(async move {
-            run_reader_loop(inner, read, ws_url, reader_gen).await;
-        });
+        let weak = Arc::downgrade(&self.inner);
+        let reader = platform::spawn(run_reader_loop(weak, read, ws_url, reader_gen));
         {
             let mut tasks = self.inner.tasks();
             tasks.abort_all();
@@ -486,6 +842,11 @@ impl RealtimeClient {
     }
 
     /// Disconnect from the Realtime server.
+    ///
+    /// Registered channels are marked `Closed` and their status callbacks
+    /// get `Closed`; they stay registered and are rejoined by the next
+    /// [`connect`](Self::connect). Use [`remove_channel`](Self::remove_channel)
+    /// or [`RealtimeChannel::unsubscribe`] to drop them for good.
     pub async fn disconnect(&self) -> Result<(), RealtimeError> {
         let _guard = self.inner.connect_lock.lock().await;
         debug!("Disconnecting from Supabase Realtime");
@@ -509,10 +870,24 @@ impl RealtimeClient {
             *ws = None;
         }
 
-        // Clear pending replies
-        {
-            let mut pending = self.inner.pending_replies.lock().await;
-            pending.clear();
+        // Clear pending replies (their waiters get `ConnectionClosed`).
+        self.inner.pending_replies().clear();
+
+        // Close the channels (kept registered so connect() rejoins them).
+        for channel in self.inner.channel_list() {
+            channel.inner.cancel_rejoin();
+            let changed = {
+                let mut state = channel.inner.state.write().await;
+                if matches!(*state, ChannelState::Closed | ChannelState::Leaving) {
+                    false
+                } else {
+                    *state = ChannelState::Closed;
+                    true
+                }
+            };
+            if changed {
+                notify_status(&channel, SubscriptionStatus::Closed, None).await;
+            }
         }
 
         Ok(())
@@ -553,35 +928,31 @@ impl RealtimeClient {
         if state == ChannelState::Joined || state == ChannelState::Joining {
             let _ = channel.unsubscribe().await;
         }
+        channel.inner.cancel_rejoin();
         *channel.inner.state.write().await = ChannelState::Closed;
-        forget_channel(&self.inner, channel).await;
+        self.inner.unregister(channel);
         Ok(())
     }
 
     /// Remove all channels.
     pub async fn remove_all_channels(&self) -> Result<(), RealtimeError> {
-        let channels: Vec<RealtimeChannel> =
-            { self.inner.channels.read().await.values().cloned().collect() };
-        for ch in channels {
+        for ch in self.inner.channel_list() {
             self.remove_channel(&ch).await?;
         }
         Ok(())
     }
 
-    /// Get a list of all active channels.
+    /// Get a list of all registered channels.
     pub fn channels(&self) -> Vec<RealtimeChannel> {
-        // Use try_read to avoid blocking; if locked, return empty
-        match self.inner.channels.try_read() {
-            Ok(channels) => channels.values().cloned().collect(),
-            Err(_) => Vec::new(),
-        }
+        self.inner.channel_list()
     }
 
     /// Set the access token (user JWT) used for realtime authorization.
     ///
     /// The token is stored: channels created afterwards join with it, and
     /// every channel rejoined after a reconnect uses it. If connected, it is
-    /// also pushed to the server for each joined channel. Works while
+    /// also pushed to the server for each joined channel; a channel it could
+    /// not be pushed to is retried on the next heartbeat. Works while
     /// disconnected too (it is then only stored).
     ///
     /// Mirrors `supabase.realtime.setAuth(token)`.
@@ -591,8 +962,11 @@ impl RealtimeClient {
             .access_token
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(token.to_string());
-        *self.inner.synced_token() = Some(token.to_string());
-        apply_access_token(&self.inner, token).await
+        let result = apply_access_token(&self.inner, token).await;
+        if result.is_ok() {
+            *self.inner.synced_token() = Some(token.to_string());
+        }
+        result
     }
 
     /// Check if the client is currently connected.
@@ -602,48 +976,51 @@ impl RealtimeClient {
 }
 
 /// Put `token` in every registered channel's join payload and, if connected,
-/// push it to the server for each joined channel.
+/// push it to the server for each joined channel. Best effort per channel:
+/// every channel is attempted, the first failure is returned.
 async fn apply_access_token(inner: &RealtimeClientInner, token: &str) -> Result<(), RealtimeError> {
-    let channels: Vec<RealtimeChannel> =
-        { inner.channels.read().await.values().cloned().collect() };
-
-    for channel in &channels {
+    let mut first_error = None;
+    for channel in inner.channel_list() {
         channel.inner.join_payload.write().await.access_token = Some(token.to_string());
         if !inner.connected.load(Ordering::SeqCst) {
             continue;
         }
         let state = *channel.inner.state.read().await;
-        if state == ChannelState::Joined {
-            let join_ref = channel.inner.join_ref.read().await.clone();
-            if let Some(jr) = join_ref {
-                let msg =
-                    protocol::build_access_token(channel.topic(), token, &jr, &inner.ref_counter);
-                send_message(inner, msg).await?;
-            }
+        if state != ChannelState::Joined {
+            continue;
+        }
+        let join_ref = channel.inner.join_ref.read().await.clone();
+        let Some(jr) = join_ref else { continue };
+        let msg = protocol::build_access_token(channel.topic(), token, &jr, &inner.ref_counter);
+        if let Err(e) = send_message(inner, msg).await {
+            warn!(topic = %channel.topic(), error = %e, "Failed to push the access token");
+            first_error.get_or_insert(e);
         }
     }
-    Ok(())
+    match first_error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// Apply the managed access token to the channels if it changed since the
-/// last call (token refresh, sign-in or sign-out in the followed session).
-/// Called on every heartbeat.
+/// last successful sync (token refresh, sign-in or sign-out in the followed
+/// session). Called on every heartbeat; a failed push is retried on the
+/// next one because the token is only recorded as synced after success.
 async fn sync_access_token(inner: &RealtimeClientInner) -> Result<(), RealtimeError> {
     let Some(token) = inner.managed_access_token() else {
         return Ok(());
     };
-    {
-        let mut synced = inner.synced_token();
-        if synced.as_deref() == Some(token.as_str()) {
-            return Ok(());
-        }
-        *synced = Some(token.clone());
+    if inner.synced_token().as_deref() == Some(token.as_str()) {
+        return Ok(());
     }
     debug!("Access token changed; updating realtime channels");
-    apply_access_token(inner, &token).await
+    apply_access_token(inner, &token).await?;
+    *inner.synced_token() = Some(token);
+    Ok(())
 }
 
-// ── WebSocket URL Construction ────────────────────────────────────────────────
+// ── URL Construction ──────────────────────────────────────────────────────────
 
 /// Convert a Supabase HTTP URL to a WebSocket URL for the Realtime endpoint.
 pub(crate) fn build_ws_url(base_url: &str, api_key: &str) -> Result<String, RealtimeError> {
@@ -683,6 +1060,35 @@ pub(crate) fn build_ws_url(base_url: &str, api_key: &str) -> Result<String, Real
     Ok(parsed.to_string())
 }
 
+/// The REST broadcast endpoint for a Supabase URL:
+/// `{url}/realtime/v1/api/broadcast` (realtime-js `broadcastEndpointURL`).
+pub(crate) fn build_broadcast_http_url(base_url: &str) -> Result<String, RealtimeError> {
+    let mut parsed = url::Url::parse(base_url)?;
+    let http_scheme = match parsed.scheme() {
+        "http" | "ws" => "http",
+        "https" | "wss" => "https",
+        other => {
+            return Err(RealtimeError::InvalidConfig(format!(
+                "Unsupported URL scheme: {}",
+                other
+            )));
+        }
+    };
+    parsed
+        .set_scheme(http_scheme)
+        .map_err(|_| RealtimeError::InvalidConfig("Failed to set HTTP scheme".to_string()))?;
+    {
+        let mut path = parsed.path().to_string();
+        if !path.ends_with('/') {
+            path.push('/');
+        }
+        path.push_str("realtime/v1/api/broadcast");
+        parsed.set_path(&path);
+    }
+    parsed.set_query(None);
+    Ok(parsed.to_string())
+}
+
 /// Strip the query string from a URL before logging it: the realtime URL
 /// carries the API key as `?apikey=...`.
 pub(crate) fn redact_url_query(url: &str) -> &str {
@@ -697,7 +1103,12 @@ pub(crate) fn redact_url_query(url: &str) -> &str {
 fn on_connected(inner: &Arc<RealtimeClientInner>) {
     let conn_gen = inner.conn_gen.fetch_add(1, Ordering::SeqCst) + 1;
     *inner.pending_heartbeat() = None;
-    let heartbeat = spawn_heartbeat(Arc::clone(inner), conn_gen);
+    let heartbeat = spawn_heartbeat(
+        Arc::downgrade(inner),
+        conn_gen,
+        inner.shutdown_tx.subscribe(),
+        inner.config.heartbeat_interval,
+    );
     {
         let mut tasks = inner.tasks();
         if let Some(mut old) = tasks.heartbeat.replace(heartbeat) {
@@ -707,108 +1118,157 @@ fn on_connected(inner: &Arc<RealtimeClientInner>) {
     rejoin_channels(inner);
 }
 
+/// Resets `reader_gen` when the reader loop ends for any reason (normal
+/// exit, panic, abort), so `connect()` does not report "already connected"
+/// for a reader that is gone.
+struct ReaderGuard {
+    inner: Weak<RealtimeClientInner>,
+    reader_gen: u64,
+}
+
+impl Drop for ReaderGuard {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.upgrade() {
+            let _ = inner.reader_gen.compare_exchange(
+                self.reader_gen,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+    }
+}
+
+enum ReadOutcome {
+    /// `disconnect()` asked the reader to stop.
+    Shutdown,
+    /// The last client handle was dropped.
+    ClientDropped,
+    /// The connection is gone (closed, errored, or declared dead).
+    Lost,
+}
+
 /// Run the reader loop with auto-reconnect support.
 ///
-/// Reads from the WebSocket, handling messages. On disconnect (if not intentional),
-/// attempts reconnection with backoff and rejoins channels on success.
+/// Reads from the WebSocket, handling messages. On disconnect (if not
+/// intentional), attempts reconnection with backoff and rejoins channels on
+/// success. Holds the client weakly, upgrading per message, so the loop
+/// cannot keep a dropped client (and its socket) alive.
 async fn run_reader_loop(
-    inner: Arc<RealtimeClientInner>,
+    weak: Weak<RealtimeClientInner>,
     initial_read: WsRead,
     ws_url: String,
     reader_gen: u64,
 ) {
+    let _guard = ReaderGuard {
+        inner: weak.clone(),
+        reader_gen,
+    };
+    let (mut shutdown_rx, force_reconnect, config) = {
+        let Some(inner) = weak.upgrade() else { return };
+        (
+            inner.shutdown_tx.subscribe(),
+            Arc::clone(&inner.force_reconnect),
+            inner.config.clone(),
+        )
+    };
     let mut read = initial_read;
-    let mut shutdown_rx = inner.shutdown_tx.subscribe();
 
     loop {
         // Read messages until disconnect
-        let disconnected_by_shutdown =
-            read_until_disconnect(&inner, &mut read, &mut shutdown_rx).await;
-
-        if disconnected_by_shutdown || inner.intentional_disconnect.load(Ordering::SeqCst) {
-            break;
+        let outcome =
+            read_until_disconnect(&weak, &mut read, &mut shutdown_rx, &force_reconnect).await;
+        match outcome {
+            ReadOutcome::Shutdown | ReadOutcome::ClientDropped => break,
+            ReadOutcome::Lost => {}
         }
 
-        // The connection is gone: drop the dead sink and fail outstanding
-        // replies (their waiters get `ConnectionClosed`).
-        inner.connected.store(false, Ordering::SeqCst);
-        if let Some(mut sink) = inner.ws_write.lock().await.take() {
-            let _ = transport::send_close(&mut sink).await;
+        {
+            let Some(inner) = weak.upgrade() else { break };
+            if inner.intentional_disconnect.load(Ordering::SeqCst) {
+                break;
+            }
+            // The connection is gone: drop the dead sink and fail outstanding
+            // replies (their waiters get `ConnectionClosed`).
+            inner.connected.store(false, Ordering::SeqCst);
+            if let Some(mut sink) = inner.ws_write.lock().await.take() {
+                let _ = transport::send_close(&mut sink).await;
+            }
+            inner.pending_replies().clear();
+            *inner.pending_heartbeat() = None;
         }
-        inner.pending_replies.lock().await.clear();
-        *inner.pending_heartbeat() = None;
 
         // Attempt auto-reconnect with backoff
-        match attempt_reconnect(&inner, &ws_url).await {
+        match attempt_reconnect(&weak, &config, &ws_url).await {
             Some(new_read) => {
                 read = new_read;
+                let Some(inner) = weak.upgrade() else { break };
                 on_connected(&inner);
             }
             None => {
-                // All reconnect attempts failed
-                notify_all_channels_closed(&inner).await;
+                // Gave up (max attempts) or the client is gone.
+                if let Some(inner) = weak.upgrade() {
+                    notify_all_channels_errored(&inner).await;
+                }
                 break;
             }
         }
     }
-
-    let _ = inner
-        .reader_gen
-        .compare_exchange(reader_gen, 0, Ordering::SeqCst, Ordering::SeqCst);
 }
 
 /// Read messages from the WebSocket until it disconnects or shutdown is signaled.
-/// Returns `true` if shutdown was requested, `false` if the connection was lost.
 async fn read_until_disconnect(
-    inner: &RealtimeClientInner,
+    weak: &Weak<RealtimeClientInner>,
     read: &mut WsRead,
     shutdown_rx: &mut broadcast::Receiver<()>,
-) -> bool {
+    force_reconnect: &Notify,
+) -> ReadOutcome {
     loop {
         // Use futures_util::select instead of tokio::select! for WASM compatibility
         let recv_fut = transport::recv_message(read);
         let shutdown_fut = shutdown_rx.recv();
-        let dead_fut = inner.force_reconnect.notified();
+        let dead_fut = force_reconnect.notified();
 
         futures_util::pin_mut!(recv_fut);
         futures_util::pin_mut!(shutdown_fut);
         futures_util::pin_mut!(dead_fut);
 
         match select(recv_fut, select(shutdown_fut, dead_fut)).await {
-            Either::Left((msg, _)) => match msg {
-                Some(Ok(WsMessage::Text(text))) => {
-                    handle_message(inner, &text).await;
-                }
-                Some(Ok(WsMessage::Close)) => {
-                    debug!("WebSocket closed by server");
-                    inner.connected.store(false, Ordering::SeqCst);
-                    return false;
-                }
-                Some(Ok(WsMessage::Ping(data))) => {
-                    let mut ws = inner.ws_write.lock().await;
-                    if let Some(sink) = ws.as_mut() {
-                        let _ = transport::send_pong(sink, data).await;
+            Either::Left((msg, _)) => {
+                let Some(inner) = weak.upgrade() else {
+                    return ReadOutcome::ClientDropped;
+                };
+                match msg {
+                    Some(Ok(WsMessage::Text(text))) => {
+                        handle_message(&inner, &text).await;
+                    }
+                    Some(Ok(WsMessage::Close)) => {
+                        debug!("WebSocket closed by server");
+                        inner.connected.store(false, Ordering::SeqCst);
+                        return ReadOutcome::Lost;
+                    }
+                    Some(Err(e)) => {
+                        warn!(error = %e, "WebSocket read error");
+                        inner.connected.store(false, Ordering::SeqCst);
+                        return ReadOutcome::Lost;
+                    }
+                    None => {
+                        debug!("WebSocket stream ended");
+                        inner.connected.store(false, Ordering::SeqCst);
+                        return ReadOutcome::Lost;
                     }
                 }
-                Some(Err(e)) => {
-                    warn!(error = %e, "WebSocket read error");
-                    inner.connected.store(false, Ordering::SeqCst);
-                    return false;
-                }
-                None => {
-                    debug!("WebSocket stream ended");
-                    inner.connected.store(false, Ordering::SeqCst);
-                    return false;
-                }
-            },
+            }
             Either::Right((Either::Left(_), _)) => {
                 debug!("Reader task shutting down");
-                return true;
+                return ReadOutcome::Shutdown;
             }
             Either::Right((Either::Right(_), _)) => {
-                warn!("Heartbeat not acknowledged; dropping connection to reconnect");
-                inner.connected.store(false, Ordering::SeqCst);
-                return false;
+                warn!("Connection declared dead (heartbeat or send); reconnecting");
+                if let Some(inner) = weak.upgrade() {
+                    inner.connected.store(false, Ordering::SeqCst);
+                }
+                return ReadOutcome::Lost;
             }
         }
     }
@@ -818,10 +1278,14 @@ async fn read_until_disconnect(
 ///
 /// Every interval it checks that the previous heartbeat was acknowledged;
 /// if not, the connection is considered dead and the reader is told to
-/// reconnect. The task exits as soon as a newer connection replaces it.
-fn spawn_heartbeat(inner: Arc<RealtimeClientInner>, conn_gen: u64) -> SpawnHandle {
-    let mut shutdown_rx = inner.shutdown_tx.subscribe();
-    let heartbeat_interval = inner.config.heartbeat_interval;
+/// reconnect. The task exits as soon as a newer connection replaces it, or
+/// the client is dropped (it holds the client weakly).
+fn spawn_heartbeat(
+    weak: Weak<RealtimeClientInner>,
+    conn_gen: u64,
+    mut shutdown_rx: broadcast::Receiver<()>,
+    heartbeat_interval: Duration,
+) -> SpawnHandle {
     platform::spawn(async move {
         loop {
             // Sleep for heartbeat interval, racing against shutdown
@@ -832,6 +1296,7 @@ fn spawn_heartbeat(inner: Arc<RealtimeClientInner>, conn_gen: u64) -> SpawnHandl
 
             match select(sleep_fut, shutdown_fut).await {
                 Either::Left(_) => {
+                    let Some(inner) = weak.upgrade() else { break };
                     if inner.conn_gen.load(Ordering::SeqCst) != conn_gen
                         || !inner.connected.load(Ordering::SeqCst)
                     {
@@ -863,26 +1328,33 @@ fn spawn_heartbeat(inner: Arc<RealtimeClientInner>, conn_gen: u64) -> SpawnHandl
     })
 }
 
-/// Attempt to reconnect with backoff intervals from config.
-/// Returns the new read half on success, or None if all attempts failed.
-async fn attempt_reconnect(inner: &Arc<RealtimeClientInner>, ws_url: &str) -> Option<WsRead> {
-    let config = &inner.config;
-
-    // Build iterator: configured intervals, then repeat fallback
-    let intervals = config
-        .reconnect
-        .intervals
-        .iter()
-        .copied()
-        .chain(std::iter::repeat(config.reconnect.fallback));
-
-    let max_attempts = config.reconnect.intervals.len() + 3;
-
-    for (attempt, delay) in intervals.enumerate().take(max_attempts) {
-        if inner.intentional_disconnect.load(Ordering::SeqCst) {
+/// Attempt to reconnect with the configured backoff, forever unless
+/// `reconnect.max_attempts` is set. Returns the new read half on success, or
+/// `None` when giving up or when the client was dropped meanwhile.
+async fn attempt_reconnect(
+    weak: &Weak<RealtimeClientInner>,
+    config: &RealtimeConfig,
+    ws_url: &str,
+) -> Option<WsRead> {
+    let mut attempt: u32 = 0;
+    loop {
+        if config
+            .reconnect
+            .max_attempts
+            .is_some_and(|max| attempt >= max)
+        {
+            warn!(attempts = attempt, "All reconnect attempts exhausted");
+            return None;
+        }
+        if weak
+            .upgrade()?
+            .intentional_disconnect
+            .load(Ordering::SeqCst)
+        {
             return None;
         }
 
+        let delay = config.reconnect.delay_for(attempt as usize);
         info!(
             attempt = attempt + 1,
             delay_ms = delay.as_millis(),
@@ -890,6 +1362,7 @@ async fn attempt_reconnect(inner: &Arc<RealtimeClientInner>, ws_url: &str) -> Op
         );
         platform::sleep(delay).await;
 
+        let inner = weak.upgrade()?;
         if inner.intentional_disconnect.load(Ordering::SeqCst) {
             return None;
         }
@@ -905,46 +1378,90 @@ async fn attempt_reconnect(inner: &Arc<RealtimeClientInner>, ws_url: &str) -> Op
                 warn!(error = %e, attempt = attempt + 1, "Reconnect attempt failed");
             }
         }
+        attempt = attempt.saturating_add(1);
     }
-
-    warn!("All reconnect attempts exhausted");
-    None
 }
 
-/// Rejoin every registered channel that was joined (or joining / errored) on
-/// an older connection, after a (re)connect. Channels whose join was already
-/// sent on the current connection are left alone. Each rejoin runs in its own
-/// task because it waits for a reply that the reader loop delivers.
+/// Rejoin every registered channel whose last join was sent on an older
+/// connection, after a (re)connect: joined, errored, and channels closed by
+/// `disconnect()`; only channels being left are skipped. Each rejoin runs in
+/// its own task because it waits for a reply that the reader loop delivers.
 fn rejoin_channels(inner: &Arc<RealtimeClientInner>) {
     let weak = Arc::downgrade(inner);
-    let timeout_dur = inner.config.subscribe_timeout;
     platform::spawn(async move {
         let Some(inner) = weak.upgrade() else { return };
-        let channels: Vec<RealtimeChannel> =
-            { inner.channels.read().await.values().cloned().collect() };
+        let channels = inner.channel_list();
         let current_gen = inner.conn_gen.load(Ordering::SeqCst);
+        drop(inner);
         for channel in channels {
             let state = *channel.inner.state.read().await;
-            if matches!(
-                state,
-                ChannelState::Joined | ChannelState::Joining | ChannelState::Errored
-            ) && channel.inner.join_gen.load(Ordering::SeqCst) != current_gen
+            if state != ChannelState::Leaving
+                && channel.inner.join_gen.load(Ordering::SeqCst) != current_gen
             {
                 debug!(topic = %channel.topic(), "Rejoining channel after reconnect");
-                let inner = Arc::clone(&inner);
-                platform::spawn(async move {
-                    if let Err(e) = join_channel(&inner, &channel, timeout_dur).await {
-                        warn!(topic = %channel.topic(), error = %e, "Failed to rejoin channel");
-                    }
-                });
+                platform::spawn(rejoin(weak.clone(), channel));
             }
         }
     });
 }
 
+/// Rejoin `channel` once. On a join timeout the next attempt is scheduled
+/// with backoff (realtime-js `rejoinTimer`); a lost connection is left to
+/// the reconnect path, and an error reply to the user (`ChannelError`).
+async fn rejoin(weak: Weak<RealtimeClientInner>, channel: RealtimeChannel) {
+    let timeout_dur = channel.inner.timeout;
+    match join_channel(&weak, &channel, timeout_dur).await {
+        Ok(()) => {}
+        Err(RealtimeError::SubscribeTimeout(_)) => {
+            warn!(topic = %channel.topic(), "Channel rejoin timed out");
+            if let Some(inner) = weak.upgrade() {
+                schedule_rejoin(&inner, channel);
+            }
+        }
+        Err(e) => {
+            warn!(topic = %channel.topic(), error = %e, "Failed to rejoin channel");
+        }
+    }
+}
+
+/// Schedule a rejoin of an `Errored` channel after the backoff for its
+/// attempt count. Cancelled by `ChannelInner::cancel_rejoin` (successful
+/// join, unsubscribe, disconnect). Not connected when the timer fires: the
+/// reconnect path rejoins every registered channel itself.
+fn schedule_rejoin(inner: &Arc<RealtimeClientInner>, channel: RealtimeChannel) {
+    if !inner.is_registered(&channel) {
+        return;
+    }
+    let attempt = channel.inner.rejoin_attempt.fetch_add(1, Ordering::SeqCst);
+    let delay = inner.config.reconnect.delay_for(attempt as usize);
+    let rejoin_gen = channel.inner.rejoin_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let weak = Arc::downgrade(inner);
+    debug!(
+        topic = %channel.topic(),
+        attempt = attempt + 1,
+        delay_ms = delay.as_millis(),
+        "Scheduling channel rejoin"
+    );
+    platform::spawn(async move {
+        platform::sleep(delay).await;
+        if channel.inner.rejoin_gen.load(Ordering::SeqCst) != rejoin_gen {
+            return;
+        }
+        let Some(inner) = weak.upgrade() else { return };
+        if !inner.is_registered(&channel) || !inner.connected.load(Ordering::SeqCst) {
+            return;
+        }
+        if *channel.inner.state.read().await != ChannelState::Errored {
+            return;
+        }
+        drop(inner);
+        rejoin(weak, channel).await;
+    });
+}
+
 // ── Message Routing ───────────────────────────────────────────────────────────
 
-async fn handle_message(inner: &RealtimeClientInner, text: &str) {
+async fn handle_message(inner: &Arc<RealtimeClientInner>, text: &str) {
     let msg: PhoenixMessage = match serde_json::from_str(text) {
         Ok(m) => m,
         Err(e) => {
@@ -983,28 +1500,31 @@ async fn handle_phx_reply(inner: &RealtimeClientInner, msg: PhoenixMessage) {
         }
         return;
     }
-    // Check if this is a reply to a join (ref matches join_ref)
-    if let Some(ref ref_id) = msg.msg_ref {
-        let mut pending = inner.pending_replies.lock().await;
-        if let Some(tx) = pending.remove(ref_id) {
-            let _ = tx.send(msg);
-            return;
+    let Some(ref_id) = msg.msg_ref.clone() else {
+        return;
+    };
+    let waiter = inner.pending_replies().remove(&ref_id);
+    let Some(tx) = waiter else {
+        trace!(topic = %msg.topic, msg_ref = %ref_id, "Reply without a waiter");
+        return;
+    };
+
+    // A join reply (`ref` == `join_ref`): build the postgres_changes id map
+    // here, before the join task sees the reply, so a change event that
+    // follows the reply on the wire is routed to its binding.
+    if msg.join_ref.as_deref() == Some(ref_id.as_str()) && reply_status(&msg) == "ok" {
+        if let Some(channel) = inner.channel_by_topic(&msg.topic) {
+            if channel.inner.join_ref.read().await.as_deref() == Some(ref_id.as_str()) {
+                let _ = apply_join_reply(&channel, &msg).await;
+            }
         }
     }
-    // Check if it's a reply by join_ref
-    if let Some(ref join_ref) = msg.join_ref {
-        let mut pending = inner.pending_replies.lock().await;
-        if let Some(tx) = pending.remove(join_ref) {
-            let _ = tx.send(msg);
-        }
-    }
+    let _ = tx.send(msg);
 }
 
 async fn handle_postgres_changes(inner: &RealtimeClientInner, msg: PhoenixMessage) {
-    let channels = inner.channels.read().await;
-    let channel = match channels.get(&msg.topic) {
-        Some(ch) => ch,
-        None => return,
+    let Some(channel) = inner.channel_by_topic(&msg.topic) else {
+        return;
     };
 
     // Parse the payload — the actual data is nested under the message
@@ -1031,19 +1551,26 @@ async fn handle_postgres_changes(inner: &RealtimeClientInner, msg: PhoenixMessag
     };
 
     // Resolve server IDs to filter indices. When the join reply listed
-    // server IDs, an event only reaches the bindings whose IDs it carries;
-    // without known IDs, fall back to matching on the event type alone.
-    let id_map = channel.inner.pg_change_id_map.read().await;
-    let filter_by_id = ids_val.is_some() && !id_map.is_empty();
-    let matched_indices: Vec<usize> = match ids_val {
-        Some(ids) => ids
-            .iter()
-            .filter_map(|id| id.as_u64())
-            .filter_map(|server_id| id_map.get(&server_id).copied())
-            .collect(),
-        None => Vec::new(),
+    // server IDs, an event only reaches the bindings whose IDs it carries
+    // (an event without ids then reaches none); only without known IDs is
+    // the event type alone decisive (realtime-js semantics).
+    let matched_indices: Option<Vec<usize>> = {
+        let id_map = channel.inner.pg_change_id_map.read().await;
+        if id_map.is_empty() {
+            None
+        } else {
+            Some(
+                ids_val
+                    .map(|ids| {
+                        ids.iter()
+                            .filter_map(|id| id.as_u64())
+                            .filter_map(|server_id| id_map.get(&server_id).copied())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            )
+        }
     };
-    drop(id_map);
 
     // Dispatch to matching bindings
     let bindings = channel.inner.registry.bindings.read().await;
@@ -1055,7 +1582,9 @@ async fn handle_postgres_changes(inner: &RealtimeClientInner, msg: PhoenixMessag
         } = binding
         {
             // Check if this binding's filter_index matches
-            let matches_id = !filter_by_id || matched_indices.contains(filter_index);
+            let matches_id = matched_indices
+                .as_ref()
+                .is_none_or(|matched| matched.contains(filter_index));
 
             // Check event type matches
             let event_matches = match event {
@@ -1066,17 +1595,17 @@ async fn handle_postgres_changes(inner: &RealtimeClientInner, msg: PhoenixMessag
             };
 
             if matches_id && event_matches {
-                callback(payload.clone());
+                guarded(channel.topic(), "postgres_changes", || {
+                    callback(payload.clone())
+                });
             }
         }
     }
 }
 
 async fn handle_broadcast(inner: &RealtimeClientInner, msg: PhoenixMessage) {
-    let channels = inner.channels.read().await;
-    let channel = match channels.get(&msg.topic) {
-        Some(ch) => ch,
-        None => return,
+    let Some(channel) = inner.channel_by_topic(&msg.topic) else {
+        return;
     };
 
     let event = msg
@@ -1093,37 +1622,40 @@ async fn handle_broadcast(inner: &RealtimeClientInner, msg: PhoenixMessage) {
             callback,
         } = binding
         {
-            if bind_event == event {
-                callback(payload.clone());
+            if bind_event == "*" || bind_event.eq_ignore_ascii_case(event) {
+                guarded(channel.topic(), "broadcast", || callback(payload.clone()));
             }
         }
     }
 }
 
 async fn handle_presence_state(inner: &RealtimeClientInner, msg: PhoenixMessage) {
-    let channels = inner.channels.read().await;
-    let channel = match channels.get(&msg.topic) {
-        Some(ch) => ch,
-        None => return,
+    let Some(channel) = inner.channel_by_topic(&msg.topic) else {
+        return;
     };
 
+    let join_ref = channel.inner.join_ref.read().await.clone();
     let new_state = presence::apply_state(msg.payload);
-    *channel.inner.presence_state.write().await = new_state.clone();
-
-    // Dispatch sync callbacks
-    let bindings = channel.inner.registry.bindings.read().await;
-    for binding in bindings.iter() {
-        if let Binding::PresenceSync(callback) = binding {
-            callback(&new_state);
+    let (joins, leaves, state) = {
+        let mut state = channel.inner.presence_state.write().await;
+        let (mut joins, mut leaves) = presence::sync_state(&mut state, new_state);
+        // Diffs that arrived before this state belong after it.
+        let pending = std::mem::take(&mut *channel.inner.pending_presence_diffs.write().await);
+        for diff in pending {
+            let (j, l) = presence::apply_diff(&mut state, diff);
+            joins.extend(j);
+            leaves.extend(l);
         }
-    }
+        (joins, leaves, state.clone())
+    };
+    *channel.inner.presence_join_ref.write().await = join_ref;
+
+    dispatch_presence(&channel, &joins, &leaves, &state).await;
 }
 
 async fn handle_presence_diff(inner: &RealtimeClientInner, msg: PhoenixMessage) {
-    let channels = inner.channels.read().await;
-    let channel = match channels.get(&msg.topic) {
-        Some(ch) => ch,
-        None => return,
+    let Some(channel) = inner.channel_by_topic(&msg.topic) else {
+        return;
     };
 
     let diff: PresenceDiff = match serde_json::from_value(msg.payload) {
@@ -1134,82 +1666,168 @@ async fn handle_presence_diff(inner: &RealtimeClientInner, msg: PhoenixMessage) 
         }
     };
 
-    let (joins, leaves) = {
+    // Until the presence_state of the current join arrived, diffs are
+    // buffered and applied on top of it (realtime-js `inPendingSyncState`).
+    let in_pending_sync = {
+        let synced = channel.inner.presence_join_ref.read().await;
+        let current = channel.inner.join_ref.read().await;
+        synced.is_none() || *synced != *current
+    };
+    if in_pending_sync {
+        channel
+            .inner
+            .pending_presence_diffs
+            .write()
+            .await
+            .push(diff);
+        return;
+    }
+
+    let (joins, leaves, state) = {
         let mut state = channel.inner.presence_state.write().await;
-        presence::apply_diff(&mut state, diff)
+        let (joins, leaves) = presence::apply_diff(&mut state, diff);
+        (joins, leaves, state.clone())
     };
 
-    let state = channel.inner.presence_state.read().await;
+    dispatch_presence(&channel, &joins, &leaves, &state).await;
+}
 
-    // Dispatch callbacks
+async fn dispatch_presence(
+    channel: &RealtimeChannel,
+    joins: &presence::PresenceChanges,
+    leaves: &presence::PresenceChanges,
+    state: &crate::types::PresenceState,
+) {
     let bindings = channel.inner.registry.bindings.read().await;
     for binding in bindings.iter() {
         match binding {
             Binding::PresenceJoin(callback) => {
-                for (key, metas) in &joins {
-                    callback(key.clone(), metas.clone());
+                for (key, metas) in joins {
+                    guarded(channel.topic(), "presence_join", || {
+                        callback(key.clone(), metas.clone())
+                    });
                 }
             }
             Binding::PresenceLeave(callback) => {
-                for (key, metas) in &leaves {
-                    callback(key.clone(), metas.clone());
+                for (key, metas) in leaves {
+                    guarded(channel.topic(), "presence_leave", || {
+                        callback(key.clone(), metas.clone())
+                    });
                 }
             }
             Binding::PresenceSync(callback) => {
-                callback(&state);
+                guarded(channel.topic(), "presence_sync", || callback(state));
             }
             _ => {}
         }
     }
 }
 
+/// `phx_close`: the server closed the channel (after our leave, or on its
+/// own). The channel is closed and forgotten, as in realtime-js, so the
+/// topic can be subscribed again.
 async fn handle_phx_close(inner: &RealtimeClientInner, msg: PhoenixMessage) {
-    let channels = inner.channels.read().await;
-    if let Some(channel) = channels.get(&msg.topic) {
-        *channel.inner.state.write().await = ChannelState::Closed;
-        notify_status(channel, SubscriptionStatus::Closed, None).await;
+    let Some(channel) = inner.channel_by_topic(&msg.topic) else {
+        return;
+    };
+    // A close for an older join must not take down the rejoined channel.
+    if msg.join_ref.is_some() && msg.join_ref != *channel.inner.join_ref.read().await {
+        return;
     }
+    channel.inner.cancel_rejoin();
+    *channel.inner.state.write().await = ChannelState::Closed;
+    inner.unregister(&channel);
+    notify_status(&channel, SubscriptionStatus::Closed, None).await;
 }
 
-async fn handle_phx_error(inner: &RealtimeClientInner, msg: PhoenixMessage) {
-    let channels = inner.channels.read().await;
-    if let Some(channel) = channels.get(&msg.topic) {
-        *channel.inner.state.write().await = ChannelState::Errored;
-        let reason = msg
-            .payload
-            .get("reason")
-            .and_then(|r| r.as_str())
-            .unwrap_or("unknown")
-            .to_string();
-        let status_cb = channel.inner.registry.status_callback.read().await;
-        if let Some(cb) = status_cb.as_ref() {
-            cb(
-                SubscriptionStatus::ChannelError,
-                Some(RealtimeError::ServerError(reason)),
-            );
+/// `phx_error`: the server-side channel crashed. Report it and rejoin with
+/// backoff (realtime-js `rejoinTimer`).
+async fn handle_phx_error(inner: &Arc<RealtimeClientInner>, msg: PhoenixMessage) {
+    let Some(channel) = inner.channel_by_topic(&msg.topic) else {
+        return;
+    };
+    if msg.join_ref.is_some() && msg.join_ref != *channel.inner.join_ref.read().await {
+        return;
+    }
+    {
+        let mut state = channel.inner.state.write().await;
+        if matches!(*state, ChannelState::Leaving | ChannelState::Closed) {
+            return;
         }
+        *state = ChannelState::Errored;
     }
+    let reason = msg
+        .payload
+        .get("reason")
+        .and_then(|r| r.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    notify_status(
+        &channel,
+        SubscriptionStatus::ChannelError,
+        Some(RealtimeError::ServerError(reason)),
+    )
+    .await;
+    schedule_rejoin(inner, channel);
 }
 
-async fn handle_system(_inner: &RealtimeClientInner, msg: PhoenixMessage) {
-    // System messages can include subscription confirmations, extensions info, etc.
+/// `system` messages: extension status (for example the postgres_changes
+/// subscription confirmation). Delivered to `on_system` callbacks; an
+/// error status is also reported as `ChannelError`.
+async fn handle_system(inner: &RealtimeClientInner, msg: PhoenixMessage) {
     debug!(
         topic = %msg.topic,
         payload = %msg.payload,
         "System message received"
     );
+    let Some(channel) = inner.channel_by_topic(&msg.topic) else {
+        return;
+    };
+
+    let status = msg.payload.get("status").and_then(|s| s.as_str());
+    if status == Some("error") {
+        let message = msg
+            .payload
+            .get("message")
+            .and_then(|m| m.as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| msg.payload.to_string());
+        notify_status(
+            &channel,
+            SubscriptionStatus::ChannelError,
+            Some(RealtimeError::ServerError(message)),
+        )
+        .await;
+    }
+
+    let bindings = channel.inner.registry.bindings.read().await;
+    for binding in bindings.iter() {
+        if let Binding::System(callback) = binding {
+            guarded(channel.topic(), "system", || callback(msg.payload.clone()));
+        }
+    }
 }
 
-async fn notify_all_channels_closed(inner: &RealtimeClientInner) {
-    let channels = inner.channels.read().await;
-    for channel in channels.values() {
-        let current = *channel.inner.state.read().await;
-        if current == ChannelState::Joined || current == ChannelState::Joining {
-            *channel.inner.state.write().await = ChannelState::Closed;
-            let status_cb = channel.inner.registry.status_callback.read().await;
-            if let Some(cb) = status_cb.as_ref() {
-                cb(SubscriptionStatus::Closed, None);
+/// Reconnecting was given up: the channels are not reachable. Mark them
+/// `Errored` (so a later `connect()` rejoins them) and tell their callbacks.
+async fn notify_all_channels_errored(inner: &RealtimeClientInner) {
+    for channel in inner.channel_list() {
+        let changed = {
+            let mut state = channel.inner.state.write().await;
+            if matches!(*state, ChannelState::Joined | ChannelState::Joining) {
+                *state = ChannelState::Errored;
+                true
+            } else {
+                false
             }
+        };
+        if changed {
+            notify_status(
+                &channel,
+                SubscriptionStatus::ChannelError,
+                Some(RealtimeError::ConnectionClosed),
+            )
+            .await;
         }
     }
 }
@@ -1256,6 +1874,85 @@ mod tests {
     fn test_build_ws_url_invalid_scheme() {
         let result = build_ws_url("ftp://localhost", "key");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_build_broadcast_http_url() {
+        assert_eq!(
+            build_broadcast_http_url("https://example.supabase.co").unwrap(),
+            "https://example.supabase.co/realtime/v1/api/broadcast"
+        );
+        assert_eq!(
+            build_broadcast_http_url("ws://localhost:54321/").unwrap(),
+            "http://localhost:54321/realtime/v1/api/broadcast"
+        );
+        assert!(build_broadcast_http_url("ftp://localhost").is_err());
+    }
+
+    fn filter(table: Option<&str>, filter: Option<&str>) -> PostgresChangesFilter {
+        PostgresChangesFilter {
+            event: "*".to_string(),
+            schema: "public".to_string(),
+            table: table.map(str::to_owned),
+            filter: filter.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn test_match_server_bindings() {
+        let client = vec![
+            filter(Some("a"), None),
+            filter(Some("b"), Some("id=eq.1")),
+            filter(None, None),
+        ];
+        // No list: nothing to validate, no ids.
+        assert!(match_server_bindings(&client, None).unwrap().is_empty());
+
+        let server = vec![
+            json!({"id": 11, "event": "*", "schema": "public", "table": "a"}),
+            json!({"id": 12, "event": "*", "schema": "public", "table": "b", "filter": "id=eq.1"}),
+            json!({"id": 13, "event": "*", "schema": "public", "table": "*"}),
+        ];
+        let map = match_server_bindings(&client, Some(&server)).unwrap();
+        assert_eq!(map[&11], 0);
+        assert_eq!(map[&12], 1);
+        assert_eq!(map[&13], 2);
+
+        // Positional mismatch (table), missing entry, filter mismatch.
+        let swapped = vec![server[1].clone(), server[0].clone(), server[2].clone()];
+        assert!(match_server_bindings(&client, Some(&swapped)).is_err());
+        assert!(match_server_bindings(&client, Some(&server[..2].to_vec())).is_err());
+        let wrong_filter = vec![
+            server[0].clone(),
+            json!({"id": 12, "event": "*", "schema": "public", "table": "b", "filter": "id=eq.2"}),
+            server[2].clone(),
+        ];
+        assert!(match_server_bindings(&client, Some(&wrong_filter)).is_err());
+    }
+
+    #[test]
+    fn test_reply_error_reason() {
+        let reply = |payload: Value| PhoenixMessage {
+            event: "phx_reply".into(),
+            topic: "realtime:x".into(),
+            payload,
+            msg_ref: None,
+            join_ref: None,
+        };
+        assert_eq!(
+            reply_error_reason(&reply(
+                json!({"status": "error", "response": {"reason": "unauthorized"}})
+            )),
+            "unauthorized"
+        );
+        assert_eq!(
+            reply_error_reason(&reply(json!({"status": "error", "response": {}}))),
+            "unknown"
+        );
+        assert_eq!(
+            reply_error_reason(&reply(json!({"status": "error", "response": {"code": 1}}))),
+            r#"{"code":1}"#
+        );
     }
 
     #[test]
@@ -1378,5 +2075,9 @@ mod tests {
         assert_eq!(config.intervals[0], Duration::from_secs(1));
         assert_eq!(config.intervals[3], Duration::from_secs(10));
         assert_eq!(config.fallback, Duration::from_secs(10));
+        assert_eq!(config.max_attempts, None);
+        assert_eq!(config.delay_for(0), Duration::from_secs(1));
+        assert_eq!(config.delay_for(3), Duration::from_secs(10));
+        assert_eq!(config.delay_for(99), config.fallback);
     }
 }

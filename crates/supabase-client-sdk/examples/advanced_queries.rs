@@ -103,6 +103,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         analyze: false,
         verbose: true,
         format: ExplainFormat::Text,
+        ..Default::default()
     };
     let resp = client
         .from("cities")

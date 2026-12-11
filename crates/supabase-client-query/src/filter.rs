@@ -1,6 +1,7 @@
 use crate::sql::{
     validate_column_name, validate_text_search_config, ArrayRangeOperator, FilterCondition,
-    FilterOperator, IntoSqlParam, IsValue, ParamStore, PatternOperator, TextSearchType,
+    FilterOperator, IntoSqlParam, IsValue, ParamStore, PatternOperator, PatternQuantifier,
+    SqlParam, TextSearchType,
 };
 /// Trait providing all filter methods for query builders.
 ///
@@ -347,8 +348,12 @@ pub trait Filterable: Sized {
         self
     }
 
-    /// Negate a filter condition using a closure.
-    fn not(mut self, f: impl FnOnce(FilterCollector) -> FilterCollector) -> Self {
+    /// Negate the filters added in a closure (several are combined with AND):
+    /// `.not_filter(|f| f.eq("status", "done"))`.
+    ///
+    /// Renamed from `not` in 0.4; [`not`](Self::not) now takes a PostgREST
+    /// operator like postgrest-js.
+    fn not_filter(mut self, f: impl FnOnce(FilterCollector) -> FilterCollector) -> Self {
         let collector = f(FilterCollector::new(self.params_mut()));
         if let Some(condition) = collector.into_single_condition() {
             self.filters_mut()
@@ -387,15 +392,530 @@ pub trait Filterable: Sized {
         self
     }
 
-    /// Raw filter escape hatch. The string should be a valid SQL boolean expression.
-    fn filter(mut self, raw_sql: &str) -> Self {
+    /// Raw SQL filter escape hatch: `raw_sql` is pasted into the `WHERE`
+    /// clause verbatim (wrapped in parentheses).
+    ///
+    /// **This is an SQL injection sink.** Never build `raw_sql` from user
+    /// input; use the typed filter methods (which bind parameters) instead.
+    /// Direct-SQL backend only: the REST backend rejects it.
+    ///
+    /// Renamed from `filter` in 0.4; [`filter`](Self::filter) now takes a
+    /// PostgREST operator like postgrest-js.
+    fn raw_sql_filter(mut self, raw_sql: &str) -> Self {
         self.filters_mut()
             .push(FilterCondition::Raw(raw_sql.to_string()));
         self
     }
+
+    /// Filter with a PostgREST operator, like postgrest-js `filter()`:
+    /// `.filter("id", "in", "(1,2,3)")` sends `id=in.(1,2,3)`.
+    ///
+    /// `operator` must be a PostgREST operator (`eq`, `neq`, `gt`, `gte`,
+    /// `lt`, `lte`, `like`, `ilike`, `match`, `imatch`, `in`, `is`,
+    /// `isdistinct`, `fts`, `plfts`, `phfts`, `wfts`, `cs`, `cd`, `ov`, `sl`,
+    /// `sr`, `nxr`, `nxl`, `adj`), optionally with a `(any)` / `(all)`
+    /// quantifier (`like(all)`) or, for the text search operators, a
+    /// configuration (`fts(english)`); anything else makes `execute()` fail.
+    /// `value` is raw PostgREST value syntax (`(1,2)` for `in`, `{a,b}` for
+    /// arrays); it is percent-encoded but not escaped, so list syntax in it
+    /// is interpreted by PostgREST.
+    ///
+    /// With direct SQL the common operators are translated to SQL; `value`
+    /// is then bound as an integer, float, boolean or text parameter
+    /// depending on what it parses as. `match`/`imatch` and quantified
+    /// operators other than `like`/`ilike` are REST only.
+    fn filter(mut self, column: &str, operator: &str, value: &str) -> Self {
+        let condition = postgrest_filter(column, operator, value, self.params_mut(), "filter");
+        self.filters_mut().push(condition);
+        self
+    }
+
+    /// Negated PostgREST-operator filter, like postgrest-js `not()`:
+    /// `.not("status", "in", "(done,failed)")` sends `status=not.in.(done,failed)`.
+    /// See [`filter`](Self::filter) for `operator` and `value`.
+    ///
+    /// For a negated group of typed filters use
+    /// [`not_filter`](Self::not_filter).
+    fn not(mut self, column: &str, operator: &str, value: &str) -> Self {
+        let condition = postgrest_filter(column, operator, value, self.params_mut(), "not");
+        let condition = match condition {
+            FilterCondition::Invalid(msg) => FilterCondition::Invalid(msg),
+            other => FilterCondition::Not(Box::new(other)),
+        };
+        self.filters_mut().push(condition);
+        self
+    }
+
+    /// Filter: column IS DISTINCT FROM value (PostgREST `isdistinct`):
+    /// like `neq`, but NULL is treated as a comparable value.
+    // Builder method named after PostgREST's `isdistinct` operator (supabase-js
+    // `isDistinct`), not a predicate, so it consumes `self` like every filter.
+    #[allow(clippy::wrong_self_convention)]
+    fn is_distinct(mut self, column: &str, value: impl IntoSqlParam) -> Self {
+        if let Err(e) = validate_column_name(column) {
+            self.filters_mut().push(FilterCondition::Invalid(format!(
+                "Invalid column name in is_distinct filter: {e}"
+            )));
+            return self;
+        }
+        let idx = self.params_mut().push_value(value);
+        self.filters_mut().push(FilterCondition::Comparison {
+            column: column.to_string(),
+            operator: FilterOperator::IsDistinct,
+            param_index: idx,
+        });
+        self
+    }
+
+    /// Filter: column matches every pattern (`LIKE ALL`, PostgREST `like(all)`).
+    fn like_all_of<S: Into<String>>(self, column: &str, patterns: Vec<S>) -> Self {
+        push_pattern_list(
+            self,
+            column,
+            patterns,
+            PatternOperator::Like,
+            PatternQuantifier::All,
+            "like_all_of",
+        )
+    }
+
+    /// Filter: column matches any pattern (`LIKE ANY`, PostgREST `like(any)`).
+    fn like_any_of<S: Into<String>>(self, column: &str, patterns: Vec<S>) -> Self {
+        push_pattern_list(
+            self,
+            column,
+            patterns,
+            PatternOperator::Like,
+            PatternQuantifier::Any,
+            "like_any_of",
+        )
+    }
+
+    /// Filter: column matches every pattern, case-insensitively
+    /// (`ILIKE ALL`, PostgREST `ilike(all)`).
+    fn ilike_all_of<S: Into<String>>(self, column: &str, patterns: Vec<S>) -> Self {
+        push_pattern_list(
+            self,
+            column,
+            patterns,
+            PatternOperator::ILike,
+            PatternQuantifier::All,
+            "ilike_all_of",
+        )
+    }
+
+    /// Filter: column matches any pattern, case-insensitively
+    /// (`ILIKE ANY`, PostgREST `ilike(any)`).
+    fn ilike_any_of<S: Into<String>>(self, column: &str, patterns: Vec<S>) -> Self {
+        push_pattern_list(
+            self,
+            column,
+            patterns,
+            PatternOperator::ILike,
+            PatternQuantifier::Any,
+            "ilike_any_of",
+        )
+    }
+
+    /// Raw PostgREST `or` filter, like postgrest-js `or()`:
+    /// `.or_raw("age.lt.18,age.gt.65")` sends `or=(age.lt.18,age.gt.65)`.
+    ///
+    /// The string is PostgREST logic-tree syntax and is sent as-is
+    /// (percent-encoded); quote values containing `,` `.` `(` `)` yourself.
+    /// Unbalanced parentheses are rejected. REST only. For typed values use
+    /// [`or_filter`](Self::or_filter).
+    fn or_raw(mut self, filters: &str) -> Self {
+        let condition = or_raw_condition(filters, None);
+        self.filters_mut().push(condition);
+        self
+    }
+
+    /// [`or_raw`](Self::or_raw) on a referenced (embedded) table:
+    /// `.or_raw_referenced("cities", "name.eq.Paris,name.eq.Rome")` sends
+    /// `cities.or=(name.eq.Paris,name.eq.Rome)`. REST only.
+    fn or_raw_referenced(mut self, referenced_table: &str, filters: &str) -> Self {
+        let condition = or_raw_condition(filters, Some(referenced_table));
+        self.filters_mut().push(condition);
+        self
+    }
 }
 
-/// Temporary collector used in closures for `not()` and `or_filter()`.
+/// Shared body of the `like_all_of` family.
+fn push_pattern_list<F: Filterable, S: Into<String>>(
+    mut builder: F,
+    column: &str,
+    patterns: Vec<S>,
+    operator: PatternOperator,
+    quantifier: PatternQuantifier,
+    method: &str,
+) -> F {
+    if let Err(e) = validate_column_name(column) {
+        builder.filters_mut().push(FilterCondition::Invalid(format!(
+            "Invalid column name in {method} filter: {e}"
+        )));
+        return builder;
+    }
+    let patterns: Vec<String> = patterns.into_iter().map(Into::into).collect();
+    let idx = builder.params_mut().push(SqlParam::TextArray(patterns));
+    builder.filters_mut().push(FilterCondition::PatternList {
+        column: column.to_string(),
+        operator,
+        quantifier,
+        param_index: idx,
+    });
+    builder
+}
+
+/// Build the condition for `or_raw` / `or_raw_referenced`.
+fn or_raw_condition(filters: &str, referenced_table: Option<&str>) -> FilterCondition {
+    if let Some(table) = referenced_table {
+        if let Err(e) = validate_column_name(table) {
+            return FilterCondition::Invalid(format!(
+                "Invalid referenced table in or_raw_referenced: {e}"
+            ));
+        }
+    }
+    if filters.trim().is_empty() {
+        return FilterCondition::Invalid("or_raw filter cannot be empty".to_string());
+    }
+    if !parens_balanced(filters) {
+        return FilterCondition::Invalid(format!(
+            "Invalid or_raw filter {filters:?}: unbalanced parentheses"
+        ));
+    }
+    FilterCondition::OrRaw {
+        filters: filters.to_string(),
+        referenced_table: referenced_table.map(str::to_string),
+    }
+}
+
+/// Whether the parentheses outside double-quoted segments are balanced.
+/// Inside quotes a backslash escapes the next character.
+fn parens_balanced(s: &str) -> bool {
+    let mut depth: i64 = 0;
+    let mut quoted = false;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if quoted => {
+                chars.next();
+            }
+            '"' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0 && !quoted
+}
+
+/// PostgREST operators accepted by `filter()` / `not()`.
+const POSTGREST_OPERATORS: &[&str] = &[
+    "eq",
+    "neq",
+    "gt",
+    "gte",
+    "lt",
+    "lte",
+    "like",
+    "ilike",
+    "match",
+    "imatch",
+    "in",
+    "is",
+    "isdistinct",
+    "fts",
+    "plfts",
+    "phfts",
+    "wfts",
+    "cs",
+    "cd",
+    "ov",
+    "sl",
+    "sr",
+    "nxr",
+    "nxl",
+    "adj",
+];
+
+/// Operators that take an `(any)` / `(all)` quantifier.
+const QUANTIFIABLE_OPERATORS: &[&str] = &[
+    "eq", "neq", "gt", "gte", "lt", "lte", "like", "ilike", "match", "imatch",
+];
+
+/// Text search operators, which take an optional `(config)`.
+const TEXT_SEARCH_OPERATORS: &[&str] = &["fts", "plfts", "phfts", "wfts"];
+
+/// Split a PostgREST operator into its base name and optional
+/// parenthesised argument, validating both against the allowlist.
+pub(crate) fn parse_postgrest_operator(operator: &str) -> Result<(&str, Option<&str>), String> {
+    let (base, arg) = match operator.find('(') {
+        Some(open) => {
+            let arg = operator[open + 1..]
+                .strip_suffix(')')
+                .ok_or_else(|| format!("Invalid PostgREST operator {operator:?}"))?;
+            (&operator[..open], Some(arg))
+        }
+        None => (operator, None),
+    };
+    if !POSTGREST_OPERATORS.contains(&base) {
+        return Err(format!(
+            "Unknown PostgREST operator {operator:?} (expected one of {})",
+            POSTGREST_OPERATORS.join(", ")
+        ));
+    }
+    match arg {
+        None => {}
+        Some("any" | "all") if QUANTIFIABLE_OPERATORS.contains(&base) => {}
+        Some(cfg) if TEXT_SEARCH_OPERATORS.contains(&base) => {
+            validate_text_search_config(cfg)
+                .map_err(|e| format!("Invalid operator {operator:?}: {e}"))?;
+        }
+        Some(_) => return Err(format!("Invalid PostgREST operator {operator:?}")),
+    }
+    Ok((base, arg))
+}
+
+/// Build the condition for `filter()` / `not()`.
+fn postgrest_filter(
+    column: &str,
+    operator: &str,
+    value: &str,
+    params: &mut ParamStore,
+    method: &str,
+) -> FilterCondition {
+    if let Err(e) = validate_column_name(column) {
+        return FilterCondition::Invalid(format!("Invalid column name in {method} filter: {e}"));
+    }
+    let (base, arg) = match parse_postgrest_operator(operator) {
+        Ok(parsed) => parsed,
+        Err(e) => return FilterCondition::Invalid(format!("Invalid {method} filter: {e}")),
+    };
+    let sql = postgrest_to_sql(column, base, arg, value, params).unwrap_or_else(|e| {
+        FilterCondition::Invalid(format!(
+            "{method}({column:?}, {operator:?}, ..) is not supported with direct SQL: {e}"
+        ))
+    });
+    FilterCondition::Postgrest {
+        column: column.to_string(),
+        operator: operator.to_string(),
+        value: value.to_string(),
+        sql: Box::new(sql),
+    }
+}
+
+/// Translate a validated PostgREST operator and raw value into the
+/// equivalent direct-SQL condition. Parameters are only pushed when the
+/// translation succeeds, so a failed translation leaves no unbound parameter.
+fn postgrest_to_sql(
+    column: &str,
+    base: &str,
+    arg: Option<&str>,
+    value: &str,
+    params: &mut ParamStore,
+) -> Result<FilterCondition, String> {
+    let column = column.to_string();
+    let comparison = |op| -> Option<FilterOperator> {
+        Some(match op {
+            "eq" => FilterOperator::Eq,
+            "neq" => FilterOperator::Neq,
+            "gt" => FilterOperator::Gt,
+            "gte" => FilterOperator::Gte,
+            "lt" => FilterOperator::Lt,
+            "lte" => FilterOperator::Lte,
+            "isdistinct" => FilterOperator::IsDistinct,
+            _ => return None,
+        })
+    };
+    let pattern = |op| match op {
+        "like" => Some(PatternOperator::Like),
+        "ilike" => Some(PatternOperator::ILike),
+        _ => None,
+    };
+    // PostgREST accepts `*` as the LIKE wildcard (`%` must be URL-encoded).
+    let like_pattern = |p: &str| p.replace('*', "%");
+
+    if let Some(operator) = pattern(base) {
+        return match arg {
+            None => {
+                let param_index = params.push(SqlParam::Text(like_pattern(value)));
+                Ok(FilterCondition::Pattern {
+                    column,
+                    operator,
+                    param_index,
+                })
+            }
+            Some(q) => {
+                let quantifier = if q == "all" {
+                    PatternQuantifier::All
+                } else {
+                    PatternQuantifier::Any
+                };
+                let items = parse_postgrest_list(value, '{', '}')?;
+                let items = items.iter().map(|p| like_pattern(p)).collect();
+                let param_index = params.push(SqlParam::TextArray(items));
+                Ok(FilterCondition::PatternList {
+                    column,
+                    operator,
+                    quantifier,
+                    param_index,
+                })
+            }
+        };
+    }
+    if arg.is_some() && QUANTIFIABLE_OPERATORS.contains(&base) {
+        return Err(format!(
+            "quantified operator {base}({})",
+            arg.unwrap_or_default()
+        ));
+    }
+    if let Some(operator) = comparison(base) {
+        let param_index = params.push(infer_param(value));
+        return Ok(FilterCondition::Comparison {
+            column,
+            operator,
+            param_index,
+        });
+    }
+    match base {
+        "in" => {
+            let items = parse_postgrest_list(value, '(', ')')?;
+            let param_indices = items
+                .iter()
+                .map(|item| params.push(infer_param(item)))
+                .collect();
+            Ok(FilterCondition::In {
+                column,
+                param_indices,
+            })
+        }
+        "is" => {
+            let value = match value.to_ascii_lowercase().as_str() {
+                "null" => IsValue::Null,
+                "not_null" => IsValue::NotNull,
+                "true" => IsValue::True,
+                "false" => IsValue::False,
+                other => return Err(format!("unsupported `is` value {other:?}")),
+            };
+            Ok(FilterCondition::Is { column, value })
+        }
+        "fts" | "plfts" | "phfts" | "wfts" => {
+            let search_type = match base {
+                "fts" => TextSearchType::Tsquery,
+                "plfts" => TextSearchType::Plain,
+                "phfts" => TextSearchType::Phrase,
+                _ => TextSearchType::Websearch,
+            };
+            let query_param_index = params.push(SqlParam::Text(value.to_string()));
+            Ok(FilterCondition::TextSearch {
+                column,
+                query_param_index,
+                config: arg.map(str::to_string),
+                search_type,
+            })
+        }
+        "cs" | "cd" | "ov" | "sl" | "sr" | "nxr" | "nxl" | "adj" => {
+            let operator = match base {
+                "cs" => ArrayRangeOperator::Contains,
+                "cd" => ArrayRangeOperator::ContainedBy,
+                "ov" => ArrayRangeOperator::Overlaps,
+                "sl" => ArrayRangeOperator::RangeLt,
+                "sr" => ArrayRangeOperator::RangeGt,
+                "nxr" => ArrayRangeOperator::RangeLte,
+                "nxl" => ArrayRangeOperator::RangeGte,
+                _ => ArrayRangeOperator::RangeAdjacent,
+            };
+            let param_index = params.push(SqlParam::Text(value.to_string()));
+            Ok(FilterCondition::ArrayRange {
+                column,
+                operator,
+                param_index,
+            })
+        }
+        other => Err(format!("operator {other:?}")),
+    }
+}
+
+/// Bind a raw PostgREST value as the most specific parameter type it
+/// parses as: integer, finite float, boolean, otherwise text.
+fn infer_param(value: &str) -> SqlParam {
+    if let Ok(n) = value.parse::<i64>() {
+        return match i32::try_from(n) {
+            Ok(n) => SqlParam::I32(n),
+            Err(_) => SqlParam::I64(n),
+        };
+    }
+    if value.contains(|c: char| c.is_ascii_digit()) {
+        if let Ok(f) = value.parse::<f64>() {
+            if f.is_finite() {
+                return SqlParam::F64(f);
+            }
+        }
+    }
+    match value {
+        "true" => SqlParam::Bool(true),
+        "false" => SqlParam::Bool(false),
+        _ => SqlParam::Text(value.to_string()),
+    }
+}
+
+/// Parse a PostgREST list (`(a,"b,c")` or `{a,b}`) into its unquoted items.
+/// Double-quoted items may contain the delimiters; `\` escapes inside quotes.
+pub(crate) fn parse_postgrest_list(
+    value: &str,
+    open: char,
+    close: char,
+) -> Result<Vec<String>, String> {
+    let inner = value
+        .trim()
+        .strip_prefix(open)
+        .and_then(|v| v.strip_suffix(close))
+        .ok_or_else(|| format!("expected a list in the form {open}a,b{close}, got {value:?}"))?;
+    let mut items = Vec::new();
+    if inner.is_empty() {
+        return Ok(items);
+    }
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if quoted => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            '"' => quoted = !quoted,
+            ',' if !quoted => items.push(std::mem::take(&mut current)),
+            c => current.push(c),
+        }
+    }
+    if quoted {
+        return Err(format!("unterminated quote in list {value:?}"));
+    }
+    items.push(current);
+    Ok(items)
+}
+
+impl Filterable for FilterCollector<'_> {
+    fn filters_mut(&mut self) -> &mut Vec<FilterCondition> {
+        &mut self.filters
+    }
+    fn params_mut(&mut self) -> &mut ParamStore {
+        self.params
+    }
+}
+
+/// Temporary collector used in closures for `not_filter()` and `or_filter()`.
+///
+/// It implements [`Filterable`], so every filter method (`in_`, `contains`,
+/// `text_search`, `like_all_of`, `filter`, nested `or_filter` /
+/// `not_filter`, ...) is available inside the closure.
 pub struct FilterCollector<'a> {
     filters: Vec<FilterCondition>,
     params: &'a mut ParamStore,
@@ -905,7 +1425,7 @@ mod tests {
 
     #[test]
     fn test_not_wraps_in_not() {
-        let builder = make_select().not(|f| f.eq("active", true));
+        let builder = make_select().not_filter(|f| f.eq("active", true));
         assert_eq!(builder.parts.filters.len(), 1);
         match &builder.parts.filters[0] {
             FilterCondition::Not(inner) => {
@@ -943,7 +1463,7 @@ mod tests {
 
     #[test]
     fn test_filter_raw_sql() {
-        let builder = make_select().filter("age > 18 AND status = 'active'");
+        let builder = make_select().raw_sql_filter("age > 18 AND status = 'active'");
         match &builder.parts.filters[0] {
             FilterCondition::Raw(sql) => {
                 assert_eq!(sql, "age > 18 AND status = 'active'");
@@ -1022,7 +1542,7 @@ mod tests {
 
     #[test]
     fn test_invalid_column_inside_not_and_or_is_recorded() {
-        let b = make_select().not(|f| f.eq("bad\"", 1));
+        let b = make_select().not_filter(|f| f.eq("bad\"", 1));
         assert!(b.parts.check_valid().is_err());
         let b = make_select().or_filter(|f| f.eq("ok", 1).eq("bad\"", 2));
         assert!(b.parts.check_valid().is_err());
@@ -1095,5 +1615,207 @@ mod tests {
         let conditions = collector.into_conditions();
         assert_eq!(conditions.len(), 2);
         assert!(matches!(conditions[1], FilterCondition::Invalid(_)));
+    }
+
+    #[test]
+    fn test_postgrest_filter_validates_operator() {
+        for op in [
+            "eq",
+            "in",
+            "cs",
+            "like(all)",
+            "ilike(any)",
+            "fts(english)",
+            "isdistinct",
+        ] {
+            let b = make_select().filter("c", op, "x");
+            assert!(b.parts.check_valid().is_ok(), "{op} should be accepted");
+        }
+        for op in [
+            "",
+            "foo",
+            "eq;",
+            "in(all)",
+            "fts(bad cfg)",
+            "like(",
+            "eq.x",
+            "cs(any)",
+        ] {
+            let b = make_select().filter("c", op, "x");
+            assert!(b.parts.check_valid().is_err(), "{op:?} should be rejected");
+        }
+        assert!(make_select()
+            .filter("bad\"", "eq", "1")
+            .parts
+            .check_valid()
+            .is_err());
+    }
+
+    #[test]
+    fn test_postgrest_filter_translates_to_sql_conditions() {
+        let b = make_select().filter("id", "in", "(1,\"a,b\",3)");
+        match &b.parts.filters[0] {
+            FilterCondition::Postgrest { sql, .. } => match sql.as_ref() {
+                FilterCondition::In { param_indices, .. } => {
+                    assert_eq!(param_indices.len(), 3);
+                    assert!(matches!(b.params.get(0), Some(SqlParam::I32(1))));
+                    assert!(matches!(b.params.get(1), Some(SqlParam::Text(t)) if t == "a,b"));
+                }
+                other => panic!("expected In, got {other:?}"),
+            },
+            other => panic!("expected Postgrest, got {other:?}"),
+        }
+
+        let b = make_select().filter("name", "like", "Al*");
+        match &b.parts.filters[0] {
+            FilterCondition::Postgrest { sql, .. } => {
+                assert!(matches!(sql.as_ref(), FilterCondition::Pattern { .. }));
+                assert!(matches!(b.params.get(0), Some(SqlParam::Text(t)) if t == "Al%"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let b = make_select().filter("deleted_at", "is", "null");
+        assert!(matches!(
+            &b.parts.filters[0],
+            FilterCondition::Postgrest { sql, .. }
+                if matches!(sql.as_ref(), FilterCondition::Is { value: IsValue::Null, .. })
+        ));
+
+        // REST-only operator: valid for REST, Invalid for direct SQL, no params pushed
+        let b = make_select().filter("name", "match", "^A");
+        assert!(b.parts.check_valid().is_ok());
+        assert!(b.params.is_empty());
+        assert!(matches!(
+            &b.parts.filters[0],
+            FilterCondition::Postgrest { sql, .. } if matches!(sql.as_ref(), FilterCondition::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn test_postgrest_not_wraps_in_not() {
+        let b = make_select().not("status", "eq", "done");
+        assert!(matches!(&b.parts.filters[0], FilterCondition::Not(inner)
+            if matches!(inner.as_ref(), FilterCondition::Postgrest { .. })));
+        let b = make_select().not("status", "nope", "done");
+        assert!(matches!(&b.parts.filters[0], FilterCondition::Invalid(_)));
+    }
+
+    #[test]
+    fn test_parse_postgrest_list() {
+        assert_eq!(
+            parse_postgrest_list("(a,b)", '(', ')').unwrap(),
+            vec!["a", "b"]
+        );
+        assert_eq!(
+            parse_postgrest_list("{\"a\\\"b\",c}", '{', '}').unwrap(),
+            vec!["a\"b", "c"]
+        );
+        assert!(parse_postgrest_list("()", '(', ')').unwrap().is_empty());
+        assert!(parse_postgrest_list("a,b", '(', ')').is_err());
+        assert!(parse_postgrest_list("(\"a)", '(', ')').is_err());
+    }
+
+    #[test]
+    fn test_infer_param() {
+        assert!(matches!(infer_param("12"), SqlParam::I32(12)));
+        assert!(matches!(infer_param("5000000000"), SqlParam::I64(_)));
+        assert!(matches!(infer_param("1.5"), SqlParam::F64(_)));
+        assert!(matches!(infer_param("true"), SqlParam::Bool(true)));
+        assert!(matches!(infer_param("inf"), SqlParam::Text(_)));
+        assert!(matches!(infer_param("NaN"), SqlParam::Text(_)));
+        assert!(matches!(infer_param("abc"), SqlParam::Text(_)));
+    }
+
+    #[test]
+    fn test_pattern_list_filters() {
+        let b = make_select()
+            .like_all_of("name", vec!["%a%", "%b%"])
+            .ilike_any_of("name", vec!["x%"]);
+        assert!(matches!(
+            &b.parts.filters[0],
+            FilterCondition::PatternList {
+                operator: PatternOperator::Like,
+                quantifier: PatternQuantifier::All,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &b.parts.filters[1],
+            FilterCondition::PatternList {
+                operator: PatternOperator::ILike,
+                quantifier: PatternQuantifier::Any,
+                ..
+            }
+        ));
+        assert!(matches!(b.params.get(0), Some(SqlParam::TextArray(a)) if a.len() == 2));
+        assert!(make_select()
+            .like_any_of("bad;", vec!["x"])
+            .parts
+            .check_valid()
+            .is_err());
+    }
+
+    #[test]
+    fn test_is_distinct() {
+        let b = make_select().is_distinct("a", 1);
+        assert!(matches!(
+            &b.parts.filters[0],
+            FilterCondition::Comparison {
+                operator: FilterOperator::IsDistinct,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_or_raw_validation() {
+        let b = make_select().or_raw("a.eq.1,b.in.(1,2)");
+        assert!(matches!(
+            &b.parts.filters[0],
+            FilterCondition::OrRaw {
+                referenced_table: None,
+                ..
+            }
+        ));
+        assert!(make_select()
+            .or_raw("a.in.(1,2")
+            .parts
+            .check_valid()
+            .is_err());
+        assert!(make_select().or_raw("a.eq.1)").parts.check_valid().is_err());
+        assert!(make_select().or_raw("").parts.check_valid().is_err());
+        // parentheses inside quotes do not count
+        assert!(make_select()
+            .or_raw("a.eq.\"(\"")
+            .parts
+            .check_valid()
+            .is_ok());
+        let b = make_select().or_raw_referenced("cities", "name.eq.x");
+        assert!(matches!(&b.parts.filters[0],
+            FilterCondition::OrRaw { referenced_table: Some(t), .. } if t == "cities"));
+        assert!(make_select()
+            .or_raw_referenced("c;", "a.eq.1")
+            .parts
+            .check_valid()
+            .is_err());
+    }
+
+    #[test]
+    fn test_filter_collector_supports_full_operator_set() {
+        let b = make_select().or_filter(|f| {
+            f.in_("a", vec![1, 2])
+                .contains("tags", vec!["x".to_string()])
+                .range_gt("r", "[1,2)")
+                .text_search("t", "q", TextSearchType::Websearch, None)
+                .like_any_of("n", vec!["a%"])
+                .is_distinct("d", 1)
+                .filter("e", "eq", "1")
+                .not_filter(|g| g.eq("f", 1))
+        });
+        match &b.parts.filters[0] {
+            FilterCondition::Or(conds) => assert_eq!(conds.len(), 8),
+            other => panic!("expected Or, got {other:?}"),
+        }
     }
 }

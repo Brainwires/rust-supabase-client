@@ -1,9 +1,10 @@
 use std::fmt;
+use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use supabase_client_core::http::{bearer_header, sensitive_header};
+use supabase_client_core::http::{bearer_header, read_error_body, sensitive_header};
 use supabase_client_core::AccessToken;
 use tracing::debug;
 use url::Url;
@@ -44,6 +45,8 @@ pub struct GraphqlClient {
     auth_override: AccessToken,
     /// Shared session slot (from `SupabaseClient::access_token_handle`).
     session_token: Option<AccessToken>,
+    /// Total per-request timeout (native targets only).
+    timeout: Option<Duration>,
 }
 
 impl fmt::Debug for GraphqlClient {
@@ -53,6 +56,7 @@ impl fmt::Debug for GraphqlClient {
             .field("api_key", &"[redacted]")
             .field("auth_override", &self.auth_override)
             .field("session_token", &self.session_token)
+            .field("timeout", &self.timeout)
             .finish()
     }
 }
@@ -65,6 +69,12 @@ impl GraphqlClient {
     pub fn new(supabase_url: &str, api_key: &str) -> Result<Self, GraphqlError> {
         let base = supabase_url.trim_end_matches('/');
         let base_url = Url::parse(&format!("{}/graphql/v1", base))?;
+        if base_url.cannot_be_a_base() {
+            return Err(GraphqlError::InvalidConfig(format!(
+                "supabase_url cannot be used as a base URL: {}",
+                supabase_url
+            )));
+        }
 
         let mut default_headers = HeaderMap::new();
         default_headers.insert(
@@ -83,11 +93,12 @@ impl GraphqlClient {
             HeaderValue::from_static("application/json"),
         );
 
-        let builder = reqwest::Client::builder().default_headers(default_headers);
-        // reqwest's wasm backend has no connect timeout
-        #[cfg(not(target_arch = "wasm32"))]
-        let builder = builder.connect_timeout(std::time::Duration::from_secs(10));
-        let http = builder.build().map_err(GraphqlError::Http)?;
+        // Same-origin redirects only (the `apikey` header is never sent to
+        // another origin) and a connect timeout, on native targets.
+        let http = supabase_client_core::http::client_builder()
+            .default_headers(default_headers)
+            .build()
+            .map_err(GraphqlError::Http)?;
 
         Ok(Self {
             http,
@@ -95,7 +106,16 @@ impl GraphqlClient {
             api_key: api_key.to_string(),
             auth_override: AccessToken::new(),
             session_token: None,
+            timeout: None,
         })
+    }
+
+    /// Set a total timeout for each request (native targets only; ignored on
+    /// wasm32). There is no total timeout by default, only a 10 s connect
+    /// timeout. Builders created from this client inherit it.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
     }
 
     /// Follow a shared session token (see `SupabaseClient::access_token_handle`).
@@ -140,7 +160,7 @@ impl GraphqlClient {
             .or_else(|| self.session_token.as_ref().and_then(|t| t.get()))
     }
 
-    /// Execute a raw GraphQL query/mutation.
+    /// Execute a raw GraphQL query/mutation and deserialize `data` into `T`.
     ///
     /// # Arguments
     /// * `query` - The GraphQL query or mutation string.
@@ -148,13 +168,58 @@ impl GraphqlClient {
     /// * `operation_name` - Optional operation name.
     ///
     /// # Returns
-    /// The parsed `GraphqlResponse<T>` where `T` is the shape of the `data` field.
+    /// The parsed `GraphqlResponse<T>` where `T` is the shape of the `data`
+    /// field. If the response has any entries in `errors` (even next to
+    /// partial `data`), this returns [`GraphqlError::GraphqlErrors`] before
+    /// trying to deserialize `data`, so a schema mismatch caused by the error
+    /// never hides it. Use [`execute_raw`](Self::execute_raw) to get partial
+    /// data together with its errors.
     pub async fn execute<T: DeserializeOwned>(
         &self,
         query: &str,
         variables: Option<Value>,
         operation_name: Option<&str>,
     ) -> Result<GraphqlResponse<T>, GraphqlError> {
+        let response = self.send(query, variables, operation_name).await?;
+        if !response.errors.is_empty() {
+            return Err(GraphqlError::GraphqlErrors(response.errors));
+        }
+        let data = match response.data {
+            Some(value) => Some(serde_json::from_value(value)?),
+            None => None,
+        };
+        Ok(GraphqlResponse {
+            data,
+            errors: Vec::new(),
+        })
+    }
+
+    /// Execute a raw GraphQL query and return the full `data` JSON value.
+    ///
+    /// Unlike [`execute`](Self::execute), a response with both `data` and
+    /// `errors` (a partial result) is returned as `Ok`, with both fields
+    /// filled in. A response with `errors` and no `data` is still
+    /// [`GraphqlError::GraphqlErrors`].
+    pub async fn execute_raw(
+        &self,
+        query: &str,
+        variables: Option<Value>,
+        operation_name: Option<&str>,
+    ) -> Result<GraphqlResponse<Value>, GraphqlError> {
+        let response = self.send(query, variables, operation_name).await?;
+        if !response.errors.is_empty() && response.data.is_none() {
+            return Err(GraphqlError::GraphqlErrors(response.errors));
+        }
+        Ok(response)
+    }
+
+    /// Send a request and parse the envelope without interpreting `errors`.
+    async fn send(
+        &self,
+        query: &str,
+        variables: Option<Value>,
+        operation_name: Option<&str>,
+    ) -> Result<GraphqlResponse<Value>, GraphqlError> {
         let mut body = serde_json::json!({ "query": query });
 
         if let Some(vars) = variables {
@@ -164,7 +229,12 @@ impl GraphqlClient {
             body["operationName"] = Value::String(op.to_string());
         }
 
-        debug!(query = query, "Executing GraphQL query");
+        // The document and variables can hold user data; log only their shape.
+        debug!(
+            operation = operation_name.unwrap_or(""),
+            query_len = query.len(),
+            "Executing GraphQL query"
+        );
 
         let mut request = self.http.post(self.base_url.as_str()).json(&body);
 
@@ -178,40 +248,24 @@ impl GraphqlClient {
                 })?,
             );
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(t) = self.timeout {
+            request = request.timeout(t);
+        }
 
         let response = request.send().await?;
         let status = response.status().as_u16();
 
         if status >= 400 {
-            let body_text = response.text().await.unwrap_or_default();
-            debug!(status, body = %body_text, "GraphQL HTTP error");
+            let body = read_error_body(response).await;
+            debug!(status, body_len = body.len(), "GraphQL HTTP error");
             return Err(GraphqlError::HttpError {
                 status,
-                message: body_text,
+                message: String::from_utf8_lossy(&body).into_owned(),
             });
         }
 
-        let gql_response: GraphqlResponse<T> = response.json().await?;
-
-        // If there are errors and no data, return them as an error
-        if !gql_response.errors.is_empty() && gql_response.data.is_none() {
-            return Err(GraphqlError::GraphqlErrors(gql_response.errors));
-        }
-
-        Ok(gql_response)
-    }
-
-    /// Execute a raw GraphQL query and return the full `data` JSON value.
-    ///
-    /// This is a convenience wrapper around [`execute`](Self::execute) that returns
-    /// the data as an untyped `serde_json::Value`.
-    pub async fn execute_raw(
-        &self,
-        query: &str,
-        variables: Option<Value>,
-        operation_name: Option<&str>,
-    ) -> Result<GraphqlResponse<Value>, GraphqlError> {
-        self.execute(query, variables, operation_name).await
+        Ok(response.json::<GraphqlResponse<Value>>().await?)
     }
 
     /// Start building a collection query.
@@ -302,6 +356,28 @@ mod tests {
     fn client_base_url_trailing_slash() {
         let client = GraphqlClient::new("https://example.supabase.co/", "test-key").unwrap();
         assert_eq!(client.base_url().path(), "/graphql/v1");
+    }
+
+    #[test]
+    fn client_rejects_cannot_be_a_base_url() {
+        for url in ["mailto:someone@example.com", "data:text/plain,hi"] {
+            assert!(
+                matches!(
+                    GraphqlClient::new(url, "k"),
+                    Err(GraphqlError::InvalidConfig(_))
+                ),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn with_timeout_is_stored_and_shown_in_debug() {
+        let client = GraphqlClient::new("https://example.supabase.co", "k")
+            .unwrap()
+            .with_timeout(Duration::from_secs(3));
+        assert_eq!(client.timeout, Some(Duration::from_secs(3)));
+        assert!(format!("{client:?}").contains("3s"));
     }
 
     #[test]
