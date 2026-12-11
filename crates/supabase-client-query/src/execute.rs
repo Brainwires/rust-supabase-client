@@ -76,7 +76,7 @@ where
                 resp.count = Some(result.rows_affected() as i64);
                 resp
             }
-            Err(e) => SupabaseResponse::error(SupabaseError::Database(e)),
+            Err(e) => SupabaseResponse::error(SupabaseError::Database(Box::new(e))),
         }
     } else {
         // Query as Row (which implements FromRow), then deserialize to T via serde.
@@ -124,7 +124,7 @@ where
                 }
                 resp
             }
-            Err(e) => SupabaseResponse::error(SupabaseError::Database(e)),
+            Err(e) => SupabaseResponse::error(SupabaseError::Database(Box::new(e))),
         }
     }
 }
@@ -173,7 +173,7 @@ async fn count_matching_rows(
     sqlx::query_scalar_with::<_, i64, _>(&sql, args)
         .fetch_one(pool)
         .await
-        .map_err(SupabaseError::Database)
+        .map_err(SupabaseError::from)
 }
 
 /// Build a response applying single/maybe_single/count semantics.

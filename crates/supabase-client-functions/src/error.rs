@@ -3,7 +3,6 @@ use std::fmt;
 use reqwest::header::HeaderMap;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
-use supabase_client_core::SupabaseError;
 
 /// Error response format from Supabase Edge Functions.
 #[derive(Debug, Clone, Deserialize)]
@@ -103,6 +102,7 @@ impl FunctionsErrorContext {
 
 /// Edge Functions-specific errors.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum FunctionsError {
     /// HTTP transport error from reqwest: the request could not be sent or
     /// the response could not be read, including timeouts
@@ -183,12 +183,6 @@ impl FunctionsError {
     }
 }
 
-impl From<FunctionsError> for SupabaseError {
-    fn from(err: FunctionsError) -> Self {
-        SupabaseError::Functions(err.to_string())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,20 +225,6 @@ mod tests {
             err.to_string(),
             "Invalid functions configuration: missing url"
         );
-    }
-
-    #[test]
-    fn error_converts_to_supabase_error() {
-        let err = FunctionsError::HttpError {
-            status: 500,
-            message: "Internal".into(),
-            context: ctx(500),
-        };
-        let supa: SupabaseError = err.into();
-        match supa {
-            SupabaseError::Functions(msg) => assert!(msg.contains("Internal")),
-            other => panic!("Expected Functions variant, got: {:?}", other),
-        }
     }
 
     #[test]

@@ -61,8 +61,24 @@ pub trait SupabaseClientRealtimeExt {
 }
 
 impl SupabaseClientRealtimeExt for SupabaseClient {
+    /// The WebSocket handshake carries the client's global headers and uses
+    /// its connect timeout; the HTTP broadcast fallback goes through the
+    /// client's transport.
     fn realtime(&self) -> Result<RealtimeClient, RealtimeError> {
-        Ok(RealtimeClient::new(self.supabase_url(), self.api_key())?
+        let mut config = RealtimeConfig::new(self.supabase_url(), self.api_key());
+        for (name, value) in self.global_headers() {
+            if let Ok(value) = value.to_str() {
+                config.headers.insert(name.to_string(), value.to_string());
+            }
+        }
+        if let Some(t) = self.connect_timeout() {
+            config = config.with_connect_timeout(t);
+        }
+        if let Some(t) = self.timeout() {
+            config = config.with_send_timeout(t);
+        }
+        Ok(RealtimeClient::with_config(config)?
+            .with_http_client(self.http().clone())
             .with_session_token(self.access_token_handle()))
     }
 }

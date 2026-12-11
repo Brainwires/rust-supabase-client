@@ -76,9 +76,9 @@ impl StorageBucketApi {
     }
 
     pub(crate) fn apply_file_options(
-        mut req: reqwest::RequestBuilder,
+        mut req: supabase_client_core::http::RequestBuilder,
         opts: &FileOptions,
-    ) -> Result<reqwest::RequestBuilder, StorageError> {
+    ) -> Result<supabase_client_core::http::RequestBuilder, StorageError> {
         if let Some(cache) = &opts.cache_control {
             req = req.header("cache-control", header_value(&cache_control_header(cache))?);
         }
@@ -102,6 +102,7 @@ impl StorageBucketApi {
     /// Upload a file to the bucket.
     ///
     /// Mirrors `supabase.storage.from('bucket').upload(path, file, options)`.
+    #[tracing::instrument(name = "storage.upload", skip_all, fields(bucket = %self.bucket_id))]
     pub async fn upload(
         &self,
         path: &str,
@@ -128,6 +129,7 @@ impl StorageBucketApi {
     /// Update (replace) a file in the bucket.
     ///
     /// Mirrors `supabase.storage.from('bucket').update(path, file, options)`.
+    #[tracing::instrument(name = "storage.update", skip_all, fields(bucket = %self.bucket_id))]
     pub async fn update(
         &self,
         path: &str,
@@ -156,6 +158,7 @@ impl StorageBucketApi {
     ///
     /// Returns the raw file bytes. See
     /// [`StorageClient::with_max_download_size`] to bound the size.
+    #[tracing::instrument(name = "storage.download", skip_all, fields(bucket = %self.bucket_id))]
     pub async fn download(&self, path: &str) -> Result<Vec<u8>, StorageError> {
         let url = self.object_url(&["object"], path)?;
         let resp = self.client.request(Method::GET, url).send().await?;
@@ -165,6 +168,7 @@ impl StorageBucketApi {
     /// List files in the bucket.
     ///
     /// `path` is the folder prefix (e.g., `"folder"` or `None` for root).
+    #[tracing::instrument(name = "storage.list", skip_all, fields(bucket = %self.bucket_id))]
     pub async fn list(
         &self,
         path: Option<&str>,
@@ -237,6 +241,7 @@ impl StorageBucketApi {
     /// version of a versioned object.
     ///
     /// Mirrors `supabase.storage.from('bucket').move(from, to, { destinationBucket, sourceVersionId })`.
+    #[tracing::instrument(name = "storage.move", skip_all, fields(bucket = %self.bucket_id))]
     pub async fn move_with_options(
         &self,
         from: &str,
@@ -281,6 +286,7 @@ impl StorageBucketApi {
     /// `<bucket>/<path>`, falling back to the normalized destination path).
     ///
     /// Mirrors `supabase.storage.from('bucket').copy(from, to, { destinationBucket, sourceVersionId, copyMetadata, metadata })`.
+    #[tracing::instrument(name = "storage.copy", skip_all, fields(bucket = %self.bucket_id))]
     pub async fn copy_with_options(
         &self,
         from: &str,
@@ -329,6 +335,7 @@ impl StorageBucketApi {
     /// Mirrors `supabase.storage.from('bucket').remove([paths])`. Every path
     /// is normalized and validated; one invalid path fails the whole call
     /// before any request is sent.
+    #[tracing::instrument(name = "storage.remove", skip_all, fields(bucket = %self.bucket_id))]
     pub async fn remove(&self, paths: Vec<&str>) -> Result<Vec<FileObject>, StorageError> {
         let url = self.bucket_url(&["object"])?;
         let prefixes = paths
@@ -518,6 +525,7 @@ impl StorageBucketApi {
     /// Mirrors `supabase.storage.from('bucket').createSignedUrl(path, expiresIn, { transform, download, cacheNonce, versionId })`:
     /// `transform` and `versionId` go in the request body, `download` and
     /// `cacheNonce` are appended to the returned URL.
+    #[tracing::instrument(name = "storage.create_signed_url", skip_all, fields(bucket = %self.bucket_id))]
     pub async fn create_signed_url_with_options(
         &self,
         path: &str,
@@ -548,6 +556,7 @@ impl StorageBucketApi {
     /// Mirrors `supabase.storage.from('bucket').download(path, { transform })`.
     /// `download` (the filename) only affects the response's
     /// `Content-Disposition` header.
+    #[tracing::instrument(name = "storage.download", skip_all, fields(bucket = %self.bucket_id))]
     pub async fn download_with_options(
         &self,
         path: &str,

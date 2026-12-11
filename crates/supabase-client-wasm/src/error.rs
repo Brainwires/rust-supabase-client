@@ -66,6 +66,9 @@ impl IntoJsError for SupabaseError {
                 code,
                 ..
             } => js_error("PostgrestError", message, Some(*status), code.as_deref()),
+            SupabaseError::Http { status, .. } => {
+                js_error("SupabaseHttpError", &self.to_string(), *status, None)
+            }
             _ => js_error("SupabaseError", &self.to_string(), None, None),
         }
     }

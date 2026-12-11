@@ -1,5 +1,7 @@
 use std::sync::Arc;
+use std::time::Duration;
 
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 #[cfg(feature = "direct-sql")]
 use sqlx::postgres::PgPoolOptions;
 #[cfg(feature = "direct-sql")]
@@ -8,34 +10,47 @@ use sqlx::PgPool;
 use crate::auth_token::AccessToken;
 use crate::config::SupabaseConfig;
 use crate::error::SupabaseResult;
+use crate::extensions::{Extension, Extensions};
+use crate::http::HttpClient;
+use crate::retry::RetryConfig;
 use crate::SupabaseError;
 
 /// The main client for interacting with Supabase.
 ///
-/// By default, uses the PostgREST REST API. Enable the `direct-sql` feature
-/// and call `with_database()` to also get a direct PostgreSQL connection pool.
+/// Create one with [`SupabaseClient::new`] (defaults) or
+/// [`SupabaseClient::builder`] (timeouts, headers, retries, a custom
+/// `reqwest::Client`). Queries go through PostgREST; with the `direct-sql`
+/// feature and a database URL, [`ClientBuilder::connect`] (or
+/// [`with_database`](Self::with_database)) adds a PostgreSQL pool.
+///
+/// Clones share everything: the HTTP connection pool, the access-token slot
+/// and the per-client [`Extensions`] (where `client.auth()` keeps its one
+/// shared auth client).
 #[derive(Debug, Clone)]
 pub struct SupabaseClient {
     config: Arc<SupabaseConfig>,
-    http: reqwest::Client,
+    http: HttpClient,
+    connect_timeout: Option<Duration>,
     /// The signed-in user's access token, shared by every clone and by the
     /// service clients created from this client.
     access_token: AccessToken,
+    extensions: Arc<Extensions>,
     #[cfg(feature = "direct-sql")]
     pool: Option<Arc<PgPool>>,
 }
 
 impl SupabaseClient {
-    /// Create a new REST-only client (no database connection needed).
+    /// Create a new REST-only client with the default HTTP options.
     ///
-    /// This is the primary constructor. Queries go through PostgREST.
+    /// Same as `SupabaseClient::builder(url, key).build()` for a config
+    /// built with [`SupabaseConfig::new`]; see [`ClientBuilder`] for the
+    /// options.
     ///
     /// On wasm32 this refuses a privileged key (a `service_role` JWT or an
     /// `sb_secret_...` key), because code shipped to a browser is readable by
     /// anyone; see [`new_allowing_privileged_key`](Self::new_allowing_privileged_key).
     pub fn new(config: SupabaseConfig) -> SupabaseResult<Self> {
-        check_privileged_key(&config, cfg!(target_arch = "wasm32"))?;
-        Self::new_allowing_privileged_key(config)
+        ClientBuilder::from_config(config).build()
     }
 
     /// Like [`new`](Self::new), but accepts a privileged key on wasm32.
@@ -44,77 +59,83 @@ impl SupabaseClient {
     /// example a server-side wasm runtime). On native targets it is the same
     /// as `new`.
     pub fn new_allowing_privileged_key(config: SupabaseConfig) -> SupabaseResult<Self> {
-        validate_config(&config)?;
-        let http = build_http_client()?;
-        Ok(Self {
-            config: Arc::new(config),
-            http,
-            access_token: AccessToken::new(),
-            #[cfg(feature = "direct-sql")]
-            pool: None,
-        })
+        ClientBuilder::from_config(config)
+            .allow_privileged_key()
+            .build()
+    }
+
+    /// Start building a client for the project at `url` with the API key
+    /// `key`. See [`ClientBuilder`].
+    pub fn builder(url: impl Into<String>, key: impl Into<String>) -> ClientBuilder {
+        ClientBuilder::from_config(SupabaseConfig::new(url, key))
     }
 
     /// Create a client with a direct database connection pool.
     ///
     /// Requires the `direct-sql` feature and a `database_url` in config.
+    /// Same as `ClientBuilder::from_config(config).connect().await`.
     #[cfg(feature = "direct-sql")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "direct-sql")))]
     pub async fn with_database(config: SupabaseConfig) -> SupabaseResult<Self> {
-        validate_config(&config)?;
-        check_privileged_key(&config, cfg!(target_arch = "wasm32"))?;
-        let db_url = config.database_url.as_ref().ok_or_else(|| {
-            crate::error::SupabaseError::Config(
-                "database_url is required for direct-sql mode".into(),
-            )
-        })?;
-
-        let pool = PgPoolOptions::new()
-            .max_connections(config.pool.max_connections)
-            .min_connections(config.pool.min_connections)
-            .acquire_timeout(config.pool.acquire_timeout)
-            .idle_timeout(config.pool.idle_timeout)
-            .max_lifetime(config.pool.max_lifetime)
-            .connect(db_url)
-            .await?;
-
-        let http = build_http_client()?;
-
-        Ok(Self {
-            config: Arc::new(config),
-            http,
-            access_token: AccessToken::new(),
-            pool: Some(Arc::new(pool)),
-        })
+        ClientBuilder::from_config(config).connect().await
     }
 
     /// Create a client from an existing pool (direct-sql mode).
+    ///
+    /// Panics only if the TLS backend cannot be initialized (like
+    /// `reqwest::Client::new()`); use [`ClientBuilder::build_with_pool`] for
+    /// a fallible version with HTTP options.
     #[cfg(feature = "direct-sql")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "direct-sql")))]
     pub fn from_pool(pool: PgPool, config: SupabaseConfig) -> Self {
-        Self {
-            config: Arc::new(config),
-            // Like `reqwest::Client::new()`, panics only if the TLS backend
-            // cannot be initialized.
-            http: crate::http::client_builder()
-                .build()
-                .expect("failed to build the HTTP client"),
-            access_token: AccessToken::new(),
-            pool: Some(Arc::new(pool)),
-        }
+        ClientBuilder::from_config(config)
+            .build_with_pool(pool)
+            .expect("failed to build the HTTP client")
     }
 
-    /// Get a reference to the HTTP client.
-    pub fn http(&self) -> &reqwest::Client {
+    /// The configured HTTP transport: the `reqwest::Client` plus the global
+    /// headers, the request timeout and the retry policy. Service clients
+    /// created from this client send their requests through it.
+    pub fn http(&self) -> &HttpClient {
         &self.http
+    }
+
+    /// The headers every request sends (the `X-Client-Info` header and the
+    /// ones set with [`ClientBuilder::header`]); a request's own headers take
+    /// precedence.
+    pub fn global_headers(&self) -> &HeaderMap {
+        self.http.default_headers()
+    }
+
+    /// The total per-request timeout, if one was set.
+    pub fn timeout(&self) -> Option<Duration> {
+        self.http.timeout()
+    }
+
+    /// The connect timeout the HTTP client (and the realtime WebSocket) was
+    /// configured with; `None` on wasm32 or with a custom `http_client`.
+    pub fn connect_timeout(&self) -> Option<Duration> {
+        self.connect_timeout
+    }
+
+    /// The retry policy for idempotent PostgREST requests.
+    pub fn retry(&self) -> &RetryConfig {
+        self.http.retry()
+    }
+
+    /// Per-client state cached by service crates (see [`Extensions`]).
+    pub fn extensions(&self) -> &Extensions {
+        &self.extensions
     }
 
     /// Get the Supabase project URL.
     pub fn supabase_url(&self) -> &str {
-        &self.config.supabase_url
+        self.config.url()
     }
 
     /// Get the Supabase API key.
     pub fn api_key(&self) -> &str {
-        &self.config.supabase_key
+        self.config.api_key()
     }
 
     /// Use `token` (a user JWT) as the bearer token for requests made through
@@ -148,12 +169,12 @@ impl SupabaseClient {
     pub fn bearer_token(&self) -> String {
         self.access_token
             .get()
-            .unwrap_or_else(|| self.config.supabase_key.clone())
+            .unwrap_or_else(|| self.config.api_key().to_string())
     }
 
     /// Get the default schema.
     pub fn schema(&self) -> &str {
-        &self.config.schema
+        self.config.default_schema()
     }
 
     /// Get the full config.
@@ -163,24 +184,28 @@ impl SupabaseClient {
 
     /// Get a reference to the underlying connection pool (if available).
     #[cfg(feature = "direct-sql")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "direct-sql")))]
     pub fn pool(&self) -> Option<&PgPool> {
         self.pool.as_deref()
     }
 
     /// Get an Arc to the pool (for passing to builders).
     #[cfg(feature = "direct-sql")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "direct-sql")))]
     pub fn pool_arc(&self) -> Option<Arc<PgPool>> {
         self.pool.clone()
     }
 
     /// Check if direct-sql pool is available.
     #[cfg(feature = "direct-sql")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "direct-sql")))]
     pub fn has_pool(&self) -> bool {
         self.pool.is_some()
     }
 
     /// Close the connection pool gracefully (if available).
     #[cfg(feature = "direct-sql")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "direct-sql")))]
     pub async fn close(&self) {
         if let Some(pool) = &self.pool {
             pool.close().await;
@@ -189,16 +214,275 @@ impl SupabaseClient {
 
     /// Check if the pool is closed (if available).
     #[cfg(feature = "direct-sql")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "direct-sql")))]
     pub fn is_closed(&self) -> bool {
         self.pool.as_ref().is_none_or(|p| p.is_closed())
     }
 }
 
+/// Builder for a [`SupabaseClient`], from [`SupabaseClient::builder`].
+///
+/// ```rust,no_run
+/// use std::time::Duration;
+/// use supabase_client_core::{RetryConfig, SupabaseClient};
+///
+/// # fn main() -> supabase_client_core::SupabaseResult<()> {
+/// let client = SupabaseClient::builder("https://your-project.supabase.co", "anon-key")
+///     .schema("public")
+///     .timeout(Duration::from_secs(30))
+///     .connect_timeout(Duration::from_secs(5))
+///     .header("x-my-app", "1.0")
+///     .retry(RetryConfig::new().max_retries(2))
+///     .build()?;
+/// # Ok(()) }
+/// ```
+#[derive(Debug)]
+#[must_use = "call `.build()` to create the client"]
+pub struct ClientBuilder {
+    config: SupabaseConfig,
+    timeout: Option<Duration>,
+    connect_timeout: Option<Duration>,
+    headers: HeaderMap,
+    http_client: Option<reqwest::Client>,
+    retry: RetryConfig,
+    allow_privileged_key: bool,
+    extensions: Extensions,
+}
+
+impl ClientBuilder {
+    /// A builder with the default HTTP options for `config`.
+    pub fn from_config(config: SupabaseConfig) -> Self {
+        Self {
+            config,
+            timeout: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            connect_timeout: Some(crate::http::CONNECT_TIMEOUT),
+            #[cfg(target_arch = "wasm32")]
+            connect_timeout: None,
+            headers: HeaderMap::new(),
+            http_client: None,
+            retry: RetryConfig::default(),
+            allow_privileged_key: false,
+            extensions: Extensions::new(),
+        }
+    }
+
+    /// The default PostgREST schema (`public` unless set).
+    pub fn schema(mut self, schema: impl Into<String>) -> Self {
+        self.config = self.config.schema(schema);
+        self
+    }
+
+    /// Total time allowed for each request (connect, send, read). Applies to
+    /// every service and on both native and wasm32 targets. There is no total
+    /// timeout by default; a request-level timeout (e.g. an edge function
+    /// invocation's `InvokeOptions::timeout`) overrides it.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Time allowed to establish a TCP connection (default 10 s). Native
+    /// targets only: the browser's `fetch` has no connect timeout. Ignored
+    /// when a custom [`http_client`](Self::http_client) is used.
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
+        self
+    }
+
+    /// Add a header to every request made by this client and the service
+    /// clients created from it. A header a request sets itself (such as a
+    /// service's `Content-Type`) takes precedence. Invalid names or values
+    /// make [`build`](Self::build) fail with [`SupabaseError::Config`].
+    pub fn header(mut self, name: impl AsRef<str>, value: impl AsRef<str>) -> Self {
+        let name = name.as_ref();
+        let value = value.as_ref();
+        match (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            (Ok(n), Ok(v)) => {
+                self.headers.insert(n, v);
+            }
+            // Recorded as an invalid header so `build()` reports it.
+            _ => {
+                self.headers.insert(
+                    INVALID_HEADER_MARKER,
+                    HeaderValue::from_str(&format!("{name}: {value}"))
+                        .unwrap_or_else(|_| HeaderValue::from_static("(unprintable)")),
+                );
+            }
+        }
+        self
+    }
+
+    /// Add `headers` to every request (see [`header`](Self::header)).
+    pub fn global_headers(mut self, headers: HeaderMap) -> Self {
+        for (name, value) in headers.iter() {
+            self.headers.insert(name.clone(), value.clone());
+        }
+        self
+    }
+
+    /// Use `client` instead of one built from
+    /// [`http::client_builder`](crate::http::client_builder).
+    ///
+    /// An escape hatch for proxies, custom TLS roots or connection-pool
+    /// settings. A custom client bypasses the crate's same-origin redirect
+    /// policy and connect timeout unless you build it from
+    /// `supabase_client_core::http::client_builder()`. The global headers,
+    /// the request [`timeout`](Self::timeout) and the retry policy still
+    /// apply, since they are added per request.
+    pub fn http_client(mut self, client: reqwest::Client) -> Self {
+        self.http_client = Some(client);
+        self
+    }
+
+    /// The retry policy for idempotent PostgREST requests (see
+    /// [`RetryConfig`]).
+    pub fn retry(mut self, retry: RetryConfig) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    /// Accept a privileged (`service_role` / secret) key on wasm32. See
+    /// [`SupabaseClient::new_allowing_privileged_key`].
+    pub fn allow_privileged_key(mut self) -> Self {
+        self.allow_privileged_key = true;
+        self
+    }
+
+    /// Pre-seed the client's [`Extensions`] with `value`. Service crates use
+    /// this for their options (for example `.auth_options(...)` from the
+    /// auth crate stores the options the shared auth client is built with).
+    pub fn extension<T: Extension>(self, value: T) -> Self {
+        self.extensions.insert(value);
+        self
+    }
+
+    /// Set the PostgreSQL connection string for [`connect`](Self::connect).
+    #[cfg(feature = "direct-sql")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "direct-sql")))]
+    pub fn database_url(mut self, url: impl Into<String>) -> Self {
+        self.config = self.config.database_url(url);
+        self
+    }
+
+    /// Pool settings for [`connect`](Self::connect).
+    #[cfg(feature = "direct-sql")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "direct-sql")))]
+    pub fn pool_config(mut self, pool: crate::config::PoolConfig) -> Self {
+        self.config = self.config.pool(pool);
+        self
+    }
+
+    /// The config as set so far.
+    pub fn config(&self) -> &SupabaseConfig {
+        &self.config
+    }
+
+    /// Build the REST-only client.
+    pub fn build(self) -> SupabaseResult<SupabaseClient> {
+        #[cfg(feature = "direct-sql")]
+        {
+            self.finish(None)
+        }
+        #[cfg(not(feature = "direct-sql"))]
+        {
+            self.finish()
+        }
+    }
+
+    /// Build the client and connect a PostgreSQL pool to the configured
+    /// [`database_url`](Self::database_url).
+    #[cfg(feature = "direct-sql")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "direct-sql")))]
+    pub async fn connect(self) -> SupabaseResult<SupabaseClient> {
+        let db_url = self.config.db_url().ok_or_else(|| {
+            SupabaseError::Config("database_url is required for direct-sql mode".into())
+        })?;
+        let pool_cfg = self.config.pool_config();
+        let pool = PgPoolOptions::new()
+            .max_connections(pool_cfg.max_connections)
+            .min_connections(pool_cfg.min_connections)
+            .acquire_timeout(pool_cfg.acquire_timeout)
+            .idle_timeout(pool_cfg.idle_timeout)
+            .max_lifetime(pool_cfg.max_lifetime)
+            .connect(db_url)
+            .await?;
+        self.finish(Some(pool))
+    }
+
+    /// Build the client around an existing pool.
+    #[cfg(feature = "direct-sql")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "direct-sql")))]
+    pub fn build_with_pool(self, pool: PgPool) -> SupabaseResult<SupabaseClient> {
+        self.finish(Some(pool))
+    }
+
+    fn finish(
+        self,
+        #[cfg(feature = "direct-sql")] pool: Option<PgPool>,
+    ) -> SupabaseResult<SupabaseClient> {
+        validate_config(&self.config)?;
+        if !self.allow_privileged_key {
+            check_privileged_key(&self.config, cfg!(target_arch = "wasm32"))?;
+        }
+        if let Some(bad) = self.headers.get(INVALID_HEADER_MARKER) {
+            return Err(SupabaseError::Config(format!(
+                "invalid global header {}",
+                bad.to_str().unwrap_or("(unprintable)")
+            )));
+        }
+
+        let connect_timeout = if self.http_client.is_some() {
+            None
+        } else {
+            self.connect_timeout
+        };
+        let client = match self.http_client {
+            Some(client) => client,
+            None => {
+                let builder = crate::http::client_builder();
+                #[cfg(not(target_arch = "wasm32"))]
+                let builder = match self.connect_timeout {
+                    Some(t) => builder.connect_timeout(t),
+                    None => builder,
+                };
+                builder.build().map_err(|err| SupabaseError::Http {
+                    status: None,
+                    message: format!("failed to build the HTTP client: {err}"),
+                    source: Some(Box::new(err)),
+                })?
+            }
+        };
+        let defaults = crate::http::merge_headers(&crate::http::default_headers(), &self.headers);
+        let http = HttpClient::with_options(client, defaults, self.timeout, self.retry);
+
+        // wasm32 is single-threaded and extension values need not be Send/Sync
+        // there (see `Extensions`); on native targets they are.
+        #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+        Ok(SupabaseClient {
+            config: Arc::new(self.config),
+            http,
+            connect_timeout,
+            access_token: AccessToken::new(),
+            extensions: Arc::new(self.extensions),
+            #[cfg(feature = "direct-sql")]
+            pool: pool.map(Arc::new),
+        })
+    }
+}
+
+/// Header name under which an invalid `header()` call is remembered until
+/// `build()` reports it (never sent).
+const INVALID_HEADER_MARKER: HeaderName = HeaderName::from_static("x-supabase-invalid-header");
+
 /// Reject configuration values that cannot be sent as HTTP headers, so the
 /// problem surfaces here as `SupabaseError::Config` instead of as a panic or
 /// a failed request when the first query is built.
 fn validate_config(config: &SupabaseConfig) -> SupabaseResult<()> {
-    reqwest::header::HeaderValue::from_str(&config.supabase_key).map_err(|err| {
+    HeaderValue::from_str(config.api_key()).map_err(|err| {
         SupabaseError::Config(format!(
             "supabase_key is not a valid HTTP header value: {}",
             err
@@ -210,24 +494,17 @@ fn validate_config(config: &SupabaseConfig) -> SupabaseResult<()> {
 /// Refuse a service_role/secret key on wasm32.
 fn check_privileged_key(config: &SupabaseConfig, is_wasm: bool) -> SupabaseResult<()> {
     use crate::keys::{classify_key, KeyKind, PRIVILEGED_KEY_ON_WASM};
-    if is_wasm && classify_key(&config.supabase_key) == KeyKind::Privileged {
+    if is_wasm && classify_key(config.api_key()) == KeyKind::Privileged {
         return Err(SupabaseError::Config(PRIVILEGED_KEY_ON_WASM.into()));
     }
     Ok(())
-}
-
-/// Build the shared HTTP client with the crate's default settings (see
-/// [`crate::http::client_builder`]).
-fn build_http_client() -> SupabaseResult<reqwest::Client> {
-    crate::http::client_builder()
-        .build()
-        .map_err(|err| SupabaseError::Http(err.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::SupabaseConfig;
+    use crate::http::{CLIENT_INFO, X_CLIENT_INFO};
 
     fn test_config() -> SupabaseConfig {
         SupabaseConfig::new("http://localhost:54321", "test-anon-key")
@@ -271,22 +548,100 @@ mod tests {
         let config = SupabaseConfig::new("http://localhost:54321", "key").schema("custom");
         let client = SupabaseClient::new(config).unwrap();
         assert_eq!(client.schema(), "custom");
+        let client = SupabaseClient::builder("http://localhost:54321", "key")
+            .schema("other")
+            .build()
+            .unwrap();
+        assert_eq!(client.schema(), "other");
     }
 
     #[test]
-    fn test_http_returns_client_reference() {
+    fn test_http_defaults() {
         let client = SupabaseClient::new(test_config()).unwrap();
-        // Verify we can get a reference to the HTTP client (non-null check)
-        let _http: &reqwest::Client = client.http();
+        let _inner: &reqwest::Client = client.http().inner();
+        assert_eq!(
+            client.global_headers().get(X_CLIENT_INFO).unwrap(),
+            CLIENT_INFO
+        );
+        assert_eq!(client.global_headers().len(), 1);
+        assert_eq!(client.timeout(), None);
+        assert_eq!(*client.retry(), RetryConfig::default());
+        assert!(client.extensions().is_empty());
+    }
+
+    #[test]
+    fn test_builder_options_reach_the_transport() {
+        let mut extra = HeaderMap::new();
+        extra.insert("x-two", HeaderValue::from_static("2"));
+        let client = SupabaseClient::builder("http://localhost:54321", "key")
+            .timeout(Duration::from_secs(3))
+            .connect_timeout(Duration::from_secs(1))
+            .header("x-one", "1")
+            .global_headers(extra)
+            .header(X_CLIENT_INFO, "my-app/1")
+            .retry(RetryConfig::disabled())
+            .extension(42u8)
+            .build()
+            .unwrap();
+        assert_eq!(client.timeout(), Some(Duration::from_secs(3)));
+        assert_eq!(client.http().timeout(), Some(Duration::from_secs(3)));
+        assert_eq!(client.connect_timeout(), Some(Duration::from_secs(1)));
+        assert_eq!(client.global_headers().get("x-one").unwrap(), "1");
+        assert_eq!(client.global_headers().get("x-two").unwrap(), "2");
+        // A user header overrides the default X-Client-Info.
+        assert_eq!(
+            client.global_headers().get(X_CLIENT_INFO).unwrap(),
+            "my-app/1"
+        );
+        assert!(!client.retry().is_active());
+        assert_eq!(*client.extensions().get::<u8>().unwrap(), 42);
+        // The request carries the globals and the timeout.
+        let req = client.http().get("http://localhost/x").build().unwrap();
+        assert_eq!(req.headers().get("x-one").unwrap(), "1");
+        assert_eq!(req.timeout(), Some(&Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn test_builder_rejects_invalid_header() {
+        let err = SupabaseClient::builder("http://localhost:54321", "key")
+            .header("bad name", "v")
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(err, SupabaseError::Config(ref m) if m.contains("bad name")),
+            "{err}"
+        );
+        let err = SupabaseClient::builder("http://localhost:54321", "key")
+            .header("x-ok", "bad\nvalue")
+            .build()
+            .unwrap_err();
+        assert!(matches!(err, SupabaseError::Config(_)), "{err}");
+    }
+
+    #[test]
+    fn test_builder_custom_http_client_is_used() {
+        let custom = reqwest::Client::builder()
+            .user_agent("custom-ua")
+            .build()
+            .unwrap();
+        let client = SupabaseClient::builder("http://localhost:54321", "key")
+            .http_client(custom)
+            .header("x-one", "1")
+            .build()
+            .unwrap();
+        // Globals are still applied per request on a custom client.
+        let req = client.http().get("http://localhost/x").build().unwrap();
+        assert_eq!(req.headers().get("x-one").unwrap(), "1");
+        assert_eq!(req.headers().get(X_CLIENT_INFO).unwrap(), CLIENT_INFO);
     }
 
     #[test]
     fn test_config_returns_config_reference() {
         let client = SupabaseClient::new(test_config()).unwrap();
         let config = client.config();
-        assert_eq!(config.supabase_url, "http://localhost:54321");
-        assert_eq!(config.supabase_key, "test-anon-key");
-        assert_eq!(config.schema, "public");
+        assert_eq!(config.url(), "http://localhost:54321");
+        assert_eq!(config.api_key(), "test-anon-key");
+        assert_eq!(config.default_schema(), "public");
     }
 
     #[test]
@@ -302,6 +657,18 @@ mod tests {
             .ptr_eq(&cloned.access_token_handle()));
         cloned.clear_access_token();
         assert_eq!(client.bearer_token(), "test-anon-key");
+    }
+
+    #[test]
+    fn test_extensions_are_shared_by_clones() {
+        let client = SupabaseClient::new(test_config()).unwrap();
+        let cloned = client.clone();
+        let a = client.extensions().get_or_insert_with(|| String::from("x"));
+        let b = cloned.extensions().get_or_insert_with(|| String::from("y"));
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(*b, "x");
+        let other = SupabaseClient::new(test_config()).unwrap();
+        assert!(other.extensions().get::<String>().is_none());
     }
 
     fn service_role_jwt() -> String {

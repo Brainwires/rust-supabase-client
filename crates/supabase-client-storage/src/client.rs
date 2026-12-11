@@ -6,7 +6,8 @@ use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use supabase_client_core::http::{
-    bearer_header, read_body_limited, read_error_body, sensitive_header, BodyReadError,
+    bearer_header, read_body_limited, read_error_body, sensitive_header, BodyReadError, HttpClient,
+    RequestBuilder,
 };
 use supabase_client_core::AccessToken;
 use url::Url;
@@ -37,7 +38,7 @@ use crate::types::*;
 /// ```
 #[derive(Clone)]
 pub struct StorageClient {
-    http: reqwest::Client,
+    http: HttpClient,
     base_url: Url,
     api_key: String,
     /// Token set with `set_auth`. Shared by clones (and bucket APIs).
@@ -67,6 +68,25 @@ impl StorageClient {
     /// `supabase_url` is the project URL (e.g., `https://your-project.supabase.co`).
     /// `api_key` is the Supabase anon or service_role key.
     pub fn new(supabase_url: &str, api_key: &str) -> Result<Self, StorageError> {
+        Self::build(supabase_url, api_key, None)
+    }
+
+    /// Create a storage client that sends its requests through `http`, the
+    /// configured transport of a `SupabaseClient` (connection pool, global
+    /// headers, timeout). `SupabaseClient::storage()` uses this.
+    pub fn with_http_client(
+        supabase_url: &str,
+        api_key: &str,
+        http: HttpClient,
+    ) -> Result<Self, StorageError> {
+        Self::build(supabase_url, api_key, Some(http))
+    }
+
+    fn build(
+        supabase_url: &str,
+        api_key: &str,
+        http: Option<HttpClient>,
+    ) -> Result<Self, StorageError> {
         let base = supabase_url.trim_end_matches('/');
         let base_url = Url::parse(&format!("{}/storage/v1", base))?;
         if base_url.cannot_be_a_base() {
@@ -91,12 +111,14 @@ impl StorageClient {
         );
         default_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
-        // Same-origin redirects only (the `apikey` header is never sent to
-        // another origin) and a connect timeout, on native targets.
-        let http = supabase_client_core::http::client_builder()
-            .default_headers(default_headers)
-            .build()
-            .map_err(StorageError::Http)?;
+        // Standalone: the crate family's defaults (same-origin redirects only,
+        // so the `apikey` header is never sent to another origin, and a
+        // connect timeout on native targets). Shared: the SupabaseClient's
+        // transport with these headers layered over its global ones.
+        let http = match http {
+            Some(shared) => shared.with_default_headers(default_headers),
+            None => HttpClient::standalone(default_headers).map_err(StorageError::Http)?,
+        };
 
         Ok(Self {
             http,
@@ -142,9 +164,9 @@ impl StorageClient {
         self
     }
 
-    /// Set a total timeout for each request (native targets only; ignored on
-    /// wasm32). There is no total timeout by default, only a 10 s connect
-    /// timeout.
+    /// Set a total timeout for each request, overriding the `SupabaseClient`'s
+    /// (`ClientBuilder::timeout`). Without either there is no total timeout,
+    /// only a 10 s connect timeout on native targets.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
@@ -158,6 +180,7 @@ impl StorageClient {
     // ─── Bucket Operations ───────────────────────────────────────
 
     /// List all buckets.
+    #[tracing::instrument(name = "storage.list_buckets", skip_all)]
     pub async fn list_buckets(&self) -> Result<Vec<Bucket>, StorageError> {
         let url = self.endpoint(&["bucket"]);
         let resp = self.request(Method::GET, url).send().await?;
@@ -172,6 +195,7 @@ impl StorageClient {
     }
 
     /// Create a new bucket.
+    #[tracing::instrument(name = "storage.create_bucket", skip_all, fields(bucket = %id))]
     pub async fn create_bucket(
         &self,
         id: &str,
@@ -213,6 +237,7 @@ impl StorageClient {
     }
 
     /// Delete a bucket. The bucket must be empty first.
+    #[tracing::instrument(name = "storage.delete_bucket", skip_all, fields(bucket = %id))]
     pub async fn delete_bucket(&self, id: &str) -> Result<(), StorageError> {
         let url = self.endpoint(&["bucket", bucket_segment(id)?]);
         let resp = self
@@ -279,7 +304,7 @@ impl StorageClient {
     }
 
     /// Start a request with the right `Authorization` header.
-    pub(crate) fn request(&self, method: Method, url: Url) -> reqwest::RequestBuilder {
+    pub(crate) fn request(&self, method: Method, url: Url) -> RequestBuilder {
         let mut req = self.http.request(method, url);
         let token = self
             .auth_override
@@ -290,7 +315,6 @@ impl StorageClient {
                 req = req.header(AUTHORIZATION, v);
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(t) = self.timeout {
             req = req.timeout(t);
         }
@@ -343,6 +367,10 @@ impl StorageClient {
             .map_err(|e| match e {
                 BodyReadError::Http(e) => StorageError::Http(e),
                 BodyReadError::TooLarge { limit } => StorageError::ResponseTooLarge { limit },
+                // `BodyReadError` is `#[non_exhaustive]`.
+                other => {
+                    StorageError::InvalidConfig(format!("unexpected body read error: {other}"))
+                }
             })
     }
 

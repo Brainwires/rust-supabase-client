@@ -37,7 +37,6 @@ tracing.workspace = true
 reqwest.workspace = true
 tokio = { workspace = true }
 chrono.workspace = true
-uuid.workspace = true
 url.workspace = true
 base64.workspace = true
 sha2.workspace = true
@@ -60,5 +59,7 @@ tempfile = { version = "3", optional = true }
 rsa = { version = "0.10", default-features = false, features = ["pkcs1v15", "encoding"] }
 tokio = { workspace = true, features = ["full"] }
 totp-rs = "6"
+# Random file names in the `FileStore` tests.
+uuid.workspace = true
 wiremock.workspace = true
 serde_json.workspace = true

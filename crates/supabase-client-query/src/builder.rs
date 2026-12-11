@@ -406,7 +406,7 @@ mod tests {
 
     fn make_backend() -> QueryBackend {
         QueryBackend::Rest {
-            http: reqwest::Client::new(),
+            http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
             base_url: Arc::from("http://localhost"),
             api_key: Arc::from("key"),
             access_token: None,
@@ -845,7 +845,7 @@ mod tests {
             .mount(&server)
             .await;
         let backend = QueryBackend::Rest {
-            http: reqwest::Client::new(),
+            http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
             base_url: Arc::from(server.uri().as_str()),
             api_key: Arc::from("anon"),
             access_token: None,

@@ -79,8 +79,12 @@ impl SupabaseClientStorageExt for SupabaseClient {
     /// once the auth client from `client.auth()` has a session, storage
     /// requests carry the user's JWT.
     fn storage(&self) -> Result<StorageClient, StorageError> {
-        Ok(StorageClient::new(self.supabase_url(), self.api_key())?
-            .with_session_token(self.access_token_handle()))
+        Ok(StorageClient::with_http_client(
+            self.supabase_url(),
+            self.api_key(),
+            self.http().clone(),
+        )?
+        .with_session_token(self.access_token_handle()))
     }
 }
 

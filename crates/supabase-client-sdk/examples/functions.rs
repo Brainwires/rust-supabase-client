@@ -13,12 +13,11 @@ const DEFAULT_URL: &str = "http://127.0.0.1:64321";
 const DEFAULT_KEY: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImV4cCI6MTk4MzgxMjk5Nn0.EGIM96RAZx35lJzdJsyH-qQwv8Hdp7fsn3W0YpN81IU";
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), supabase_client_sdk::Error> {
     let url = std::env::var("SUPABASE_URL").unwrap_or_else(|_| DEFAULT_URL.to_string());
     let key =
         std::env::var("SUPABASE_SERVICE_ROLE_KEY").unwrap_or_else(|_| DEFAULT_KEY.to_string());
-    let config = SupabaseConfig::new(&url, &key);
-    let client = SupabaseClient::new(config)?;
+    let client = SupabaseClient::builder(&url, &key).build()?;
     let functions = client.functions()?;
 
     // ── Invoke with JSON body ──

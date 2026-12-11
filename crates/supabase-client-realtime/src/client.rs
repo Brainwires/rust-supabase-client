@@ -599,8 +599,9 @@ struct RealtimeClientInner {
     tasks: std::sync::Mutex<Tasks>,
     /// Serializes `connect()` and `disconnect()`.
     connect_lock: Mutex<()>,
-    /// Client for the HTTP broadcast fallback, built on first use.
-    http: OnceLock<reqwest::Client>,
+    /// Client for the HTTP broadcast fallback: the `SupabaseClient`'s
+    /// transport when created through it, else built on first use.
+    http: OnceLock<supabase_client_core::HttpClient>,
 }
 
 impl RealtimeClientInner {
@@ -686,11 +687,11 @@ impl RealtimeClientInner {
         }
     }
 
-    fn http_client(&self) -> Result<reqwest::Client, RealtimeError> {
+    fn http_client(&self) -> Result<supabase_client_core::HttpClient, RealtimeError> {
         if let Some(client) = self.http.get() {
             return Ok(client.clone());
         }
-        let client = supabase_client_core::http::client_builder().build()?;
+        let client = supabase_client_core::HttpClient::standalone(Default::default())?;
         Ok(self.http.get_or_init(|| client).clone())
     }
 }
@@ -779,6 +780,15 @@ impl RealtimeClient {
                 http: OnceLock::new(),
             }),
         })
+    }
+
+    /// Send the HTTP broadcast fallback through `http`, the configured
+    /// transport of a `SupabaseClient` (connection pool, global headers,
+    /// timeout). `client.realtime()` sets this up. Has no effect once a
+    /// transport is in use.
+    pub fn with_http_client(self, http: supabase_client_core::HttpClient) -> Self {
+        let _ = self.inner.http.set(http);
+        self
     }
 
     /// Follow a shared session token (see `SupabaseClient::access_token_handle`).
@@ -1775,11 +1785,7 @@ async fn handle_phx_error(inner: &Arc<RealtimeClientInner>, msg: PhoenixMessage)
 /// subscription confirmation). Delivered to `on_system` callbacks; an
 /// error status is also reported as `ChannelError`.
 async fn handle_system(inner: &RealtimeClientInner, msg: PhoenixMessage) {
-    debug!(
-        topic = %msg.topic,
-        payload = %msg.payload,
-        "System message received"
-    );
+    debug!(topic = %msg.topic, "System message received");
     let Some(channel) = inner.channel_by_topic(&msg.topic) else {
         return;
     };

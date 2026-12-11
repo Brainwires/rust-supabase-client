@@ -26,7 +26,7 @@
 use serde::{Deserialize, Serialize};
 use supabase_client_sdk::prelude::*;
 
-use supabase_client_sdk::{NullsPosition, SqlParam, SupabaseClientQueryExt};
+use supabase_client_sdk::query::{NullsPosition, SqlParam, SupabaseClientQueryExt};
 
 const TEST_DB_URL: &str =
     "postgres://postgres:319f76099a3e89d964a09e9d673f695d1b401fd8b500d1f7400a285e846ee246@localhost:15432/supabase_client_test";
@@ -1042,7 +1042,7 @@ mod response_tests {
 // ============================================================
 
 mod sql_gen {
-    use supabase_client_sdk::{
+    use supabase_client_sdk::query::sql::{
         validate_column_name, FilterCondition, FilterOperator, SqlOperation, SqlParts,
     };
 

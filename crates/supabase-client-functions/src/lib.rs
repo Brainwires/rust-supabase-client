@@ -56,8 +56,12 @@ impl SupabaseClientFunctionsExt for SupabaseClient {
     /// once the auth client from `client.auth()` has a session, invocations
     /// carry the user's JWT.
     fn functions(&self) -> Result<FunctionsClient, FunctionsError> {
-        Ok(FunctionsClient::new(self.supabase_url(), self.api_key())?
-            .with_session_token(self.access_token_handle()))
+        Ok(FunctionsClient::with_http_client(
+            self.supabase_url(),
+            self.api_key(),
+            self.http().clone(),
+        )?
+        .with_session_token(self.access_token_handle()))
     }
 }
 

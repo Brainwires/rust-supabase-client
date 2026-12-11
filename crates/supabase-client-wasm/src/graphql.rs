@@ -3,8 +3,8 @@
 use serde_json::{json, Value as JsonValue};
 use wasm_bindgen::prelude::*;
 
+use supabase_client_sdk::graphql::GraphqlApiError;
 use supabase_client_sdk::prelude::*;
-use supabase_client_sdk::supabase_client_graphql::GraphqlApiError;
 
 use crate::{from_js, get_or_init, js_err, to_js_value, WasmSupabaseClient};
 

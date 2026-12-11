@@ -1,5 +1,4 @@
 use serde::Deserialize;
-use supabase_client_core::SupabaseError;
 
 /// Error response format from the Supabase Storage API.
 #[derive(Debug, Clone, Deserialize)]
@@ -47,6 +46,7 @@ impl StorageApiErrorResponse {
 
 /// Storage-specific errors.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum StorageError {
     /// HTTP transport error from reqwest.
     #[error("HTTP error: {0}")]
@@ -122,12 +122,6 @@ impl StorageError {
     }
 }
 
-impl From<StorageError> for SupabaseError {
-    fn from(err: StorageError) -> Self {
-        SupabaseError::Storage(err.to_string())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,16 +141,6 @@ mod tests {
             err.to_string(),
             "Invalid storage configuration: missing url"
         );
-    }
-
-    #[test]
-    fn error_converts_to_supabase_error() {
-        let err = StorageError::api(500, "Internal");
-        let supa: SupabaseError = err.into();
-        match supa {
-            SupabaseError::Storage(msg) => assert!(msg.contains("Internal")),
-            other => panic!("Expected Storage variant, got: {:?}", other),
-        }
     }
 
     #[test]

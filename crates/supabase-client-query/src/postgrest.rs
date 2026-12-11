@@ -549,40 +549,6 @@ pub fn build_postgrest_upsert(
     Ok((url, headers, body))
 }
 
-/// Build PostgREST URL and headers for an RPC call.
-pub fn build_postgrest_rpc(
-    base_url: &str,
-    function: &str,
-    args: &JsonValue,
-    rollback: bool,
-) -> (String, HeaderMap, JsonValue) {
-    let url = format!(
-        "{}/rest/v1/rpc/{}",
-        base_url.trim_end_matches('/'),
-        encode_value(function)
-    );
-    let mut headers = HeaderMap::new();
-    headers.insert("Content-Type", HeaderValue::from_static("application/json"));
-
-    if rollback {
-        // handling=strict makes PostgREST reject the request when it is not
-        // allowed to honour tx=rollback (db-tx-end not set to *-allow-override)
-        // instead of silently committing.
-        headers.insert(
-            "Prefer",
-            HeaderValue::from_static("tx=rollback,handling=strict"),
-        );
-    }
-
-    let body = if args.is_null() {
-        JsonValue::Object(serde_json::Map::new())
-    } else {
-        args.clone()
-    };
-
-    (url, headers, body)
-}
-
 /// Build PostgREST URL, headers and (for POST) body for an RPC call with
 /// filters and modifiers (for set-returning functions).
 ///
@@ -1640,43 +1606,6 @@ mod tests {
 
     // ─── RPC Tests ──────────────────────────────────────────
 
-    #[test]
-    fn test_rpc_simple() {
-        let args = serde_json::json!({"name": "Auckland"});
-        let (url, headers, body) =
-            build_postgrest_rpc("http://localhost:64321", "get_city", &args, false);
-        assert_eq!(url, "http://localhost:64321/rest/v1/rpc/get_city");
-        assert_eq!(headers.get("Content-Type").unwrap(), "application/json");
-        assert_eq!(body["name"], "Auckland");
-    }
-
-    #[test]
-    fn test_rpc_no_args() {
-        let args = serde_json::json!(null);
-        let (_, _, body) = build_postgrest_rpc("http://localhost:64321", "get_all", &args, false);
-        assert!(body.is_object());
-        assert!(body.as_object().unwrap().is_empty());
-    }
-
-    #[test]
-    fn test_rpc_rollback() {
-        let args = serde_json::json!({"name": "Auckland"});
-        let (_, headers, _) =
-            build_postgrest_rpc("http://localhost:64321", "get_city", &args, true);
-        assert_eq!(
-            headers.get("Prefer").unwrap(),
-            "tx=rollback,handling=strict"
-        );
-    }
-
-    #[test]
-    fn test_rpc_no_rollback_no_prefer() {
-        let args = serde_json::json!({"name": "Auckland"});
-        let (_, headers, _) =
-            build_postgrest_rpc("http://localhost:64321", "get_city", &args, false);
-        assert!(headers.get("Prefer").is_none());
-    }
-
     // ─── Param Value Rendering ──────────────────────────────
 
     #[test]
@@ -2222,7 +2151,17 @@ mod tests {
     #[test]
     fn test_encode_rpc_function_name() {
         let args = serde_json::json!(null);
-        let (url, _, _) = build_postgrest_rpc("http://localhost:64321", "get city?x", &args, false);
+        let parts = SqlParts::new(SqlOperation::Select, "public", "get city?x");
+        let (url, _, _) = build_postgrest_rpc_request(
+            "http://localhost:64321",
+            "get city?x",
+            &args,
+            false,
+            RpcMethod::Post,
+            &parts,
+            &ParamStore::new(),
+        )
+        .unwrap();
         assert_eq!(url, "http://localhost:64321/rest/v1/rpc/get%20city%3Fx");
     }
 

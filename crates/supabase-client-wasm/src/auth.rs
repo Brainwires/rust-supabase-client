@@ -2,8 +2,8 @@
 
 use wasm_bindgen::prelude::*;
 
+use supabase_client_sdk::auth::OAuthProvider;
 use supabase_client_sdk::prelude::*;
-use supabase_client_sdk::supabase_client_auth::OAuthProvider;
 
 use crate::{from_js, get_or_init, js_err, to_js_value, WasmSupabaseClient};
 

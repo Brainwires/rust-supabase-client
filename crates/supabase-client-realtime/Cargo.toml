@@ -38,7 +38,6 @@ tracing.workspace = true
 tokio = { workspace = true }
 futures-util.workspace = true
 url.workspace = true
-chrono.workspace = true
 # HTTP broadcast fallback (POST /realtime/v1/api/broadcast when the channel
 # is not joined). TLS comes from this crate's `rustls` / `native-tls`
 # features through supabase-client-core, as for every other service client.
@@ -57,8 +56,6 @@ rustls-platform-verifier = { version = "0.7", optional = true }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 web-sys = { workspace = true, features = ["WebSocket", "MessageEvent", "ErrorEvent", "CloseEvent", "BinaryType"] }
 wasm-bindgen.workspace = true
-wasm-bindgen-futures.workspace = true
-gloo-timers.workspace = true
 js-sys.workspace = true
 
 [dev-dependencies]

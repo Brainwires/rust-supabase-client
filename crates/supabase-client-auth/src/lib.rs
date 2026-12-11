@@ -63,7 +63,7 @@ pub use store::FileStore;
 pub use store::{MaybeSendSync, MemoryStore, SessionStore, StoreFuture};
 pub use types::*;
 
-use supabase_client_core::SupabaseClient;
+use supabase_client_core::{ClientBuilder, SupabaseClient};
 
 /// Extension trait to create an [`AuthClient`] from a [`SupabaseClient`].
 ///
@@ -86,11 +86,14 @@ pub trait SupabaseClientAuthExt {
     /// slot, so their requests run as the signed-in user.
     ///
     /// Every call (on this client or any clone of it) returns a handle to the
-    /// *same* auth client while one is alive, so there is a single session,
-    /// refresh lock and auto-refresh loop behind the slot. Once the last
-    /// handle is dropped the next call creates a fresh one.
+    /// *same* auth client, kept in the `SupabaseClient`'s
+    /// [`Extensions`](supabase_client_core::Extensions) for as long as the
+    /// `SupabaseClient` lives, so there is a single session, refresh lock and
+    /// auto-refresh loop behind the slot. Requests go through the
+    /// `SupabaseClient`'s configured transport (timeout, global headers).
     ///
-    /// Requires `supabase_url` and `supabase_key` to be set in the config.
+    /// Options come from [`ClientBuilderAuthExt::auth_options`] when the
+    /// client was built with them, otherwise the defaults apply.
     fn auth(&self) -> Result<AuthClient, AuthError>;
 
     /// Like [`auth`](Self::auth), but create the shared auth client with
@@ -99,26 +102,44 @@ pub trait SupabaseClientAuthExt {
     /// Call it before the first `auth()`: if the shared client already
     /// exists it is returned as is and `options` are ignored (with a
     /// warning). The `token_sink` option is overridden by the client's slot.
+    /// Prefer [`ClientBuilderAuthExt::auth_options`] on the builder.
     fn auth_with_options(&self, options: AuthClientOptions) -> Result<AuthClient, AuthError>;
 }
 
 impl SupabaseClientAuthExt for SupabaseClient {
     fn auth(&self) -> Result<AuthClient, AuthError> {
-        AuthClient::shared_for_slot(
-            self.supabase_url(),
-            self.api_key(),
-            self.access_token_handle(),
-            None,
-        )
+        AuthClient::shared_for_client(self, None)
     }
 
     fn auth_with_options(&self, options: AuthClientOptions) -> Result<AuthClient, AuthError> {
-        AuthClient::shared_for_slot(
-            self.supabase_url(),
-            self.api_key(),
-            self.access_token_handle(),
-            Some(options),
-        )
+        AuthClient::shared_for_client(self, Some(options))
+    }
+}
+
+/// Extension trait adding auth options to [`ClientBuilder`].
+///
+/// ```rust,no_run
+/// use supabase_client_auth::{AuthClientOptions, ClientBuilderAuthExt, FlowType, SupabaseClientAuthExt};
+/// use supabase_client_core::SupabaseClient;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let client = SupabaseClient::builder("https://your-project.supabase.co", "anon-key")
+///     .auth_options(AuthClientOptions::new().flow_type(FlowType::Pkce))
+///     .build()?;
+/// let auth = client.auth()?; // built with the PKCE flow
+/// # Ok(()) }
+/// ```
+pub trait ClientBuilderAuthExt {
+    /// Options (session store, storage key, flow type) the shared auth client
+    /// of the built `SupabaseClient` is created with on the first
+    /// `client.auth()`. The `token_sink` option is replaced by the client's
+    /// own token slot.
+    fn auth_options(self, options: AuthClientOptions) -> Self;
+}
+
+impl ClientBuilderAuthExt for ClientBuilder {
+    fn auth_options(self, options: AuthClientOptions) -> Self {
+        self.extension(client::PendingAuthOptions(options))
     }
 }
 
@@ -176,10 +197,46 @@ mod tests {
         assert!(!a.ptr_eq(&c));
         assert!(c.get_session().await.unwrap().is_none());
 
-        // Once every handle is gone the next call starts fresh.
+        // The SupabaseClient owns the auth client: dropping every handle
+        // keeps the session, since the client (or a clone) is still alive.
         drop((a, b));
         let d = client.auth().unwrap();
-        assert!(d.get_session().await.unwrap().is_none());
+        assert_eq!(d.get_session().await.unwrap().unwrap().refresh_token, "rt");
+        // A fresh SupabaseClient for the same project starts clean.
+        let fresh =
+            SupabaseClient::new(SupabaseConfig::new("http://localhost:54321", "k")).unwrap();
+        assert!(fresh.auth().unwrap().get_session().await.unwrap().is_none());
+    }
+
+    #[test]
+    fn builder_auth_options_configure_the_shared_client() {
+        let client = SupabaseClient::builder("http://localhost:54321", "k")
+            .auth_options(
+                AuthClientOptions::new()
+                    .storage_key("from-builder")
+                    .flow_type(FlowType::Pkce),
+            )
+            .build()
+            .unwrap();
+        let a = client.auth().unwrap();
+        assert_eq!(a.storage_key(), "from-builder");
+        assert_eq!(a.flow_type(), FlowType::Pkce);
+        assert!(client.clone().auth().unwrap().ptr_eq(&a));
+    }
+
+    #[test]
+    fn shared_auth_client_uses_the_supabase_client_transport() {
+        let client = SupabaseClient::builder("http://localhost:54321", "k")
+            .header("x-app", "1")
+            .timeout(std::time::Duration::from_secs(9))
+            .build()
+            .unwrap();
+        let auth = client.auth().unwrap();
+        let http = auth.http();
+        assert_eq!(http.default_headers().get("x-app").unwrap(), "1");
+        assert_eq!(http.default_headers().get("apikey").unwrap(), "k");
+        assert_eq!(http.timeout(), Some(std::time::Duration::from_secs(9)));
+        assert!(std::ptr::eq(http.inner(), http.inner()));
     }
 
     #[tokio::test]

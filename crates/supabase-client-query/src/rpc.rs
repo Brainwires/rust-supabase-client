@@ -114,7 +114,7 @@ impl RpcCall {
 
     async fn execute_rest<T: DeserializeOwned + Send>(
         &self,
-        http: &reqwest::Client,
+        http: &supabase_client_core::HttpClient,
         base_url: &str,
         api_key: &str,
         schema: &str,
@@ -210,7 +210,7 @@ impl RpcCall {
                     resp.count = Some(n);
                     resp
                 }
-                Err(e) => SupabaseResponse::error(SupabaseError::Database(e)),
+                Err(e) => SupabaseResponse::error(SupabaseError::Database(Box::new(e))),
             };
         }
 
@@ -228,14 +228,14 @@ impl RpcCall {
         };
         let rows = match result {
             Ok(rows) => rows,
-            Err(e) => return SupabaseResponse::error(SupabaseError::Database(e)),
+            Err(e) => return SupabaseResponse::error(SupabaseError::Database(Box::new(e))),
         };
 
         let mut objects = Vec::with_capacity(rows.len());
         for row in &rows {
             match convert(row) {
                 Ok(obj) => objects.push(obj),
-                Err(e) => return SupabaseResponse::error(SupabaseError::Database(e)),
+                Err(e) => return SupabaseResponse::error(SupabaseError::Database(Box::new(e))),
             }
         }
         let window_count = crate::execute::take_window_count(&self.parts, &mut objects);
@@ -534,7 +534,7 @@ mod tests {
 
     fn rest() -> QueryBackend {
         QueryBackend::Rest {
-            http: reqwest::Client::new(),
+            http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
             base_url: Arc::from("http://localhost"),
             api_key: Arc::from("key"),
             access_token: None,

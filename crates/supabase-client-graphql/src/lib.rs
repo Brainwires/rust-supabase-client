@@ -101,7 +101,11 @@ pub trait SupabaseClientGraphqlExt {
 
 impl SupabaseClientGraphqlExt for SupabaseClient {
     fn graphql(&self) -> Result<GraphqlClient, GraphqlError> {
-        Ok(GraphqlClient::new(self.supabase_url(), self.api_key())?
-            .with_session_token(self.access_token_handle()))
+        Ok(GraphqlClient::with_http_client(
+            self.supabase_url(),
+            self.api_key(),
+            self.http().clone(),
+        )?
+        .with_session_token(self.access_token_handle()))
     }
 }

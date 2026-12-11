@@ -154,17 +154,6 @@ mod unit_tests {
     }
 
     #[test]
-    fn auth_error_into_supabase_error() {
-        use supabase_client_core::SupabaseError;
-        let auth_err = AuthError::InvalidConfig("test".into());
-        let sup_err: SupabaseError = auth_err.into();
-        match sup_err {
-            SupabaseError::Auth(msg) => assert!(msg.contains("test")),
-            _ => panic!("Expected SupabaseError::Auth"),
-        }
-    }
-
-    #[test]
     fn sign_out_scope_display() {
         assert_eq!(SignOutScope::Local.to_string(), "local");
         assert_eq!(SignOutScope::Others.to_string(), "others");

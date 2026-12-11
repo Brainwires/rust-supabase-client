@@ -179,8 +179,7 @@ mod tests {
 
     #[test]
     fn test_error_response_generic() {
-        let resp =
-            SupabaseResponse::<i32>::error(SupabaseError::Http("connection failed".to_string()));
+        let resp = SupabaseResponse::<i32>::error(SupabaseError::http("connection failed"));
         assert!(resp.data.is_empty());
         assert_eq!(resp.status, StatusCode::InternalError);
         assert!(resp.error.is_some());
@@ -298,11 +297,11 @@ mod tests {
 
     #[test]
     fn test_into_maybe_single_with_error_set() {
-        let resp = SupabaseResponse::<i32>::error(SupabaseError::Storage("no bucket".to_string()));
+        let resp = SupabaseResponse::<i32>::error(SupabaseError::Config("no bucket".to_string()));
         let result = resp.into_maybe_single();
         match result {
-            Err(SupabaseError::Storage(msg)) => assert_eq!(msg, "no bucket"),
-            other => panic!("Expected Storage error, got {:?}", other),
+            Err(SupabaseError::Config(msg)) => assert_eq!(msg, "no bucket"),
+            other => panic!("Expected Config error, got {:?}", other),
         }
     }
 

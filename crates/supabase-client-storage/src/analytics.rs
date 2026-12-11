@@ -443,7 +443,7 @@ impl AnalyticsCatalog {
 
     async fn send<T: DeserializeOwned>(
         &self,
-        req: reqwest::RequestBuilder,
+        req: supabase_client_core::http::RequestBuilder,
     ) -> Result<T, StorageError> {
         let resp = req.send().await?;
         let status = resp.status().as_u16();
@@ -453,7 +453,10 @@ impl AnalyticsCatalog {
         Ok(resp.json().await?)
     }
 
-    async fn send_empty(&self, req: reqwest::RequestBuilder) -> Result<(), StorageError> {
+    async fn send_empty(
+        &self,
+        req: supabase_client_core::http::RequestBuilder,
+    ) -> Result<(), StorageError> {
         let resp = req.send().await?;
         let status = resp.status().as_u16();
         if status >= 400 {

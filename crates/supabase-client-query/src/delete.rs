@@ -131,7 +131,7 @@ mod tests {
     fn make_delete_builder() -> DeleteBuilder<JsonValue> {
         DeleteBuilder {
             backend: QueryBackend::Rest {
-                http: reqwest::Client::new(),
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
                 base_url: Arc::from("http://localhost"),
                 api_key: Arc::from("test-key"),
                 access_token: None,
@@ -200,7 +200,7 @@ mod tests {
 
         let builder: DeleteBuilder<JsonValue> = DeleteBuilder {
             backend: QueryBackend::Rest {
-                http: reqwest::Client::new(),
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
                 base_url: Arc::from(mock_server.uri().as_str()),
                 api_key: Arc::from("test-key"),
                 access_token: None,
@@ -230,7 +230,7 @@ mod tests {
 
         let builder: DeleteBuilder<JsonValue> = DeleteBuilder {
             backend: QueryBackend::Rest {
-                http: reqwest::Client::new(),
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
                 base_url: Arc::from(mock_server.uri().as_str()),
                 api_key: Arc::from("test-key"),
                 access_token: None,
@@ -262,7 +262,7 @@ mod tests {
 
         let builder: DeleteBuilder<JsonValue> = DeleteBuilder {
             backend: QueryBackend::Rest {
-                http: reqwest::Client::new(),
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
                 base_url: Arc::from(mock_server.uri().as_str()),
                 api_key: Arc::from("test-key"),
                 access_token: None,

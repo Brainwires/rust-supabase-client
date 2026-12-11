@@ -5,8 +5,8 @@ use base64::Engine;
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
 use serde_json::{json, Value as JsonValue};
 use sha2::{Digest, Sha256};
-use supabase_client_core::http::{read_error_body, sensitive_header};
-use supabase_client_core::{platform, AccessToken};
+use supabase_client_core::http::{read_error_body, sensitive_header, HttpClient};
+use supabase_client_core::{platform, AccessToken, SupabaseClient};
 use tokio::sync::{broadcast, Mutex, Notify, OnceCell, RwLock};
 use url::Url;
 
@@ -94,7 +94,7 @@ struct JwksState {
 }
 
 pub(crate) struct AuthClientInner {
-    http: reqwest::Client,
+    http: HttpClient,
     base_url: Url,
     api_key: String,
     // Session state management
@@ -359,6 +359,28 @@ impl AuthClient {
         api_key: &str,
         options: AuthClientOptions,
     ) -> Result<Self, AuthError> {
+        Self::build_on(supabase_url, api_key, options, None)
+    }
+
+    /// Create an auth client that sends its requests through `http`, the
+    /// configured transport of a `SupabaseClient` (connection pool, global
+    /// headers, timeout). `SupabaseClient::auth()` uses this; the standalone
+    /// constructors build their own transport.
+    pub fn with_http_client(
+        supabase_url: &str,
+        api_key: &str,
+        options: AuthClientOptions,
+        http: HttpClient,
+    ) -> Result<Self, AuthError> {
+        Self::build_on(supabase_url, api_key, options, Some(http))
+    }
+
+    fn build_on(
+        supabase_url: &str,
+        api_key: &str,
+        options: AuthClientOptions,
+        http: Option<HttpClient>,
+    ) -> Result<Self, AuthError> {
         let base = supabase_url.trim_end_matches('/');
         let base_url = Url::parse(&format!("{}/auth/v1", base))?;
         if base_url.cannot_be_a_base() {
@@ -377,12 +399,14 @@ impl AuthClient {
         );
         default_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
-        // Same-origin redirects only (the `apikey` header is never sent to
-        // another origin) and a connect timeout, on native targets.
-        let http = supabase_client_core::http::client_builder()
-            .default_headers(default_headers)
-            .build()
-            .map_err(AuthError::Http)?;
+        // Standalone: the crate family's defaults (same-origin redirects only,
+        // so the `apikey` header is never sent to another origin, and a
+        // connect timeout on native targets). Shared: the SupabaseClient's
+        // transport with these headers layered over its global ones.
+        let http = match http {
+            Some(shared) => shared.with_default_headers(default_headers),
+            None => HttpClient::standalone(default_headers).map_err(AuthError::Http)?,
+        };
 
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let storage_key = options
@@ -422,40 +446,45 @@ impl AuthClient {
         })
     }
 
-    /// The shared auth client for `slot`, creating it on first use.
+    /// The shared auth client of `client`, creating it on first use.
     ///
-    /// Used by `SupabaseClient::auth()`: every call for the same
-    /// `SupabaseClient` (identified by its access-token slot) returns a handle
-    /// to the same client while one is alive, so there is one session, one
-    /// refresh lock and one auto-refresh loop writing the slot. When the
-    /// client already exists `options` are ignored (with a warning if they
-    /// are not the defaults).
-    pub(crate) fn shared_for_slot(
-        supabase_url: &str,
-        api_key: &str,
-        slot: AccessToken,
+    /// Used by `SupabaseClient::auth()`: the client is stored in the
+    /// `SupabaseClient`'s [`Extensions`](supabase_client_core::Extensions),
+    /// so every call on that client or any clone returns a handle to the
+    /// same auth client (one session, one refresh lock, one auto-refresh
+    /// loop writing the token slot) for as long as the `SupabaseClient`
+    /// lives. The first call decides the options: `options` here, else the
+    /// options stored by `ClientBuilder::auth_options`, else the defaults.
+    /// Later calls ignore `options` (with a warning when they are given).
+    pub(crate) fn shared_for_client(
+        client: &SupabaseClient,
         options: Option<AuthClientOptions>,
     ) -> Result<Self, AuthError> {
-        with_shared_registry(|registry| {
-            registry.retain(|(_, weak)| weak.strong_count() > 0);
-            if let Some(inner) = registry
-                .iter()
-                .find(|(s, _)| s.ptr_eq(&slot))
-                .and_then(|(_, weak)| weak.upgrade())
-            {
-                if options.is_some() {
-                    tracing::warn!(
-                        "auth_with_options: the auth client for this SupabaseClient already \
-                         exists; the options are ignored"
-                    );
-                }
-                return Ok(Self { inner });
+        let extensions = client.extensions();
+        if let Some(existing) = extensions.get::<AuthClient>() {
+            if options.is_some() {
+                tracing::warn!(
+                    "auth_with_options: the auth client for this SupabaseClient already \
+                     exists; the options are ignored"
+                );
             }
-            let options = options.unwrap_or_default().token_sink(slot.clone());
-            let client = Self::build(supabase_url, api_key, options)?;
-            registry.push((slot, Arc::downgrade(&client.inner)));
-            Ok(client)
-        })
+            return Ok((*existing).clone());
+        }
+        // Resolved before the insert: the initializer runs under the map's
+        // write lock, so it must not read the map itself.
+        let options = options
+            .or_else(|| extensions.get::<PendingAuthOptions>().map(|o| o.0.clone()))
+            .unwrap_or_default()
+            .token_sink(client.access_token_handle());
+        let shared = extensions.get_or_try_insert_with::<AuthClient, AuthError>(|| {
+            Self::with_http_client(
+                client.supabase_url(),
+                client.api_key(),
+                options,
+                client.http().clone(),
+            )
+        })?;
+        Ok((*shared).clone())
     }
 
     /// Whether two handles refer to the same client (same session state).
@@ -731,6 +760,7 @@ impl AuthClient {
     /// captcha and the phone channel; in the PKCE flow the confirmation
     /// link completes through [`exchange_code_for_session`](Self::exchange_code_for_session).
     /// If the response includes a session, it is stored and `SignedIn` is emitted.
+    #[tracing::instrument(name = "auth.sign_up", skip_all)]
     pub async fn sign_up(&self, params: SignUpParams) -> Result<AuthResponse, AuthError> {
         if params.email.is_none() == params.phone.is_none() {
             return Err(AuthError::InvalidInput(
@@ -815,6 +845,7 @@ impl AuthClient {
     ///
     /// Mirrors `supabase.auth.signInWithPassword(params)`.
     /// Stores the session and emits `SignedIn`.
+    #[tracing::instrument(name = "auth.sign_in_with_password", skip_all)]
     pub async fn sign_in_with_password(
         &self,
         params: SignInWithPasswordParams,
@@ -874,6 +905,7 @@ impl AuthClient {
     /// `should_create_user` (`create_user`), user metadata, captcha and the
     /// phone channel. In the PKCE flow the magic link completes through
     /// [`exchange_code_for_session`](Self::exchange_code_for_session).
+    #[tracing::instrument(name = "auth.sign_in_with_otp", skip_all)]
     pub async fn sign_in_with_otp(&self, params: SignInWithOtpParams) -> Result<(), AuthError> {
         if params.email.is_none() == params.phone.is_none() {
             return Err(AuthError::InvalidInput(
@@ -937,6 +969,7 @@ impl AuthClient {
     /// Mirrors `supabase.auth.verifyOtp(params)`.
     /// Stores the session and emits `SignedIn`, or `PasswordRecovery` for
     /// `OtpType::Recovery`.
+    #[tracing::instrument(name = "auth.verify_otp", skip_all)]
     pub async fn verify_otp(&self, params: VerifyOtpParams) -> Result<Session, AuthError> {
         let url = self.fixed_url(&["verify"]);
         let event = if params.otp_type == OtpType::Recovery {
@@ -963,6 +996,7 @@ impl AuthClient {
     ///
     /// Mirrors `supabase.auth.signInAnonymously({ options: { data, captchaToken } })`.
     /// Stores the session and emits `SignedIn`.
+    #[tracing::instrument(name = "auth.sign_in_anonymously", skip_all)]
     pub async fn sign_in_anonymously_with(
         &self,
         params: SignInAnonymouslyParams,
@@ -1021,6 +1055,7 @@ impl AuthClient {
     /// ([`AuthError::PkceVerifierMissing`]) for none to be there.
     /// Stores the session and emits `SignedIn`, or `PasswordRecovery` when
     /// the flow was started by [`reset_password_for_email`](Self::reset_password_for_email).
+    #[tracing::instrument(name = "auth.exchange_code_for_session", skip_all)]
     pub async fn exchange_code_for_session(
         &self,
         code: &str,
@@ -1086,6 +1121,7 @@ impl AuthClient {
     /// When `refresh_token` belongs to the stored session this goes through
     /// the same single-flight path as
     /// [`refresh_current_session`](Self::refresh_current_session).
+    #[tracing::instrument(name = "auth.refresh_session", skip_all)]
     pub async fn refresh_session(&self, refresh_token: &str) -> Result<Session, AuthError> {
         let is_stored = self
             .stored_session()
@@ -1185,6 +1221,7 @@ impl AuthClient {
     /// current user; `Others` keeps the current session. A 401, 403 or 404
     /// from GoTrue (token already expired or revoked) is treated as success
     /// and still clears the local session.
+    #[tracing::instrument(name = "auth.sign_out", skip_all)]
     pub async fn sign_out_with_scope(
         &self,
         access_token: &str,
@@ -1436,6 +1473,7 @@ impl AuthClient {
     /// Sign in with enterprise SAML SSO.
     ///
     /// Mirrors `supabase.auth.signInWithSSO()`.
+    #[tracing::instrument(name = "auth.sign_in_with_sso", skip_all)]
     pub async fn sign_in_with_sso(
         &self,
         params: SsoSignInParams,
@@ -1456,6 +1494,7 @@ impl AuthClient {
     ///
     /// Mirrors `supabase.auth.signInWithIdToken()`.
     /// Stores the session and emits `SignedIn`.
+    #[tracing::instrument(name = "auth.sign_in_with_id_token", skip_all)]
     pub async fn sign_in_with_id_token(
         &self,
         params: SignInWithIdTokenParams,
@@ -2163,6 +2202,7 @@ impl AuthClient {
     ///
     /// POST to `/token?grant_type=web3` with chain, address, message, signature, nonce.
     /// Stores the session and emits `SignedIn`.
+    #[tracing::instrument(name = "auth.sign_in_with_web3", skip_all)]
     pub async fn sign_in_with_web3(&self, params: Web3SignInParams) -> Result<Session, AuthError> {
         let body = json!({
             "chain": params.chain,
@@ -2312,7 +2352,7 @@ impl AuthClient {
         Ok(self.fixed_url(segments))
     }
 
-    pub(crate) fn http(&self) -> &reqwest::Client {
+    pub(crate) fn http(&self) -> &HttpClient {
         &self.inner.http
     }
 
@@ -2369,27 +2409,11 @@ impl AuthClient {
     }
 }
 
-/// The process-wide registry behind `SupabaseClient::auth()`: one weak
-/// auth client per access-token slot.
-type SharedAuthEntry = (AccessToken, Weak<AuthClientInner>);
-
-#[cfg(not(target_arch = "wasm32"))]
-fn with_shared_registry<R>(f: impl FnOnce(&mut Vec<SharedAuthEntry>) -> R) -> R {
-    static SHARED: std::sync::Mutex<Vec<SharedAuthEntry>> = std::sync::Mutex::new(Vec::new());
-    let mut registry = SHARED.lock().unwrap_or_else(|p| p.into_inner());
-    f(&mut registry)
-}
-
-/// wasm32 is single-threaded and `AuthClientInner` is not `Sync` there (the
-/// session store need not be), so the registry is thread-local.
-#[cfg(target_arch = "wasm32")]
-fn with_shared_registry<R>(f: impl FnOnce(&mut Vec<SharedAuthEntry>) -> R) -> R {
-    thread_local! {
-        static SHARED: std::cell::RefCell<Vec<SharedAuthEntry>> =
-            const { std::cell::RefCell::new(Vec::new()) };
-    }
-    SHARED.with(|registry| f(&mut registry.borrow_mut()))
-}
+/// [`AuthClientOptions`] stored in a `SupabaseClient`'s extensions by
+/// `ClientBuilder::auth_options`, used when the shared auth client is first
+/// created.
+#[derive(Clone)]
+pub(crate) struct PendingAuthOptions(pub(crate) AuthClientOptions);
 
 /// `sb-<first host label>-auth-token`, like `supabase-js`
 /// (`sb-<project-ref>-auth-token` for a hosted project).

@@ -121,16 +121,19 @@ there.
 ## Quick Start
 
 ```rust
+use std::time::Duration;
 use supabase_client_sdk::prelude::*;
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = SupabaseConfig::new(
+async fn main() -> Result<(), supabase_client_sdk::Error> {
+    let client = SupabaseClient::builder(
         "https://your-project.supabase.co",  // or "http://localhost:64321" for local
         "your-anon-key",
-    );
-
-    let client = SupabaseClient::new(config)?; // sync — no database connection needed
+    )
+    .timeout(Duration::from_secs(30))            // optional: total per-request timeout
+    .header("x-my-app", "1.0")                   // optional: sent with every request
+    .retry(RetryConfig::new().max_retries(2))    // optional: default is 3 retries
+    .build()?; // sync — no database connection needed
 
     // Select all rows from a table (via PostgREST)
     let response = client.from("cities")
@@ -145,6 +148,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+`SupabaseClient::new(SupabaseConfig::new(url, key))` creates a client with the
+default options. `supabase_client_sdk::Error` wraps the error type of every
+service (`SupabaseError`, `AuthError`, `StorageError`, ...), so `?` works on
+`client.auth()?`, `client.storage()?` and their calls alike; `err.status()`
+and `err.code()` give the HTTP status and the server's error code.
 
 ## Usage
 
@@ -896,7 +905,7 @@ You can also use the SDK directly in Rust code compiled to WASM (without the JS 
 supabase-client-sdk = { version = "0.3", features = ["full"] }
 ```
 
-On wasm32, `SupabaseClient::new` refuses a `service_role` / `sb_secret_` key,
+On wasm32, `SupabaseClient::new` (and `ClientBuilder::build`) refuses a `service_role` / `sb_secret_` key,
 since anything shipped to a browser is readable by its users. Use the anon or
 publishable key there.
 
@@ -906,29 +915,65 @@ The platform abstraction layer automatically uses browser-compatible APIs (`fetc
 
 ```rust
 // REST-only (default) — no database connection needed
-let config = SupabaseConfig::new(
-    "https://your-project.supabase.co",
-    "your-anon-key",
-)
-.schema("public"); // optional, defaults to "public"
+let client = SupabaseClient::builder("https://your-project.supabase.co", "your-anon-key")
+    .schema("public")                        // default schema, "public" unless set
+    .timeout(Duration::from_secs(30))        // total per-request timeout (none by default)
+    .connect_timeout(Duration::from_secs(5)) // TCP connect timeout (10 s by default, native)
+    .header("x-my-app", "1.0")               // global headers; a request's own headers win
+    .retry(RetryConfig::new().max_retries(3)) // see "Retries" below
+    .build()?;
 ```
 
 ```rust
 // With direct SQL (requires `direct-sql` feature)
-let config = SupabaseConfig::new(
-    "https://your-project.supabase.co",
-    "your-anon-key",
-)
-.database_url("postgres://user:pass@host/db")
-.max_connections(10)
-.min_connections(1);
-
-let client = SupabaseClient::with_database(config).await?;
+let client = SupabaseClient::builder("https://your-project.supabase.co", "your-anon-key")
+    .database_url("postgres://user:pass@host/db")
+    .pool_config(PoolConfig { max_connections: 10, ..PoolConfig::default() })
+    .connect()
+    .await?;
 ```
 
-- `supabase_url` - Supabase project URL (required)
-- `supabase_key` - Supabase anon or service_role key (required)
-- `database_url` - PostgreSQL connection string (optional, requires `direct-sql` feature)
+`SupabaseConfig::new(url, key).schema(..)` plus `SupabaseClient::new(config)` /
+`SupabaseClient::with_database(config)` still work for the default HTTP options.
+Every request carries an `X-Client-Info: supabase-rust/<version>` header.
+
+- `.http_client(reqwest::Client)` — use your own `reqwest::Client` (proxies,
+  custom TLS roots). Build it from `supabase_client_sdk::http::client_builder()`
+  to keep the same-origin redirect policy and the connect timeout; the global
+  headers, the request timeout and the retry policy are added per request
+  either way.
+- `.auth_options(AuthClientOptions)` (`auth` feature) — session store, storage
+  key and flow type of the auth client returned by `client.auth()`.
+
+All service clients created from the `SupabaseClient` (`client.from(..)`,
+`client.auth()`, `client.storage()`, `client.functions()`, `client.graphql()`,
+`client.realtime()`) share its connection pool, timeout and global headers. The
+standalone constructors (`StorageClient::new(url, key)`, ...) build their own.
+
+### Retries
+
+Idempotent PostgREST requests (`GET` / `HEAD`: selects, `count().head()`,
+`rpc_get`) are retried on a `503` or `520` response and on connect / timeout
+errors: 3 retries by default, with exponential backoff and jitter from a
+500 ms base delay capped at 10 s, honouring `Retry-After` (in seconds).
+Mutations and the other services are never retried.
+
+```rust
+let client = SupabaseClient::builder(url, key)
+    .retry(RetryConfig::new().max_retries(5).base_delay(Duration::from_millis(200)))
+    .build()?;
+// or RetryConfig::disabled() to turn it off for the client
+
+// Per query:
+client.from("cities").select("*").no_retry().execute().await;
+```
+
+### Observability
+
+Request entry points open `tracing` spans (`postgrest.request`,
+`auth.sign_in_with_password`, `storage.upload`, `functions.invoke`,
+`graphql.execute`, ...) with the method, table / function / bucket name and
+response status. Tokens, request bodies and query values are never logged.
 
 ### Acting as the signed-in user
 

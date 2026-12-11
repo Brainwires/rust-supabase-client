@@ -25,6 +25,7 @@ proc-macro2.workspace = true
 proc-macro-crate = "3"
 
 [dev-dependencies]
+supabase-client-core.workspace = true
 supabase-client-query.workspace = true
 serde.workspace = true
 reqwest.workspace = true

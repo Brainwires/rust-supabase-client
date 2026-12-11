@@ -2,7 +2,8 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use serde::de::DeserializeOwned;
 use serde_json::Value as JsonValue;
 
-use supabase_client_core::{StatusCode, SupabaseError, SupabaseResponse};
+use supabase_client_core::retry::send_with_retry;
+use supabase_client_core::{HttpClient, StatusCode, SupabaseError, SupabaseResponse};
 
 use crate::sql::{CountOption, SqlOperation, SqlParts};
 
@@ -90,7 +91,7 @@ fn apply_standard_headers(
 /// Prefer [`execute_rest_with_token`], which can send a user access token.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_rest<T: DeserializeOwned + Send>(
-    http: &reqwest::Client,
+    http: &HttpClient,
     method: reqwest::Method,
     url: &str,
     headers: HeaderMap,
@@ -109,9 +110,18 @@ pub async fn execute_rest<T: DeserializeOwned + Send>(
 ///
 /// `access_token`, when set, is sent as `Authorization: Bearer <token>`
 /// (with `apikey: <api_key>`), so the request runs as the signed-in user.
+///
+/// `GET` and `HEAD` requests are retried according to the transport's
+/// [`RetryConfig`](supabase_client_core::RetryConfig) unless the query opted
+/// out with `.no_retry()`; other methods are sent once.
 #[allow(clippy::too_many_arguments)]
+#[tracing::instrument(
+    name = "postgrest.request",
+    skip_all,
+    fields(method = %method, table = %parts.table, status = tracing::field::Empty)
+)]
 pub async fn execute_rest_with_token<T: DeserializeOwned + Send>(
-    http: &reqwest::Client,
+    http: &HttpClient,
     method: reqwest::Method,
     url: &str,
     mut headers: HeaderMap,
@@ -133,11 +143,8 @@ pub async fn execute_rest_with_token<T: DeserializeOwned + Send>(
         .entry("Accept")
         .or_insert(HeaderValue::from_static("application/json"));
 
-    tracing::debug!(
-        method = %method,
-        url = %url,
-        "Executing PostgREST request"
-    );
+    // The URL carries filter values, so it is not logged.
+    tracing::debug!("Executing PostgREST request");
 
     let mut request = http.request(method.clone(), url).headers(headers);
 
@@ -145,12 +152,13 @@ pub async fn execute_rest_with_token<T: DeserializeOwned + Send>(
         request = request.json(&body);
     }
 
-    let response = match request.send().await {
+    let response = match send_rest(http, request, parts.retry).await {
         Ok(r) => r,
-        Err(e) => return SupabaseResponse::error(SupabaseError::Http(e.to_string())),
+        Err(e) => return SupabaseResponse::error(SupabaseError::from(e)),
     };
 
     let status_code = response.status().as_u16();
+    tracing::Span::current().record("status", status_code);
     let resp_headers = response.headers().clone();
 
     // For HEAD method (head mode), we just need the count from Content-Range
@@ -174,7 +182,7 @@ pub async fn execute_rest_with_token<T: DeserializeOwned + Send>(
     // Read response body
     let body_text = match response.text().await {
         Ok(t) => t,
-        Err(e) => return SupabaseResponse::error(SupabaseError::Http(e.to_string())),
+        Err(e) => return SupabaseResponse::error(SupabaseError::from(e)),
     };
 
     // Handle error responses
@@ -275,6 +283,20 @@ pub async fn execute_rest_with_token<T: DeserializeOwned + Send>(
                 }
             }
         }
+    }
+}
+
+/// Send a PostgREST request: with the transport's retry policy when `retry`
+/// is set (it only ever retries `GET` / `HEAD`), otherwise once.
+pub(crate) async fn send_rest(
+    http: &HttpClient,
+    request: supabase_client_core::http::RequestBuilder,
+    retry: bool,
+) -> reqwest::Result<reqwest::Response> {
+    if retry {
+        send_with_retry(request, http.retry()).await
+    } else {
+        request.send().await
     }
 }
 
@@ -516,7 +538,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let http = reqwest::Client::new();
+        let http = supabase_client_core::HttpClient::new(reqwest::Client::new());
         let url = format!("{}/rest/v1/users", mock_server.uri());
         let headers = HeaderMap::new();
         let parts = make_select_parts("users");
@@ -552,7 +574,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let http = reqwest::Client::new();
+        let http = supabase_client_core::HttpClient::new(reqwest::Client::new());
         let url = format!("{}/rest/v1/users", mock_server.uri());
         let headers = HeaderMap::new();
         let mut parts = make_select_parts("users");
@@ -585,7 +607,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let http = reqwest::Client::new();
+        let http = supabase_client_core::HttpClient::new(reqwest::Client::new());
         let url = format!("{}/rest/v1/users", mock_server.uri());
         let headers = HeaderMap::new();
         let mut parts = make_select_parts("users");
@@ -617,7 +639,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let http = reqwest::Client::new();
+        let http = supabase_client_core::HttpClient::new(reqwest::Client::new());
         let url = format!("{}/rest/v1/users", mock_server.uri());
         let headers = HeaderMap::new();
         let mut parts = make_select_parts("users");
@@ -656,7 +678,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let http = reqwest::Client::new();
+        let http = supabase_client_core::HttpClient::new(reqwest::Client::new());
         let url = format!("{}/rest/v1/users", mock_server.uri());
         let headers = HeaderMap::new();
         let parts = make_select_parts("users");
@@ -697,7 +719,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let http = reqwest::Client::new();
+        let http = supabase_client_core::HttpClient::new(reqwest::Client::new());
         let url = format!("{}/rest/v1/users", mock_server.uri());
         let headers = HeaderMap::new();
         let mut parts = SqlParts::new(SqlOperation::Delete, "public", "users");
@@ -729,7 +751,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let http = reqwest::Client::new();
+        let http = supabase_client_core::HttpClient::new(reqwest::Client::new());
         let url = format!("{}/rest/v1/users", mock_server.uri());
         let headers = HeaderMap::new();
         let parts = SqlParts::new(SqlOperation::Insert, "public", "users");
@@ -761,7 +783,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let http = reqwest::Client::new();
+        let http = supabase_client_core::HttpClient::new(reqwest::Client::new());
         let url = format!("{}/rest/v1/users", mock_server.uri());
         let headers = HeaderMap::new();
         let parts = SqlParts::new(SqlOperation::Insert, "public", "users");
@@ -796,7 +818,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let http = reqwest::Client::new();
+        let http = supabase_client_core::HttpClient::new(reqwest::Client::new());
         let url = format!("{}/rest/v1/users", mock_server.uri());
         let headers = HeaderMap::new();
         let parts = make_select_parts("users");
@@ -831,7 +853,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let http = reqwest::Client::new();
+        let http = supabase_client_core::HttpClient::new(reqwest::Client::new());
         let url = format!("{}/rest/v1/users", mock_server.uri());
         let headers = HeaderMap::new();
         let parts = make_select_parts("users");
@@ -864,7 +886,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let http = reqwest::Client::new();
+        let http = supabase_client_core::HttpClient::new(reqwest::Client::new());
         let url = format!("{}/rest/v1/users", mock_server.uri());
         let headers = HeaderMap::new();
         let parts = make_select_parts("users");
@@ -896,7 +918,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let http = reqwest::Client::new();
+        let http = supabase_client_core::HttpClient::new(reqwest::Client::new());
         let url = format!("{}/rest/v1/users", mock_server.uri());
         let headers = HeaderMap::new();
         let parts = SqlParts::new(SqlOperation::Insert, "public", "users");
@@ -926,7 +948,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let http = reqwest::Client::new();
+        let http = supabase_client_core::HttpClient::new(reqwest::Client::new());
         let url = format!("{}/rest/v1/users", mock_server.uri());
         let headers = HeaderMap::new();
         let mut parts = make_select_parts("users");
@@ -959,7 +981,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let http = reqwest::Client::new();
+        let http = supabase_client_core::HttpClient::new(reqwest::Client::new());
         let url = format!("{}/rest/v1/users", mock_server.uri());
         let headers = HeaderMap::new();
         let mut parts = make_select_parts("users");
@@ -997,7 +1019,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let http = reqwest::Client::new();
+        let http = supabase_client_core::HttpClient::new(reqwest::Client::new());
         let url = format!("{}/rest/v1/my_func", mock_server.uri());
         let headers = HeaderMap::new();
         let parts = make_select_parts("my_func");
@@ -1024,7 +1046,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_execute_rest_invalid_api_key_returns_config_error() {
-        let http = reqwest::Client::new();
+        let http = supabase_client_core::HttpClient::new(reqwest::Client::new());
         let parts = make_select_parts("users");
 
         let resp: SupabaseResponse<JsonValue> = execute_rest(
@@ -1048,7 +1070,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_execute_rest_invalid_schema_returns_config_error() {
-        let http = reqwest::Client::new();
+        let http = supabase_client_core::HttpClient::new(reqwest::Client::new());
         let parts = make_select_parts("users");
 
         let resp: SupabaseResponse<JsonValue> = execute_rest(

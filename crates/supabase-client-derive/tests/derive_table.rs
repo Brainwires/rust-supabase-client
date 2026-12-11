@@ -30,7 +30,7 @@ struct City {
 
 fn unreachable_backend() -> QueryBackend {
     QueryBackend::Rest {
-        http: reqwest::Client::new(),
+        http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
         // Port 9 (discard): if a request were sent it would fail with a
         // connection error, not the primary key error checked below.
         base_url: Arc::from("http://127.0.0.1:9"),

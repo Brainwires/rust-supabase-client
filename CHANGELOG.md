@@ -9,6 +9,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **Core: one configured client, structured errors.** `SupabaseConfig`
+  is `#[non_exhaustive]` with private fields: build it with
+  `SupabaseConfig::new(url, key)` and the setters, read it with `url()`,
+  `api_key()`, `default_schema()`, `db_url()`, `pool_config()`.
+  `SupabaseError` is `#[non_exhaustive]`; `Http(String)` is now
+  `Http { status, message, source }` (inspect with `status()`,
+  `is_timeout()`, `is_connect()`, `reqwest_error()`; build with
+  `SupabaseError::http`). `Database` is always present and holds a boxed
+  error (`sqlx::Error` under `direct-sql`). The `Auth`, `Storage`,
+  `Realtime`, `Functions` and `GraphQL` string variants and every
+  `From<ServiceError> for SupabaseError` impl are gone: use
+  `supabase_client_sdk::Error` or the service error. `SupabaseClient::http()`
+  returns the configured `HttpClient` (`.inner()` gives the raw
+  `reqwest::Client`, which skips the global headers and timeout).
+  `BodyReadError` is `#[non_exhaustive]`. On wasm32 `SupabaseClient` is no
+  longer `Send`/`Sync`.
+- Query: `QueryBackend::Rest { http }` is an `HttpClient`, and
+  `execute_rest*` take `&HttpClient`. `pub use sql::*` is replaced by an
+  explicit list (`SqlParam`, `IntoSqlParam`, `IsValue`, `TextSearchType`,
+  `OrderDirection`, `NullsPosition`, `CountOption`, `ExplainOptions`,
+  `ExplainFormat`, `PatternQuantifier`); `SqlParts`, `FilterCondition` and
+  the other internals are only under `supabase_client_query::sql` and
+  hidden from the docs. `build_postgrest_rpc` was removed (use
+  `build_postgrest_rpc_request`). GET/HEAD requests are now retried on
+  503/520 and connect or timeout errors; call `.no_retry()` or
+  `RetryConfig::disabled()` for single attempts.
+- Auth: `AuthError` and `AuthErrorCode` are `#[non_exhaustive]`. The shared
+  client behind `client.auth()` lives in the `SupabaseClient` instead of a
+  process-wide registry, so it lasts as long as the `SupabaseClient` or a
+  clone. Options passed to `auth_with_options` after the first `auth()` are
+  still ignored; use `SupabaseClient::builder(..).auth_options(..)`.
+- Storage, Functions, GraphQL, Realtime: the error enums are
+  `#[non_exhaustive]` and their `From<_> for SupabaseError` impls are
+  removed. `StorageClient::with_timeout` and `GraphqlClient::with_timeout`
+  now also apply on wasm32.
+- SDK: no more glob re-exports. Core types stay at the root; the rest is
+  under `supabase_client_sdk::{query, auth, storage, functions, graphql,
+  realtime}` (e.g. `supabase_client_sdk::QueryBuilder` becomes
+  `supabase_client_sdk::query::QueryBuilder`). The prelude is unchanged and
+  adds `Error`, `ClientBuilder`, `RetryConfig` and `ClientBuilderAuthExt`.
+- Cargo: core pulls in `chrono` and `uuid` only with `direct-sql`;
+  `wasm-bindgen-futures` in `supabase-client-wasm` is optional (enabled by
+  every service feature).
 - Auth: `get_session` returns `Result<Option<Session>>`. `set_session`
   takes `(access_token, refresh_token)` and validates the session; use
   `set_session_unchecked` to skip validation. `get_claims` is async and
@@ -59,6 +102,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Logs no longer carry request data: the PostgREST URL (which held filter
+  values), the functions error message and the realtime system payload were
+  dropped from debug lines, and `reqwest` errors are stored without their
+  URL.
 - **All services: cross-origin redirects no longer leak the API key.**
   Every HTTP client (core, auth, storage, functions, GraphQL, realtime
   broadcast) follows redirects only within the same origin (scheme, host,
@@ -108,6 +155,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`SupabaseClient::builder(url, key)`** with `.schema()`, `.timeout()`,
+  `.connect_timeout()`, `.header()` / `.global_headers()`,
+  `.http_client(reqwest::Client)`, `.retry(RetryConfig)`, `.extension()`,
+  `.allow_privileged_key()`, `.auth_options()` (via `ClientBuilderAuthExt`)
+  and, with `direct-sql`, `.database_url()`, `.pool_config()`,
+  `.connect()`, `.build_with_pool()`. Every service created from the client
+  shares its connection pool, global headers and timeout; realtime passes
+  the global headers and timeouts to the WebSocket handshake. Every request
+  sends `X-Client-Info: supabase-rust/<version>`.
+- **Retries:** `RetryConfig` (3 retries, 500 ms base, 10 s cap, jittered
+  exponential backoff, `Retry-After` honoured) and
+  `supabase_client_core::retry::send_with_retry`; `.no_retry()` on every
+  query builder.
+- `supabase_client_sdk::Error` and `Result<T>`, unifying the service errors
+  with `status()`, `code()` and `is_timeout()`.
+- `supabase_client_core::Extensions` (typed per-client state),
+  `HttpClient` and `RequestBuilder`; `with_http_client` constructors on
+  every service client.
+- `SupabaseError::{status, code, is_timeout, is_connect, reqwest_error,
+  http, database}`, `AuthError::{status, error_code}`,
+  `AuthErrorCode::as_str`.
+- `tracing` spans: `postgrest.request`, `auth.*`, `storage.*`,
+  `functions.invoke`, `graphql.execute`. Tokens, bodies, query values and
+  SQL parameters are never recorded.
+- wasm: HTTP errors surface as `SupabaseHttpError` with a `status`.
 - **Auth: session storage, PKCE and verified claims.** `SessionStore`
   (with `StoreFuture`, `MaybeSendSync`), `MemoryStore` and `FileStore`
   (feature `file-store`); `AuthClientOptions {storage, storage_key,

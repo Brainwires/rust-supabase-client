@@ -10,7 +10,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn rest(base: &str, schema: &str) -> QueryBackend {
     QueryBackend::Rest {
-        http: reqwest::Client::new(),
+        http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
         base_url: Arc::from(base),
         api_key: Arc::from("anon"),
         access_token: None,
@@ -538,6 +538,7 @@ async fn unparseable_body_is_truncated_in_error() {
 
 #[cfg(feature = "direct-sql")]
 mod direct_sql {
+    use supabase_client_query::sql::{FilterCondition, SqlOperation, SqlParts};
     use supabase_client_query::*;
 
     /// H2: the text search config was interpolated inside '...'.

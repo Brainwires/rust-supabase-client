@@ -123,17 +123,6 @@ mod unit {
     }
 
     #[test]
-    fn error_converts_to_supabase_error() {
-        use supabase_client_core::SupabaseError;
-        let err = RealtimeError::ConnectionClosed;
-        let se: SupabaseError = err.into();
-        match se {
-            SupabaseError::Realtime(msg) => assert!(msg.contains("closed")),
-            _ => panic!("Expected Realtime variant"),
-        }
-    }
-
-    #[test]
     fn postgres_changes_filter_builder() {
         let filter = PostgresChangesFilter::new("public", "messages")
             .event(PostgresChangesEvent::Insert)

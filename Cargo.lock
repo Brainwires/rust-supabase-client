@@ -2738,6 +2738,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "gloo-timers",
+ "http",
  "reqwest",
  "serde",
  "serde_json",
@@ -2760,6 +2761,7 @@ dependencies = [
  "quote",
  "reqwest",
  "serde",
+ "supabase-client-core",
  "supabase-client-query",
  "syn 2.0.119",
  "tokio",
@@ -2809,10 +2811,8 @@ dependencies = [
  "serial_test",
  "sqlx",
  "supabase-client-core",
- "thiserror",
  "tokio",
  "tracing",
- "url",
  "uuid",
  "wiremock",
 ]
@@ -2821,9 +2821,7 @@ dependencies = [
 name = "supabase-client-realtime"
 version = "0.3.0"
 dependencies = [
- "chrono",
  "futures-util",
- "gloo-timers",
  "js-sys",
  "reqwest",
  "rustls",
@@ -2838,7 +2836,6 @@ dependencies = [
  "tracing",
  "url",
  "wasm-bindgen",
- "wasm-bindgen-futures",
  "web-sys",
 ]
 
@@ -2858,6 +2855,7 @@ dependencies = [
  "supabase-client-query",
  "supabase-client-realtime",
  "supabase-client-storage",
+ "thiserror",
  "tokio",
  "uuid",
  "wiremock",

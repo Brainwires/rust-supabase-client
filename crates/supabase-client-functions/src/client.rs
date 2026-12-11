@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
 use supabase_client_core::http::{
-    bearer_header, read_body_limited, read_error_body, sensitive_header, BodyReadError,
+    bearer_header, read_body_limited, read_error_body, sensitive_header, BodyReadError, HttpClient,
 };
 use supabase_client_core::AccessToken;
 use tracing::debug;
@@ -38,7 +38,7 @@ use crate::types::*;
 /// ```
 #[derive(Clone)]
 pub struct FunctionsClient {
-    http: reqwest::Client,
+    http: HttpClient,
     base_url: Url,
     api_key: String,
     /// Overridden auth token (if set via `set_auth`). Shared by clones.
@@ -68,6 +68,25 @@ impl FunctionsClient {
     /// `supabase_url` is the project URL (e.g., `https://your-project.supabase.co`).
     /// `api_key` is the Supabase anon or service_role key.
     pub fn new(supabase_url: &str, api_key: &str) -> Result<Self, FunctionsError> {
+        Self::build(supabase_url, api_key, None)
+    }
+
+    /// Create a functions client that sends its requests through `http`, the
+    /// configured transport of a `SupabaseClient` (connection pool, global
+    /// headers, timeout). `SupabaseClient::functions()` uses this.
+    pub fn with_http_client(
+        supabase_url: &str,
+        api_key: &str,
+        http: HttpClient,
+    ) -> Result<Self, FunctionsError> {
+        Self::build(supabase_url, api_key, Some(http))
+    }
+
+    fn build(
+        supabase_url: &str,
+        api_key: &str,
+        http: Option<HttpClient>,
+    ) -> Result<Self, FunctionsError> {
         let base = supabase_url.trim_end_matches('/');
         let base_url = Url::parse(&format!("{}/functions/v1", base))?;
         if base_url.cannot_be_a_base() {
@@ -92,12 +111,14 @@ impl FunctionsClient {
             })?,
         );
 
-        // Same-origin redirects only (the `apikey` header is never sent to
-        // another origin) and a connect timeout, on native targets.
-        let http = supabase_client_core::http::client_builder()
-            .default_headers(default_headers)
-            .build()
-            .map_err(FunctionsError::Http)?;
+        // Standalone: the crate family's defaults (same-origin redirects only,
+        // so the `apikey` header is never sent to another origin, and a
+        // connect timeout on native targets). Shared: the SupabaseClient's
+        // transport with these headers layered over its global ones.
+        let http = match http {
+            Some(shared) => shared.with_default_headers(default_headers),
+            None => HttpClient::standalone(default_headers).map_err(FunctionsError::Http)?,
+        };
 
         Ok(Self {
             http,
@@ -124,8 +145,9 @@ impl FunctionsClient {
         self
     }
 
-    /// Set a total timeout for each invocation; [`InvokeOptions::timeout`]
-    /// overrides it per call. There is no total timeout by default, only a
+    /// Set a total timeout for each invocation, overriding the
+    /// `SupabaseClient`'s (`ClientBuilder::timeout`); [`InvokeOptions::timeout`]
+    /// overrides both per call. Without any there is no total timeout, only a
     /// 10 s connect timeout (native targets). On wasm32 the request is
     /// aborted through an `AbortController`.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -211,6 +233,10 @@ impl FunctionsClient {
             .map_err(|e| match e {
                 BodyReadError::Http(e) => FunctionsError::Http(e),
                 BodyReadError::TooLarge { limit } => FunctionsError::ResponseTooLarge { limit },
+                // `BodyReadError` is `#[non_exhaustive]`.
+                other => {
+                    FunctionsError::InvalidConfig(format!("unexpected body read error: {other}"))
+                }
             })?;
 
         Ok(FunctionResponse::new(status, headers, body))
@@ -256,6 +282,7 @@ impl FunctionsClient {
 
     /// Build and send the request; turn relay and HTTP errors into
     /// [`FunctionsError`]s carrying the response context.
+    #[tracing::instrument(name = "functions.invoke", skip_all, fields(function = %function_name, method = %options.method, status = tracing::field::Empty))]
     async fn send(
         &self,
         function_name: &str,
@@ -352,7 +379,8 @@ impl FunctionsClient {
                 Some(text.into()),
             ),
             InvokeBody::Multipart(form) => {
-                request = request.multipart(form.into_reqwest()?);
+                let form = form.into_reqwest()?;
+                request = request.map(|r| r.multipart(form));
                 (options.content_type, None)
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -418,14 +446,14 @@ impl FunctionsClient {
             let message = parse_error_message(&body);
             let context = Box::new(FunctionsErrorContext::new(status, resp_headers, body));
             if is_relay_error {
-                debug!(status, message = %message, "Relay error from edge function");
+                debug!(status, "Relay error from edge function");
                 return Err(FunctionsError::RelayError {
                     status,
                     message,
                     context,
                 });
             }
-            debug!(status, message = %message, "HTTP error from edge function");
+            debug!(status, "HTTP error from edge function");
             return Err(FunctionsError::HttpError {
                 status,
                 message,

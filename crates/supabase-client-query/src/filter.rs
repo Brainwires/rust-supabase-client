@@ -1099,7 +1099,7 @@ mod tests {
     fn make_select() -> SelectBuilder<supabase_client_core::Row> {
         SelectBuilder {
             backend: QueryBackend::Rest {
-                http: reqwest::Client::new(),
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
                 base_url: Arc::from("http://localhost"),
                 api_key: Arc::from("key"),
                 access_token: None,

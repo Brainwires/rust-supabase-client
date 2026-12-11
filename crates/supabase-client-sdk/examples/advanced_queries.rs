@@ -14,12 +14,13 @@ fn create_client() -> SupabaseClient {
     let url = std::env::var("SUPABASE_URL").unwrap_or_else(|_| DEFAULT_URL.to_string());
     let key =
         std::env::var("SUPABASE_SERVICE_ROLE_KEY").unwrap_or_else(|_| DEFAULT_KEY.to_string());
-    let config = SupabaseConfig::new(url, key);
-    SupabaseClient::new(config).expect("Failed to create client")
+    SupabaseClient::builder(url, key)
+        .build()
+        .expect("Failed to create client")
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), supabase_client_sdk::Error> {
     let client = create_client();
 
     // Reset test data

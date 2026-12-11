@@ -27,12 +27,10 @@ direct-sql = ["dep:sqlx", "supabase-client-core/direct-sql"]
 supabase-client-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 tracing.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 reqwest.workspace = true
-url.workspace = true
 percent-encoding.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

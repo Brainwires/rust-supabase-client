@@ -156,6 +156,9 @@ impl<T: IntoSqlParam> IntoSqlParam for Option<T> {
 }
 
 /// Store for collecting parameters during query building.
+/// Not part of the stable API: an internal of the query builder, exposed
+/// for the crate's integration tests and `#[doc(hidden)]`.
+#[doc(hidden)]
 #[derive(Debug, Clone, Default)]
 pub struct ParamStore {
     params: Vec<SqlParam>,
@@ -205,6 +208,9 @@ impl ParamStore {
 // --- Filter types ---
 
 /// A single filter condition in a WHERE clause.
+/// Not part of the stable API: an internal of the query builder, exposed
+/// for the crate's integration tests and `#[doc(hidden)]`.
+#[doc(hidden)]
 #[derive(Debug, Clone)]
 pub enum FilterCondition {
     /// column op $N (e.g. "name" = $1)
@@ -298,6 +304,9 @@ impl FilterCondition {
     }
 }
 
+/// Not part of the stable API: an internal of the query builder, exposed
+/// for the crate's integration tests and `#[doc(hidden)]`.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterOperator {
     Eq,
@@ -350,6 +359,9 @@ impl PatternQuantifier {
     }
 }
 
+/// Not part of the stable API: an internal of the query builder, exposed
+/// for the crate's integration tests and `#[doc(hidden)]`.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PatternOperator {
     Like,
@@ -405,6 +417,9 @@ impl TextSearchType {
     }
 }
 
+/// Not part of the stable API: an internal of the query builder, exposed
+/// for the crate's integration tests and `#[doc(hidden)]`.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArrayRangeOperator {
     Contains,
@@ -434,6 +449,9 @@ impl ArrayRangeOperator {
 
 // --- Order / Modifier types ---
 
+/// Not part of the stable API: an internal of the query builder, exposed
+/// for the crate's integration tests and `#[doc(hidden)]`.
+#[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct OrderClause {
     pub column: String,
@@ -487,6 +505,9 @@ pub enum CountOption {
 // --- SQL Parts ---
 
 /// The type of SQL operation.
+/// Not part of the stable API: an internal of the query builder, exposed
+/// for the crate's integration tests and `#[doc(hidden)]`.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SqlOperation {
     Select,
@@ -497,6 +518,9 @@ pub enum SqlOperation {
 }
 
 /// Collects all the components of a SQL query being built.
+/// Not part of the stable API: an internal of the query builder, exposed
+/// for the crate's integration tests and `#[doc(hidden)]`.
+#[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct SqlParts {
     pub operation: SqlOperation,
@@ -549,6 +573,9 @@ pub struct SqlParts {
     /// `offset` on a referenced (embedded) table: `(table, offset)`.
     /// REST only (`<table>.offset=...`).
     pub referenced_offsets: Vec<(String, i64)>,
+    /// Whether the client's retry policy applies to this query (REST `GET` /
+    /// `HEAD` only). `false` after `.no_retry()`.
+    pub retry: bool,
 }
 
 /// Options for the EXPLAIN modifier.
@@ -665,6 +692,7 @@ impl SqlParts {
             referenced_orders: Vec::new(),
             referenced_limits: Vec::new(),
             referenced_offsets: Vec::new(),
+            retry: true,
         }
     }
 
@@ -721,6 +749,7 @@ impl SqlParts {
 }
 
 /// Validate that a column name is safe (no SQL injection).
+#[doc(hidden)]
 pub fn validate_column_name(name: &str) -> Result<(), supabase_client_core::SupabaseError> {
     if name.is_empty() {
         return Err(supabase_client_core::SupabaseError::query_builder(
@@ -736,12 +765,14 @@ pub fn validate_column_name(name: &str) -> Result<(), supabase_client_core::Supa
 }
 
 /// Quote an SQL identifier, doubling any embedded double quotes.
+#[doc(hidden)]
 pub fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// Whether `name` is a plain, unquoted SQL identifier
 /// (`[A-Za-z_][A-Za-z0-9_$]*`).
+#[doc(hidden)]
 pub fn is_plain_identifier(name: &str) -> bool {
     let mut chars = name.chars();
     match chars.next() {
@@ -754,6 +785,7 @@ pub fn is_plain_identifier(name: &str) -> bool {
 /// Validate a full-text search configuration name (`english`,
 /// `pg_catalog.english`). Only plain identifiers, optionally schema-qualified,
 /// are accepted.
+#[doc(hidden)]
 pub fn validate_text_search_config(
     config: &str,
 ) -> Result<(), supabase_client_core::SupabaseError> {
@@ -775,6 +807,7 @@ pub fn validate_text_search_config(
 }
 
 /// Validate a table or schema name.
+#[doc(hidden)]
 pub fn validate_identifier(
     name: &str,
     kind: &str,

@@ -25,7 +25,7 @@ fn json_to_row(json: JsonValue) -> Result<Row, JsValue> {
 impl WasmSupabaseClient {
     /// Start a query on `table`. The builder picks up the shared access
     /// token (from `auth()` or `setAccessToken`) when it is created.
-    fn query(&self, table: &str) -> supabase_client_sdk::QueryBuilder {
+    fn query(&self, table: &str) -> supabase_client_sdk::query::QueryBuilder {
         self.inner.from(table)
     }
 

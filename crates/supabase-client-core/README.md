@@ -6,9 +6,12 @@ Core types for supabase-client: connection, config, errors, response.
 
 ## Key Features
 
-- **`SupabaseClient`** — main client struct holding HTTP client and configuration
+- **`SupabaseClient`** / **`ClientBuilder`** — main client: HTTP transport, timeouts, global headers, retry policy
 - **`SupabaseConfig`** — connection URL, API key, schema, and optional database pool settings
-- **`SupabaseError`** — unified error type across all sub-crates
+- **`http::HttpClient`** — the configured transport the service clients share (connection pool, default headers, timeout)
+- **`RetryConfig`** — retry policy for idempotent PostgREST requests (`retry::send_with_retry`)
+- **`Extensions`** — typed per-client slot where service crates cache state (the shared auth client)
+- **`SupabaseError`** — error type of the core client and the query builder (`supabase_client_sdk::Error` unifies the services)
 - **`SupabaseResponse`** — response wrapper with rows, count, and status
 - **`Row`** — dynamic row type backed by `serde_json::Value`
 - **`row!` macro** — convenient row construction: `row![("name", "Tokyo")]`
@@ -18,13 +21,21 @@ Core types for supabase-client: connection, config, errors, response.
 ## Usage
 
 ```rust
-use supabase_client_core::{SupabaseClient, SupabaseConfig};
+use std::time::Duration;
+use supabase_client_core::{RetryConfig, SupabaseClient, SupabaseConfig};
 
-let config = SupabaseConfig::new(
+// Default options:
+let client = SupabaseClient::new(SupabaseConfig::new(
     "https://your-project.supabase.co",
     "your-anon-key",
-);
-let client = SupabaseClient::new(config)?;
+))?;
+
+// Or with options:
+let client = SupabaseClient::builder("https://your-project.supabase.co", "your-anon-key")
+    .timeout(Duration::from_secs(30))
+    .header("x-my-app", "1.0")
+    .retry(RetryConfig::new().max_retries(2))
+    .build()?;
 ```
 
 ## License

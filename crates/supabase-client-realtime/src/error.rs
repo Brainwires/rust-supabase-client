@@ -1,9 +1,9 @@
 use std::time::Duration;
 
 use crate::types::ChannelState;
-use supabase_client_core::SupabaseError;
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum RealtimeError {
     #[error("Invalid configuration: {0}")]
     InvalidConfig(String),
@@ -59,10 +59,4 @@ pub enum RealtimeError {
 
     #[error("Internal error: {0}")]
     Internal(String),
-}
-
-impl From<RealtimeError> for SupabaseError {
-    fn from(e: RealtimeError) -> Self {
-        SupabaseError::Realtime(e.to_string())
-    }
 }

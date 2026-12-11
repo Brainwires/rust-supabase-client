@@ -49,6 +49,14 @@ pub trait Modifiable: Sized {
         self
     }
 
+    /// Send this query once, ignoring the client's retry policy. Only
+    /// `GET` / `HEAD` requests are ever retried, so this matters for selects
+    /// and `rpc_get`.
+    fn no_retry(mut self) -> Self {
+        self.parts_mut().retry = false;
+        self
+    }
+
     /// Limit the number of rows returned.
     fn limit(mut self, count: i64) -> Self {
         self.parts_mut().limit = Some(count);
@@ -230,7 +238,7 @@ mod tests {
     fn make_select() -> SelectBuilder<supabase_client_core::Row> {
         SelectBuilder {
             backend: QueryBackend::Rest {
-                http: reqwest::Client::new(),
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
                 base_url: Arc::from("http://localhost"),
                 api_key: Arc::from("key"),
                 access_token: None,

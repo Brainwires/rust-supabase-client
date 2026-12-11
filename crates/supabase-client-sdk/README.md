@@ -43,16 +43,15 @@ user's JWT, so row-level security applies to that user.
 ## Quick Start
 
 ```rust
+use std::time::Duration;
 use supabase_client_sdk::prelude::*;
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = SupabaseConfig::new(
-        "https://your-project.supabase.co",
-        "your-anon-key",
-    );
-
-    let client = SupabaseClient::new(config)?;
+async fn main() -> Result<(), supabase_client_sdk::Error> {
+    let client = SupabaseClient::builder("https://your-project.supabase.co", "your-anon-key")
+        .timeout(Duration::from_secs(30))
+        .retry(RetryConfig::new().max_retries(2))
+        .build()?;
 
     let response = client.from("cities")
         .select("*")
@@ -66,6 +65,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+`SupabaseClient::new(SupabaseConfig::new(url, key))` uses the default options.
+`supabase_client_sdk::Error` unifies the error types of every service, so `?`
+works on `client.auth()?`, `client.storage()?` and their calls alike.
 
 ## Architecture
 
