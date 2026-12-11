@@ -827,7 +827,13 @@ pub struct AutoRefreshConfig {
     pub check_interval: Duration,
     /// How far before expiry to trigger a refresh (default: 60s).
     pub refresh_margin: Duration,
-    /// Maximum consecutive refresh failures before signing out (default: 3).
+    /// Consecutive transient refresh failures (network errors, 5xx) after
+    /// which the loop backs off and retries only every `max_retries`-th
+    /// check instead of every check (default: 3).
+    ///
+    /// Transient failures never sign the user out: the session is kept and
+    /// refreshing continues until it succeeds. Only a refresh token the
+    /// server rejects as invalid clears the session.
     pub max_retries: u32,
 }
 

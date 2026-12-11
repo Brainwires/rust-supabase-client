@@ -176,6 +176,9 @@ impl InvokeOptions {
     }
 
     /// Add a custom header.
+    ///
+    /// Custom headers replace the client's defaults with the same name
+    /// (`Content-Type`, `Authorization`, `apikey`, `x-region`).
     pub fn header(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.insert(key.into(), value.into());
         self

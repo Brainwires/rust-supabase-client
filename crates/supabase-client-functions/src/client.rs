@@ -220,10 +220,16 @@ impl FunctionsClient {
             request = request.timeout(t);
         }
 
-        // Override Authorization: per-request first, then client-level set_auth,
+        // Collect the per-request headers in one map so each name has exactly
+        // one value: defaults first, then user headers replace them
+        // (functions-js semantics). reqwest only adds the client's default
+        // headers (apikey, Authorization) for names not set here.
+        let mut headers = HeaderMap::new();
+
+        // Authorization: per-request first, then client-level set_auth,
         // then the shared session token, then default (from reqwest default headers)
         if let Some(ref auth) = options.authorization {
-            request = request.header(
+            headers.insert(
                 AUTHORIZATION,
                 sensitive_header(auth).map_err(|e| {
                     FunctionsError::InvalidConfig(format!("Invalid authorization header: {}", e))
@@ -234,7 +240,7 @@ impl FunctionsClient {
             .get()
             .or_else(|| self.session_token.as_ref().and_then(|t| t.get()))
         {
-            request = request.header(
+            headers.insert(
                 AUTHORIZATION,
                 bearer_header(&token).map_err(|e| {
                     FunctionsError::InvalidConfig(format!("Invalid auth override header: {}", e))
@@ -244,49 +250,68 @@ impl FunctionsClient {
 
         // Set region header if specified
         if let Some(ref region) = options.region {
-            request = request.header("x-region", region.to_string());
+            headers.insert(
+                "x-region",
+                HeaderValue::from_str(&region.to_string()).map_err(|e| {
+                    FunctionsError::InvalidConfig(format!("Invalid region header: {}", e))
+                })?,
+            );
         }
 
-        // Add custom headers
+        // Content-Type and body
+        let (content_type, body): (Option<String>, Option<reqwest::Body>) = match options.body {
+            InvokeBody::Json(value) => (
+                Some(
+                    options
+                        .content_type
+                        .unwrap_or_else(|| "application/json".to_string()),
+                ),
+                Some(serde_json::to_vec(&value)?.into()),
+            ),
+            InvokeBody::Bytes(bytes) => (
+                Some(
+                    options
+                        .content_type
+                        .unwrap_or_else(|| "application/octet-stream".to_string()),
+                ),
+                Some(bytes.into()),
+            ),
+            InvokeBody::Text(text) => (
+                Some(
+                    options
+                        .content_type
+                        .unwrap_or_else(|| "text/plain".to_string()),
+                ),
+                Some(text.into()),
+            ),
+            InvokeBody::None => (options.content_type, None),
+        };
+        if let Some(ct) = content_type {
+            headers.insert(
+                reqwest::header::CONTENT_TYPE,
+                HeaderValue::from_str(&ct).map_err(|e| {
+                    FunctionsError::InvalidConfig(format!("Invalid content type: {}", e))
+                })?,
+            );
+        }
+
+        // Custom headers override the defaults above
         for (key, value) in &options.headers {
             let header_name = HeaderName::from_bytes(key.as_bytes()).map_err(|e| {
                 FunctionsError::InvalidConfig(format!("Invalid header name '{}': {}", key, e))
             })?;
-            let header_value = HeaderValue::from_str(value).map_err(|e| {
+            let mut header_value = HeaderValue::from_str(value).map_err(|e| {
                 FunctionsError::InvalidConfig(format!("Invalid header value for '{}': {}", key, e))
             })?;
-            request = request.header(header_name, header_value);
+            if header_name == AUTHORIZATION || header_name == "apikey" {
+                header_value.set_sensitive(true);
+            }
+            headers.insert(header_name, header_value);
         }
 
-        // Set Content-Type and body
-        match options.body {
-            InvokeBody::Json(value) => {
-                let ct = options
-                    .content_type
-                    .as_deref()
-                    .unwrap_or("application/json");
-                request = request
-                    .header(reqwest::header::CONTENT_TYPE, ct)
-                    .body(serde_json::to_vec(&value)?);
-            }
-            InvokeBody::Bytes(bytes) => {
-                let ct = options
-                    .content_type
-                    .as_deref()
-                    .unwrap_or("application/octet-stream");
-                request = request
-                    .header(reqwest::header::CONTENT_TYPE, ct)
-                    .body(bytes);
-            }
-            InvokeBody::Text(text) => {
-                let ct = options.content_type.as_deref().unwrap_or("text/plain");
-                request = request.header(reqwest::header::CONTENT_TYPE, ct).body(text);
-            }
-            InvokeBody::None => {
-                if let Some(ct) = options.content_type {
-                    request = request.header(reqwest::header::CONTENT_TYPE, ct);
-                }
-            }
+        request = request.headers(headers);
+        if let Some(body) = body {
+            request = request.body(body);
         }
 
         // Send the request
@@ -528,6 +553,62 @@ mod tests {
             .header("x-custom-two", "beta");
         let resp = client.invoke("custom", opts).await.unwrap();
         assert_eq!(resp.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn wiremock_custom_headers_override_defaults_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/functions/v1/custom"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server);
+        // set_auth and the JSON body both set defaults the user overrides.
+        client.set_auth("override-token");
+        let opts = InvokeOptions::new()
+            .body(serde_json::json!({"a": 1}))
+            .header("Content-Type", "application/vnd.custom+json")
+            .header("Authorization", "Bearer user-token")
+            .header("apikey", "user-key");
+        client.invoke("custom", opts).await.unwrap();
+
+        let reqs = server.received_requests().await.unwrap();
+        let values = |name: &str| -> Vec<String> {
+            reqs[0]
+                .headers
+                .get_all(name)
+                .iter()
+                .map(|v| v.to_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(values("content-type"), ["application/vnd.custom+json"]);
+        assert_eq!(values("authorization"), ["Bearer user-token"]);
+        assert_eq!(values("apikey"), ["user-key"]);
+    }
+
+    #[tokio::test]
+    async fn wiremock_per_request_authorization_sent_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/functions/v1/custom"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server);
+        client.set_auth("override-token");
+        let opts = InvokeOptions::new()
+            .authorization("Bearer per-request")
+            .body(serde_json::json!({"a": 1}));
+        client.invoke("custom", opts).await.unwrap();
+
+        let reqs = server.received_requests().await.unwrap();
+        let auth: Vec<_> = reqs[0].headers.get_all("authorization").iter().collect();
+        assert_eq!(auth, ["Bearer per-request"]);
+        let ct: Vec<_> = reqs[0].headers.get_all("content-type").iter().collect();
+        assert_eq!(ct, ["application/json"]);
     }
 
     #[tokio::test]

@@ -1786,7 +1786,11 @@ fn spawn_auto_refresh(
 /// exits once the client is dropped. Refreshes go through the same
 /// single-flight path as `refresh_current_session`.
 async fn auto_refresh_loop(weak: Weak<AuthClientInner>, config: AutoRefreshConfig) {
-    let mut retries = 0u32;
+    // Consecutive transient failures, and ticks skipped since the last
+    // attempt once in back-off (see `AutoRefreshConfig::max_retries`).
+    let backoff = config.max_retries.max(1);
+    let mut failures = 0u32;
+    let mut skipped = 0u32;
     loop {
         platform::sleep(config.check_interval).await;
 
@@ -1796,27 +1800,30 @@ async fn auto_refresh_loop(weak: Weak<AuthClientInner>, config: AutoRefreshConfi
 
         let session = inner.session.read().await.clone();
         let Some(session) = session else {
-            retries = 0;
+            failures = 0;
             continue;
         };
         if !should_refresh(&session, &config.refresh_margin) {
+            failures = 0;
             continue;
         }
+        if failures >= backoff && skipped + 1 < backoff {
+            skipped += 1;
+            continue;
+        }
+        skipped = 0;
 
         match refresh_stored_session(&inner, &session.refresh_token).await {
-            Ok(_) => retries = 0,
-            Err(AuthError::NoSession) => retries = 0,
+            Ok(_) => failures = 0,
+            Err(AuthError::NoSession) => failures = 0,
             Err(err) if is_invalid_refresh_token(&err) => {
                 // Already cleared by refresh_stored_session (if unchanged).
-                retries = 0;
+                failures = 0;
             }
             Err(_) => {
-                retries += 1;
-                if retries >= config.max_retries {
-                    // Give up on this session, but never wipe a newer one.
-                    clear_if_unchanged(&inner, &session.refresh_token).await;
-                    retries = 0;
-                }
+                // Transient (network, 5xx, ...): the refresh token may still
+                // be valid, so keep the session and try again later.
+                failures = failures.saturating_add(1);
             }
         }
     }
@@ -2983,6 +2990,31 @@ mod tests {
             .await;
         tokio::time::sleep(Duration::from_millis(250)).await;
         assert_eq!(a.get_session().await.unwrap().access_token, "NEW");
+    }
+
+    #[tokio::test]
+    async fn transient_failures_never_sign_out() {
+        // 5xx from the token endpoint, and a connection error.
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/token"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&s)
+            .await;
+        for url in [s.uri(), "http://127.0.0.1:1".to_string()] {
+            let a = AuthClient::new(&url, "anon").unwrap();
+            a.set_session(poc_session("AT1", "RT1", Some(0))).await;
+            a.start_auto_refresh_with(AutoRefreshConfig {
+                check_interval: Duration::from_millis(10),
+                refresh_margin: Duration::from_secs(60),
+                max_retries: 2,
+            });
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(a.get_session().await.unwrap().refresh_token, "RT1", "{url}");
+            a.stop_auto_refresh();
+        }
+        // Retries continued well past max_retries (in back-off).
+        assert!(s.received_requests().await.unwrap().len() > 4);
     }
 
     #[tokio::test]

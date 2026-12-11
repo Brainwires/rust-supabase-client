@@ -13,6 +13,7 @@ impl SqlParts {
         if let Some(ref s) = self.schema_override {
             validate_identifier(s, "Schema override")?;
         }
+        self.check_mutation_modifiers()?;
 
         match self.operation {
             SqlOperation::Select => self.build_select(),
@@ -21,6 +22,24 @@ impl SqlParts {
             SqlOperation::Delete => self.build_delete(),
             SqlOperation::Upsert => self.build_upsert(),
         }
+    }
+
+    /// Postgres has no ORDER BY / LIMIT / OFFSET on INSERT, UPDATE or DELETE,
+    /// so refuse a mutation that sets them instead of ignoring them.
+    fn check_mutation_modifiers(&self) -> Result<(), SupabaseError> {
+        let name = match self.operation {
+            SqlOperation::Select => return Ok(()),
+            SqlOperation::Insert => "INSERT",
+            SqlOperation::Update => "UPDATE",
+            SqlOperation::Delete => "DELETE",
+            SqlOperation::Upsert => "UPSERT",
+        };
+        if !self.orders.is_empty() || self.limit.is_some() || self.offset.is_some() {
+            return Err(SupabaseError::query_builder(format!(
+                "order()/limit()/range() are not supported on {name} with the direct-SQL backend"
+            )));
+        }
+        Ok(())
     }
 
     fn build_select(&self) -> Result<String, SupabaseError> {
@@ -842,5 +861,38 @@ mod tests {
         let mut parts = SqlParts::new(SqlOperation::Select, "public", "cities");
         parts.schema_override = Some("bad;schema".to_string());
         assert!(parts.build_sql().is_err());
+    }
+
+    #[test]
+    fn test_mutations_reject_order_limit_offset() {
+        for op in [
+            SqlOperation::Insert,
+            SqlOperation::Update,
+            SqlOperation::Delete,
+            SqlOperation::Upsert,
+        ] {
+            let base = {
+                let mut p = SqlParts::new(op, "public", "cities");
+                p.set_clauses = vec![("id".to_string(), 1)];
+                p
+            };
+            assert!(base.build_sql().is_ok(), "{op:?}");
+
+            let mut p = base.clone();
+            p.limit = Some(1);
+            assert!(p.build_sql().is_err(), "{op:?} + limit");
+
+            let mut p = base.clone();
+            p.offset = Some(1);
+            assert!(p.build_sql().is_err(), "{op:?} + offset");
+
+            let mut p = base.clone();
+            p.orders.push(OrderClause {
+                column: "id".to_string(),
+                direction: OrderDirection::Ascending,
+                nulls: None,
+            });
+            assert!(p.build_sql().is_err(), "{op:?} + order");
+        }
     }
 }

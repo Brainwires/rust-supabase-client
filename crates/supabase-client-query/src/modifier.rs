@@ -63,6 +63,11 @@ pub trait Modifiable: Sized {
     }
 
     /// Expect exactly one row. Returns error if 0 or >1 rows.
+    ///
+    /// On a SELECT this fetches up to two rows to detect extras. Mutation
+    /// builders (insert/update/upsert/delete) apply no limit; over REST the
+    /// request asks PostgREST for a single object, which rolls the mutation
+    /// back unless exactly one row is affected.
     fn single(mut self) -> Self {
         self.parts_mut().single = true;
         self.parts_mut().limit = Some(2); // Fetch 2 to detect >1
@@ -70,6 +75,8 @@ pub trait Modifiable: Sized {
     }
 
     /// Expect zero or one row. Returns error if >1 rows.
+    ///
+    /// As with [`single`](Self::single), mutation builders apply no limit.
     fn maybe_single(mut self) -> Self {
         self.parts_mut().maybe_single = true;
         self.parts_mut().limit = Some(2);

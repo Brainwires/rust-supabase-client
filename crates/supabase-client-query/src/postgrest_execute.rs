@@ -156,6 +156,11 @@ pub async fn execute_rest_with_token<T: DeserializeOwned + Send>(
 
     // Handle error responses
     if status_code >= 400 {
+        if is_maybe_single_mutation(parts) && is_no_rows_object_error(status_code, &body_text) {
+            // maybe_single() on a mutation that matched nothing: nothing was
+            // written, so this is an empty result rather than an error.
+            return build_response_from_operation(Vec::new(), parts);
+        }
         return parse_error_response(status_code, &body_text);
     }
 
@@ -170,8 +175,9 @@ pub async fn execute_rest_with_token<T: DeserializeOwned + Send>(
     // Parse count from Content-Range header
     let count = parse_count_from_headers(&resp_headers);
 
-    // Parse response based on whether single was requested
-    if parts.single {
+    // Parse response based on whether single was requested (mutations also
+    // request a single object for maybe_single)
+    if parts.single || is_maybe_single_mutation(parts) {
         // PostgREST returns a single object (not array) when Accept: application/vnd.pgrst.object+json
         match serde_json::from_str::<T>(&body_text) {
             Ok(item) => {
@@ -245,6 +251,34 @@ pub async fn execute_rest_with_token<T: DeserializeOwned + Send>(
             }
         }
     }
+}
+
+/// `maybe_single()` on an INSERT/UPDATE/UPSERT/DELETE, which is sent with the
+/// single-object `Accept` header (see `postgrest::build_postgrest_delete`).
+fn is_maybe_single_mutation(parts: &SqlParts) -> bool {
+    parts.maybe_single && !parts.single && parts.operation != SqlOperation::Select
+}
+
+/// Whether an error response is PostgREST's "single object requested, 0 rows
+/// returned" error (`406`, code `PGRST116`, details "... 0 rows ...").
+fn is_no_rows_object_error(status_code: u16, body: &str) -> bool {
+    if status_code != 406 {
+        return false;
+    }
+    let Ok(error_obj) = serde_json::from_str::<JsonValue>(body) else {
+        return false;
+    };
+    if error_obj.get("code").and_then(|v| v.as_str()) != Some("PGRST116") {
+        return false;
+    }
+    let details = error_obj
+        .get("details")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let words: Vec<&str> = details.split_whitespace().collect();
+    words
+        .windows(2)
+        .any(|w| w[0] == "0" && w[1].starts_with("rows"))
 }
 
 fn build_response_from_operation<T>(data: Vec<T>, parts: &SqlParts) -> SupabaseResponse<T> {

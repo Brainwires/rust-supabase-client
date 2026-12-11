@@ -5,6 +5,58 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+
+- **Query: `order()`/`limit()` were silently dropped on update and
+  delete, so a limited mutation changed every matching row.**
+  `delete().eq("status", "stale").order(..).limit(1)` sent a `DELETE` for
+  all stale rows. Over REST, `update()` and `delete()` now send the `order`
+  and `limit` query parameters (rendered by the same code as `select()`).
+  Modifiers a mutation cannot honour are refused with an error instead of
+  being dropped: `range()`/offset on update and delete, any of
+  `order`/`limit`/`range` on insert and upsert, and any of them on a
+  direct-SQL mutation (Postgres has no `ORDER BY`/`LIMIT` there).
+- Dependencies: `url` 2.5.9 (RUSTSEC-2026-0592), `serde_json` 1.0.157
+  (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659), and the
+  yanked `serde`/`serde_core`/`serde_derive` 1.0.229 and
+  `pin-project-lite` 0.2.17 replaced in `Cargo.lock`.
+
+### Fixed
+
+- **Query: `range_gt` and `range_lt` were swapped over REST.** They sent
+  `sl` (`<<`) and `sr` (`>>`) respectively; they now send `sr` and `sl`,
+  matching the direct-SQL backend (`>>`, `<<`) and postgrest-js.
+- Query: `single()` and `maybe_single()` on insert, update, upsert and
+  delete no longer set `limit(2)` (which, now that mutations send `limit`,
+  would change which rows are written). Over REST they request a single
+  object (`Accept: application/vnd.pgrst.object+json`), so PostgREST rolls
+  the mutation back unless one row is affected; `maybe_single()` treats
+  PostgREST's "0 rows" reply as an empty result.
+- **Auth: auto-refresh signed the user out after transient errors.** After
+  `max_retries` consecutive network or 5xx failures (about 90 seconds
+  offline with the defaults) the session was cleared even though the
+  refresh token was still valid. Transient failures now keep the session
+  and refreshing continues; only a refresh token the server rejects clears
+  it.
+- **Functions: custom headers were sent twice.** A `Content-Type` or
+  `Authorization` passed with `InvokeOptions::header` was added alongside
+  the default (body content type, `set_auth`/session token), so the request
+  carried two values. User headers now replace the defaults, as in
+  functions-js: one value per header name.
+
+### Changed
+
+- Auth: `AutoRefreshConfig::max_retries` no longer signs the user out.
+  After that many consecutive transient failures the loop backs off and
+  retries every `max_retries`-th check instead of every check.
+- Query: insert/upsert with `order`/`limit`/`range`, update/delete with
+  `range()`, and direct-SQL mutations with any of them now return a
+  `QueryBuilder` error (they were ignored before).
+- Functions: an invalid `content_type` or region value is reported as
+  `FunctionsError::InvalidConfig` before the request is sent.
+
 ## [0.3.0] - 2026-11-03
 
 Security and correctness release. Users of 0.2.x should upgrade: see

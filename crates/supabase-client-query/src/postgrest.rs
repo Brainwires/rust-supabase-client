@@ -4,7 +4,7 @@ use serde_json::Value as JsonValue;
 
 use crate::sql::{
     ArrayRangeOperator, CountOption, ExplainOptions, FilterCondition, FilterOperator, IsValue,
-    OrderDirection, ParamStore, PatternOperator, SqlParam, SqlParts, TextSearchType,
+    OrderDirection, ParamStore, PatternOperator, SqlOperation, SqlParam, SqlParts, TextSearchType,
 };
 
 /// Percent-encode set for user-controlled values, column names, table and
@@ -82,6 +82,71 @@ fn range_header(offset: Option<i64>, limit: Option<i64>) -> Result<Option<String
     }
 }
 
+/// Push the `order` and `limit` query parameters. Shared by SELECT and the
+/// UPDATE/DELETE builders (PostgREST applies both to limited mutations).
+fn push_order_limit_params(parts: &SqlParts, query_params: &mut Vec<String>) {
+    if !parts.orders.is_empty() {
+        let order_parts: Vec<String> = parts
+            .orders
+            .iter()
+            .map(|o| {
+                let dir = match o.direction {
+                    OrderDirection::Ascending => "asc",
+                    OrderDirection::Descending => "desc",
+                };
+                let nulls = match &o.nulls {
+                    Some(crate::sql::NullsPosition::First) => ".nullsfirst",
+                    Some(crate::sql::NullsPosition::Last) => ".nullslast",
+                    None => "",
+                };
+                format!("{}.{}{}", encode_value(&o.column), dir, nulls)
+            })
+            .collect();
+        query_params.push(format!("order={}", order_parts.join(",")));
+    }
+
+    if let Some(limit) = parts.limit {
+        query_params.push(format!("limit={}", limit));
+    }
+}
+
+/// Fail instead of silently dropping row modifiers a mutation cannot honour:
+/// `offset`/`range()` on UPDATE/DELETE, and any of `order`/`limit`/`offset`
+/// on INSERT/UPSERT.
+fn check_mutation_modifiers(parts: &SqlParts, operation: SqlOperation) -> Result<(), String> {
+    let name = match operation {
+        SqlOperation::Update => "UPDATE",
+        SqlOperation::Delete => "DELETE",
+        SqlOperation::Insert => "INSERT",
+        SqlOperation::Upsert => "UPSERT",
+        SqlOperation::Select => return Ok(()),
+    };
+    if matches!(operation, SqlOperation::Update | SqlOperation::Delete) {
+        if parts.offset.is_some() {
+            return Err(format!(
+                "offset/range() is not supported on {name}; use order() + limit()"
+            ));
+        }
+    } else if !parts.orders.is_empty() || parts.limit.is_some() || parts.offset.is_some() {
+        return Err(format!(
+            "order()/limit()/range() are not supported on {name}"
+        ));
+    }
+    Ok(())
+}
+
+/// `single()` / `maybe_single()` on a mutation: ask PostgREST for a single
+/// object. PostgREST then rolls the mutation back unless exactly one row is
+/// affected. No `limit` is sent, so the set of mutated rows is unchanged.
+fn apply_mutation_single(parts: &SqlParts, headers: &mut HeaderMap) {
+    if parts.single || parts.maybe_single {
+        headers.insert(
+            "Accept",
+            HeaderValue::from_static("application/vnd.pgrst.object+json"),
+        );
+    }
+}
+
 /// Build PostgREST URL and headers for a SELECT query.
 pub fn build_postgrest_select(
     base_url: &str,
@@ -112,31 +177,8 @@ pub fn build_postgrest_select(
     // Filters
     render_filters_to_params(&parts.filters, params, &mut query_params)?;
 
-    // Order
-    if !parts.orders.is_empty() {
-        let order_parts: Vec<String> = parts
-            .orders
-            .iter()
-            .map(|o| {
-                let dir = match o.direction {
-                    OrderDirection::Ascending => "asc",
-                    OrderDirection::Descending => "desc",
-                };
-                let nulls = match &o.nulls {
-                    Some(crate::sql::NullsPosition::First) => ".nullsfirst",
-                    Some(crate::sql::NullsPosition::Last) => ".nullslast",
-                    None => "",
-                };
-                format!("{}.{}{}", encode_value(&o.column), dir, nulls)
-            })
-            .collect();
-        query_params.push(format!("order={}", order_parts.join(",")));
-    }
-
-    // Limit
-    if let Some(limit) = parts.limit {
-        query_params.push(format!("limit={}", limit));
-    }
+    // Order + limit
+    push_order_limit_params(parts, &mut query_params);
 
     // Offset
     if let Some(offset) = parts.offset {
@@ -197,6 +239,7 @@ pub fn build_postgrest_insert(
     params: &ParamStore,
 ) -> Result<(String, HeaderMap, JsonValue), String> {
     check_valid(parts)?;
+    check_mutation_modifiers(parts, SqlOperation::Insert)?;
     let table = &parts.table;
     let url = format!(
         "{}/rest/v1/{}",
@@ -206,6 +249,7 @@ pub fn build_postgrest_insert(
     let mut headers = HeaderMap::new();
 
     headers.insert("Content-Type", HeaderValue::from_static("application/json"));
+    apply_mutation_single(parts, &mut headers);
 
     // Prefer header (compose return + count)
     {
@@ -239,6 +283,7 @@ pub fn build_postgrest_update(
     params: &ParamStore,
 ) -> Result<(String, HeaderMap, JsonValue), String> {
     check_valid(parts)?;
+    check_mutation_modifiers(parts, SqlOperation::Update)?;
     let table = &parts.table;
     let mut url = format!(
         "{}/rest/v1/{}",
@@ -249,6 +294,7 @@ pub fn build_postgrest_update(
     let mut query_params = Vec::new();
 
     headers.insert("Content-Type", HeaderValue::from_static("application/json"));
+    apply_mutation_single(parts, &mut headers);
 
     // Prefer header (compose return + count)
     {
@@ -271,6 +317,9 @@ pub fn build_postgrest_update(
 
     // Filters
     render_filters_to_params(&parts.filters, params, &mut query_params)?;
+
+    // Order + limit (limited update)
+    push_order_limit_params(parts, &mut query_params);
 
     if !query_params.is_empty() {
         url.push('?');
@@ -290,6 +339,7 @@ pub fn build_postgrest_delete(
     params: &ParamStore,
 ) -> Result<(String, HeaderMap), String> {
     check_valid(parts)?;
+    check_mutation_modifiers(parts, SqlOperation::Delete)?;
     let table = &parts.table;
     let mut url = format!(
         "{}/rest/v1/{}",
@@ -298,6 +348,7 @@ pub fn build_postgrest_delete(
     );
     let mut headers = HeaderMap::new();
     let mut query_params = Vec::new();
+    apply_mutation_single(parts, &mut headers);
 
     // Prefer header (compose return + count)
     {
@@ -321,6 +372,9 @@ pub fn build_postgrest_delete(
     // Filters
     render_filters_to_params(&parts.filters, params, &mut query_params)?;
 
+    // Order + limit (limited delete)
+    push_order_limit_params(parts, &mut query_params);
+
     if !query_params.is_empty() {
         url.push('?');
         url.push_str(&query_params.join("&"));
@@ -336,6 +390,7 @@ pub fn build_postgrest_upsert(
     params: &ParamStore,
 ) -> Result<(String, HeaderMap, JsonValue), String> {
     check_valid(parts)?;
+    check_mutation_modifiers(parts, SqlOperation::Upsert)?;
     let table = &parts.table;
     let mut url = format!(
         "{}/rest/v1/{}",
@@ -345,6 +400,7 @@ pub fn build_postgrest_upsert(
     let mut headers = HeaderMap::new();
 
     headers.insert("Content-Type", HeaderValue::from_static("application/json"));
+    apply_mutation_single(parts, &mut headers);
 
     // Upsert resolution preference (compose resolution + return + count)
     let mut prefer_parts: Vec<&str> = Vec::new();
@@ -617,6 +673,22 @@ fn render_logic_tree(
     Ok(format!("({})", items.join(",")))
 }
 
+/// PostgREST operator for an array/range operator. Each one is the
+/// PostgREST spelling of the SQL operator returned by
+/// [`ArrayRangeOperator::as_sql`].
+fn array_range_operator(operator: ArrayRangeOperator) -> &'static str {
+    match operator {
+        ArrayRangeOperator::Contains => "cs",       // @>
+        ArrayRangeOperator::ContainedBy => "cd",    // <@
+        ArrayRangeOperator::Overlaps => "ov",       // &&
+        ArrayRangeOperator::RangeGt => "sr",        // >>  strictly right of
+        ArrayRangeOperator::RangeGte => "nxl",      // &>  does not extend to the left of
+        ArrayRangeOperator::RangeLt => "sl",        // <<  strictly left of
+        ArrayRangeOperator::RangeLte => "nxr",      // &<  does not extend to the right of
+        ArrayRangeOperator::RangeAdjacent => "adj", // -|-
+    }
+}
+
 /// Render a single filter condition as `(key, value)` query-parameter pairs.
 ///
 /// Both halves are returned already percent-encoded. `key` is the column
@@ -716,16 +788,7 @@ fn render_filter(
             operator,
             param_index,
         } => {
-            let op = match operator {
-                ArrayRangeOperator::Contains => "cs",
-                ArrayRangeOperator::ContainedBy => "cd",
-                ArrayRangeOperator::Overlaps => "ov",
-                ArrayRangeOperator::RangeGt => "sl", // strictly left → right of
-                ArrayRangeOperator::RangeGte => "nxl",
-                ArrayRangeOperator::RangeLt => "sr", // strictly right → left of
-                ArrayRangeOperator::RangeLte => "nxr",
-                ArrayRangeOperator::RangeAdjacent => "adj",
-            };
+            let op = array_range_operator(*operator);
             let param = params
                 .get(*param_index - 1)
                 .ok_or_else(|| format!("Missing param at index {}", param_index))?;
@@ -2014,6 +2077,147 @@ mod tests {
         assert_eq!(
             decoded(&url),
             r#"http://x/rest/v1/t?or=("a,b.eq.1,c".eq.2,plain.is.null)"#
+        );
+    }
+
+    #[test]
+    fn test_array_range_operators_match_sql() {
+        // Every PostgREST operator must be the spelling of the SQL operator
+        // the direct-SQL backend emits for the same variant.
+        let pairs = [
+            (ArrayRangeOperator::Contains, "cs", "@>"),
+            (ArrayRangeOperator::ContainedBy, "cd", "<@"),
+            (ArrayRangeOperator::Overlaps, "ov", "&&"),
+            (ArrayRangeOperator::RangeGt, "sr", ">>"),
+            (ArrayRangeOperator::RangeGte, "nxl", "&>"),
+            (ArrayRangeOperator::RangeLt, "sl", "<<"),
+            (ArrayRangeOperator::RangeLte, "nxr", "&<"),
+            (ArrayRangeOperator::RangeAdjacent, "adj", "-|-"),
+        ];
+        for (op, pgrst, sql) in pairs {
+            assert_eq!(array_range_operator(op), pgrst, "{op:?}");
+            assert_eq!(op.as_sql(), sql, "{op:?}");
+        }
+    }
+
+    #[test]
+    fn test_range_gt_renders_sr() {
+        let mut parts = SqlParts::new(SqlOperation::Select, "public", "t");
+        parts.filters.push(FilterCondition::ArrayRange {
+            column: "period".into(),
+            operator: ArrayRangeOperator::RangeGt,
+            param_index: 1,
+        });
+        let params = make_params(vec![SqlParam::Text("[1,5)".into())]);
+        let (url, _) = build_postgrest_select("http://x", &parts, &params).unwrap();
+        assert_eq!(decoded(&url), "http://x/rest/v1/t?period=sr.[1,5)");
+    }
+
+    fn gt_id(parts: &mut SqlParts) -> ParamStore {
+        parts.filters.push(FilterCondition::Comparison {
+            column: "id".into(),
+            operator: FilterOperator::Gt,
+            param_index: 1,
+        });
+        make_params(vec![SqlParam::I32(0)])
+    }
+
+    #[test]
+    fn test_delete_emits_order_and_limit() {
+        let mut parts = SqlParts::new(SqlOperation::Delete, "public", "t");
+        let params = gt_id(&mut parts);
+        parts.orders.push(OrderClause {
+            column: "created_at".into(),
+            direction: OrderDirection::Descending,
+            nulls: None,
+        });
+        parts.limit = Some(1);
+        let (url, headers) = build_postgrest_delete("http://x", &parts, &params).unwrap();
+        assert_eq!(
+            url,
+            "http://x/rest/v1/t?id=gt.0&order=created_at.desc&limit=1"
+        );
+        assert!(!headers.contains_key("Range"));
+    }
+
+    #[test]
+    fn test_update_emits_order_and_limit() {
+        let mut parts = SqlParts::new(SqlOperation::Update, "public", "t");
+        let params = gt_id(&mut parts);
+        parts.orders.push(OrderClause {
+            column: "id".into(),
+            direction: OrderDirection::Ascending,
+            nulls: None,
+        });
+        parts.limit = Some(5);
+        let (url, _, _) = build_postgrest_update("http://x", &parts, &params).unwrap();
+        assert_eq!(url, "http://x/rest/v1/t?id=gt.0&order=id.asc&limit=5");
+    }
+
+    #[test]
+    fn test_update_delete_reject_offset() {
+        for op in [SqlOperation::Update, SqlOperation::Delete] {
+            let mut parts = SqlParts::new(op, "public", "t");
+            let params = gt_id(&mut parts);
+            parts.limit = Some(1);
+            parts.offset = Some(3);
+            let err = if op == SqlOperation::Update {
+                build_postgrest_update("http://x", &parts, &params).map(|_| ())
+            } else {
+                build_postgrest_delete("http://x", &parts, &params).map(|_| ())
+            }
+            .unwrap_err();
+            assert!(err.contains("offset"), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_insert_upsert_reject_row_modifiers() {
+        let params = make_params(vec![SqlParam::I32(1)]);
+        let modifiers: [fn(&mut SqlParts); 3] = [
+            |p| p.limit = Some(1),
+            |p| p.offset = Some(1),
+            |p| {
+                p.orders.push(OrderClause {
+                    column: "id".into(),
+                    direction: OrderDirection::Ascending,
+                    nulls: None,
+                })
+            },
+        ];
+        for modify in modifiers {
+            let mut parts = SqlParts::new(SqlOperation::Insert, "public", "t");
+            parts.set_clauses = vec![("id".into(), 1)];
+            modify(&mut parts);
+            assert!(build_postgrest_insert("http://x", &parts, &params).is_err());
+
+            parts.operation = SqlOperation::Upsert;
+            assert!(build_postgrest_upsert("http://x", &parts, &params).is_err());
+        }
+    }
+
+    #[test]
+    fn test_mutation_single_sends_object_accept() {
+        let mut parts = SqlParts::new(SqlOperation::Update, "public", "t");
+        parts.set_clauses = vec![("name".into(), 2)];
+        let mut params = gt_id(&mut parts);
+        params.push(SqlParam::Text("x".into()));
+        parts.single = true;
+        let (url, headers, _) = build_postgrest_update("http://x", &parts, &params).unwrap();
+        assert_eq!(url, "http://x/rest/v1/t?id=gt.0");
+        assert_eq!(
+            headers.get("Accept").unwrap(),
+            "application/vnd.pgrst.object+json"
+        );
+
+        let mut parts = SqlParts::new(SqlOperation::Delete, "public", "t");
+        let params = gt_id(&mut parts);
+        parts.maybe_single = true;
+        let (url, headers) = build_postgrest_delete("http://x", &parts, &params).unwrap();
+        assert_eq!(url, "http://x/rest/v1/t?id=gt.0");
+        assert_eq!(
+            headers.get("Accept").unwrap(),
+            "application/vnd.pgrst.object+json"
         );
     }
 }

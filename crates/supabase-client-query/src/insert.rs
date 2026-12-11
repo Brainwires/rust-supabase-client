@@ -21,6 +21,19 @@ impl<T> Modifiable for InsertBuilder<T> {
     fn parts_mut(&mut self) -> &mut SqlParts {
         &mut self.parts
     }
+
+    // Unlike a SELECT, a mutation must not get the `limit(2)` that
+    // `single()` uses to detect extra rows: it would change which rows are
+    // written. Cardinality is enforced by the backend instead.
+    fn single(mut self) -> Self {
+        self.parts.single = true;
+        self
+    }
+
+    fn maybe_single(mut self) -> Self {
+        self.parts.maybe_single = true;
+        self
+    }
 }
 
 impl<T> InsertBuilder<T> {

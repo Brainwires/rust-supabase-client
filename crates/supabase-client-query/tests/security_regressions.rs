@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use supabase_client_query::*;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn rest(base: &str, schema: &str) -> QueryBackend {
@@ -161,6 +161,159 @@ async fn without_access_token_api_key_is_the_bearer() {
         .execute()
         .await;
     assert!(resp.error.is_none());
+}
+
+/// P0: order()/limit() on DELETE used to be dropped, deleting every
+/// matching row instead of the first N.
+#[tokio::test]
+async fn delete_with_order_and_limit_sends_both() {
+    let server = MockServer::start().await;
+    Mock::given(method("DELETE"))
+        .and(path("/rest/v1/orders"))
+        .and(query_param("status", "eq.stale"))
+        .and(query_param("order", "created_at.asc"))
+        .and(query_param("limit", "1"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let qb = QueryBuilder::new(
+        rest(&server.uri(), "public"),
+        "public".into(),
+        "orders".into(),
+    );
+    let resp = qb
+        .delete()
+        .eq("status", "stale")
+        .order("created_at", OrderDirection::Ascending)
+        .limit(1)
+        .execute()
+        .await;
+    assert!(resp.error.is_none(), "{:?}", resp.error);
+}
+
+/// P0: PostgREST has no offset for DELETE/UPDATE; range() must fail
+/// instead of mutating rows from offset 0.
+#[tokio::test]
+async fn delete_with_range_offset_is_an_error() {
+    let server = MockServer::start().await;
+    catch_all(&server, 204).await;
+    let qb = QueryBuilder::new(
+        rest(&server.uri(), "public"),
+        "public".into(),
+        "orders".into(),
+    );
+    let resp = qb.delete().eq("id", 1).range(10, 19).execute().await;
+    assert!(resp.error.is_some());
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+/// P0: limit() on INSERT has no meaning; refuse it instead of dropping it.
+#[tokio::test]
+async fn insert_with_limit_is_an_error() {
+    let server = MockServer::start().await;
+    catch_all(&server, 201).await;
+    let mut row = supabase_client_core::Row::new();
+    row.set("id", json!(1));
+    let qb = QueryBuilder::new(
+        rest(&server.uri(), "public"),
+        "public".into(),
+        "orders".into(),
+    );
+    let resp = qb.insert(row).limit(1).execute().await;
+    assert!(resp.error.is_some());
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+/// P0: single() on UPDATE asks for an object but must not send the
+/// `limit=2` single() uses on SELECT (it would change which rows change).
+#[tokio::test]
+async fn update_single_sends_object_accept_without_limit() {
+    let server = MockServer::start().await;
+    Mock::given(method("PATCH"))
+        .and(path("/rest/v1/orders"))
+        .and(header("accept", "application/vnd.pgrst.object+json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 1, "status": "x"})))
+        .mount(&server)
+        .await;
+    let mut row = supabase_client_core::Row::new();
+    row.set("status", json!("x"));
+    let qb = QueryBuilder::new(
+        rest(&server.uri(), "public"),
+        "public".into(),
+        "orders".into(),
+    );
+    let resp = qb.update(row).eq("id", 1).select().single().execute().await;
+    assert!(resp.error.is_none(), "{:?}", resp.error);
+    assert_eq!(resp.data.len(), 1);
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert!(
+        !reqs[0].url.query_pairs().any(|(k, _)| k == "limit"),
+        "{}",
+        reqs[0].url
+    );
+}
+
+/// maybe_single() on a mutation that matched no rows: PostgREST answers the
+/// object request with 406/PGRST116 "0 rows", which is an empty result.
+#[tokio::test]
+async fn delete_maybe_single_no_rows_is_empty_ok() {
+    let server = MockServer::start().await;
+    Mock::given(method("DELETE"))
+        .and(header("accept", "application/vnd.pgrst.object+json"))
+        .respond_with(ResponseTemplate::new(406).set_body_json(json!({
+            "code": "PGRST116",
+            "details": "The result contains 0 rows",
+            "hint": null,
+            "message": "JSON object requested, multiple (or no) rows returned"
+        })))
+        .mount(&server)
+        .await;
+    let qb = QueryBuilder::new(
+        rest(&server.uri(), "public"),
+        "public".into(),
+        "orders".into(),
+    );
+    let resp = qb
+        .delete()
+        .eq("id", 1)
+        .select()
+        .maybe_single()
+        .execute()
+        .await;
+    assert!(resp.error.is_none(), "{:?}", resp.error);
+    assert!(resp.data.is_empty());
+    let reqs = server.received_requests().await.unwrap();
+    assert!(!reqs[0].url.query_pairs().any(|(k, _)| k == "limit"));
+}
+
+/// ...but more than one row stays an error (PostgREST rolled it back).
+#[tokio::test]
+async fn delete_maybe_single_multiple_rows_is_an_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(406).set_body_json(json!({
+            "code": "PGRST116",
+            "details": "The result contains 10 rows",
+            "hint": null,
+            "message": "JSON object requested, multiple (or no) rows returned"
+        })))
+        .mount(&server)
+        .await;
+    let qb = QueryBuilder::new(
+        rest(&server.uri(), "public"),
+        "public".into(),
+        "orders".into(),
+    );
+    let resp = qb
+        .delete()
+        .eq("id", 1)
+        .select()
+        .maybe_single()
+        .execute()
+        .await;
+    assert!(resp.error.is_some());
 }
 
 #[cfg(feature = "direct-sql")]

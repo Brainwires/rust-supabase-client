@@ -31,6 +31,19 @@ impl<T> Modifiable for DeleteBuilder<T> {
     fn parts_mut(&mut self) -> &mut SqlParts {
         &mut self.parts
     }
+
+    // Unlike a SELECT, a mutation must not get the `limit(2)` that
+    // `single()` uses to detect extra rows: it would change which rows are
+    // written. Cardinality is enforced by the backend instead.
+    fn single(mut self) -> Self {
+        self.parts.single = true;
+        self
+    }
+
+    fn maybe_single(mut self) -> Self {
+        self.parts.maybe_single = true;
+        self
+    }
 }
 
 impl<T> DeleteBuilder<T> {
@@ -287,6 +300,42 @@ mod tests {
                 assert_eq!(code.as_deref(), Some("42501"));
             }
             other => panic!("Expected PostgRest error, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_single_does_not_force_a_limit() {
+        // single() on a SELECT fetches 2 rows; on a DELETE that limit would
+        // change which rows are deleted.
+        let builder = make_delete_builder().single();
+        assert!(builder.parts.single);
+        assert_eq!(builder.parts.limit, None);
+        let builder = make_delete_builder().maybe_single();
+        assert!(builder.parts.maybe_single);
+        assert_eq!(builder.parts.limit, None);
+    }
+
+    #[cfg(feature = "direct-sql")]
+    #[tokio::test]
+    async fn test_direct_sql_delete_with_limit_is_an_error() {
+        // The lazy pool never connects: the query must be refused first.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused@127.0.0.1:1/none")
+            .unwrap();
+        let builder: DeleteBuilder<JsonValue> = DeleteBuilder {
+            backend: QueryBackend::DirectSql {
+                pool: Arc::new(pool),
+            },
+            parts: SqlParts::new(SqlOperation::Delete, "public", "users"),
+            params: ParamStore::new(),
+            _marker: PhantomData,
+        };
+        let resp = builder.eq("id", 1).limit(1).execute().await;
+        match resp.error {
+            Some(supabase_client_core::SupabaseError::QueryBuilder(msg)) => {
+                assert!(msg.contains("limit"), "{msg}")
+            }
+            other => panic!("expected QueryBuilder error, got {other:?}"),
         }
     }
 }
