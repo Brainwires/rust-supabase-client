@@ -125,7 +125,23 @@ src/token_driver/  (phase 2)
     re-persists rather than re-sending the rotated token;
   - a `Store` of new tokens is what clears `revoked`, not `Clear`;
   - the op that hits a terminal error gets `AuthError::GrantRevoked`;
-  - an unknown-arm terminal never clears or revokes.
+  - an unknown-arm terminal never clears or revokes, unless its token has become the stored chain's while the
+    request was out (a store, or a cross-tab adoption, of the same tokens): the rejection is then the stored
+    chain's and is handled as one, as `refresh_session` would have if the tokens had been stored before the call
+    (cleared / revoked under the usual "still current" check, guarded in cross-tab mode; a client-authentication
+    rejection pauses the chain). Since 0.6.1: before, the dead token stayed stored and the next waiter sent it
+    again, against invariant 3 (sessions and grants alike).
+- **Unknown-arm result under a clear or a store (0.6.1, auth-js `_callRefreshToken` parity).** The unknown arm
+  records the chain held when its request was sent (`Holder::Unknown::start`, auth-js's pre-fetch storage
+  snapshot) and every flight notes a `Clear` that ran while it was out (`Flight::cleared`, auth-js's
+  `_sessionRemovalEpoch`). When the result would commit (on arrival; for grants on `persisted`; in cross-tab
+  mode on the guard read) it is discarded if a `Clear` ran (any `ClearReason` that cleared, even with nothing
+  held) or if `start` was `Some` and the chain held now differs (cleared, or replaced by a store / adoption):
+  nothing is installed, persisted, held or emitted, the spent history is left as the clear or store left it, and
+  the caller gets the current tokens if a store followed, else `NoSession` / `GrantRevoked`. `start == None` with
+  only a store during the request installs the result as before (auth-js: a `null` snapshot never fires the
+  guard). The discard needs no storage read in cross-tab mode: nothing is committed. Before 0.6.1 the result
+  always replaced the stored tokens and resurrected an explicitly cleared session (sessions and grants).
 - **Bug fix scheduled for phase 2 (deliberate behaviour change).** A `Clear` while the first storage load is in
   flight must win, so the loaded session is discarded, as a `Store` during the load already does. Today the
   loaded session is installed after the clear and resurrects it.

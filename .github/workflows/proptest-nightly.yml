@@ -1,0 +1,70 @@
+name: Proptest nightly
+
+# Deep, fresh-seed runs of the Sans-IO state-machine property tests. The PR CI
+# runs them at 20k cases; two real bugs (0.6.0, 0.6.1) were found by fresh
+# seeds after local 200k runs had passed, so this explores far more of the
+# space every night. A failure prints the `cc <seed>` line and the shrunk input,
+# and uploads the regressions file: copy the line into
+# crates/<crate>/proptest-regressions/... and fix (machine or oracle).
+
+on:
+  schedule:
+    - cron: "41 2 * * *" # daily 02:41 UTC
+  workflow_dispatch:
+    inputs:
+      cases:
+        description: "PROPTEST_CASES per machine"
+        required: false
+        default: "2000000"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Third-party actions are pinned by commit SHA (comment = the release it
+# resolves to), with the same pins as ci.yml.
+
+jobs:
+  proptest:
+    name: proptest (${{ matrix.machine }})
+    # runners-first: nightly long-running job, GitHub-hosted only (not in ci.yml's runner picker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - machine: realtime
+            target: test-machine-proptest
+            regressions: crates/supabase-client-realtime/proptest-regressions
+          - machine: auth
+            target: test-auth-machine-proptest
+            regressions: crates/supabase-client-auth/proptest-regressions
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: proptest-nightly-${{ matrix.machine }}
+      - name: Property tests (release + debug assertions)
+        env:
+          CASES: ${{ inputs.cases || '2000000' }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          case "$CASES" in ''|*[!0-9]*) echo "cases must be a number" >&2; exit 1;; esac
+          make "$TARGET" MACHINE_PROPTEST_CASES="$CASES"
+      - name: Upload regressions on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: proptest-regressions-${{ matrix.machine }}
+          path: ${{ matrix.regressions }}
+          if-no-files-found: warn

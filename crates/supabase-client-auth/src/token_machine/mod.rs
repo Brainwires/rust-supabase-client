@@ -329,7 +329,10 @@ pub(crate) enum Command {
     /// chain; a spent token waits for any refresh in flight and returns the
     /// stored tokens (refreshing them with *their* token if due); any other
     /// token is sent and its result replaces the stored tokens, starting a
-    /// new chain with `token` recorded as spent.
+    /// new chain with `token` recorded as spent, unless the tokens held when
+    /// it was sent were cleared or replaced meanwhile or a `Clear` ran
+    /// during the request: the result is then discarded (auth-js's commit
+    /// guard) and the caller gets the current tokens or `NoSession`.
     RefreshWith {
         /// Pending result; `OpOk::Tokens`.
         op: OpId,

@@ -169,6 +169,58 @@ fn external_sign_out_during_a_refresh_does_not_resurrect() {
     h.assert_all_ops_completed_once();
 }
 
+/// Proptest regression (seed `685c1253…`): the token of an unknown-arm
+/// `refresh_session` becomes the stored chain's while its request is out,
+/// here because another tab announces the very session it belongs to, and
+/// GoTrue then rejects it for good. The rejection is the stored chain's and
+/// clears it (the caller gets the error, the `InitialSession` read queued
+/// behind the request gets `None`). 0.6.0 completed the caller and kept
+/// the session, so that read sent the dead token once more (invariant 3).
+#[test]
+fn terminal_error_for_an_unknown_token_another_tab_announced_clears_the_session() {
+    let mut h = Harness::sessions();
+    let stale = session("AT1", "RT1", Some(0));
+    h.sign_in_ok(stale.clone());
+    let get = h.get_session();
+    h.expect_refresh("RT1");
+    // Signed out elsewhere while the request is out: memory is cleared,
+    // the result then has nothing to commit to.
+    h.external(AuthChangeEvent::SignedOut, None);
+    h.expect_sync(None);
+    assert!(h.expect_adopted(AuthChangeEvent::SignedOut).is_none());
+    h.refresh_ok(session("AT2", "RT2", Some(0)));
+    assert!(h.expect_current(get).is_none());
+    h.expect_nothing();
+
+    // A caller still holding RT1 sends it (nothing is held: the unknown
+    // arm), and another tab announces that session meanwhile.
+    let r = h.refresh_with("RT1");
+    h.expect_refresh("RT1");
+    h.external(AuthChangeEvent::SignedIn, Some(stale));
+    h.expect_sync(Some("AT1"));
+    h.expect_adopted_with(AuthChangeEvent::SignedIn, "AT1");
+    let initial = h.initial_session();
+    h.expect_nothing();
+    assert_eq!(h.m.queue().len(), 1);
+
+    h.refresh_invalid();
+    h.expect_signed_out();
+    assert!(matches!(
+        h.expect_complete_err(r),
+        AuthError::Api { status: 400, .. }
+    ));
+    assert!(h.expect_current(initial).is_none());
+    h.expect_nothing();
+    assert_eq!(
+        h.refreshes,
+        ["RT1", "RT1"],
+        "the dead token is not sent a third time"
+    );
+    assert!(h.m.tokens().is_none());
+    assert!(h.m.flight().is_none());
+    h.assert_all_ops_completed_once();
+}
+
 /// A sign-out received while the first storage load is out discards
 /// whatever that (stale) read brings; nothing is written to storage.
 #[test]
@@ -815,6 +867,138 @@ fn cross_tab_unknown_token_refresh_with_nothing_held_has_no_guard() {
     h.expect_commit(AuthChangeEvent::TokenRefreshed, "AT2");
     assert_eq!(access_of(&h.expect_tokens(op)), "AT2");
     h.expect_nothing();
+    h.assert_all_ops_completed_once();
+}
+
+/// An unknown-token request whose token becomes the stored chain's while it
+/// is out (the same tokens are stored meanwhile) and is then rejected for
+/// good: the rejection is the stored chain's, so it goes through the commit
+/// guard like any other, and clears the session once storage confirms it
+/// still holds the rejected token.
+#[test]
+fn cross_tab_terminal_for_an_unknown_token_that_became_the_stored_one_is_guarded() {
+    let mut h = Harness::cross_tab_sessions();
+    h.sign_in_ok(session("AT0", "RT0", Some(FAR_FUTURE)));
+    let op = h.get_session();
+    h.expect_current_access(op, "AT0");
+    let clear = h.clear();
+    h.expect_signed_out();
+    assert!(h.expect_cleared(clear));
+    h.expect_nothing();
+
+    let r = h.refresh_with("RT1");
+    h.expect_refresh("RT1");
+    h.sign_in_ok(session("AT1", "RT1", Some(0)));
+    let get = h.get_session();
+    h.expect_nothing();
+
+    h.refresh_invalid();
+    h.expect_load();
+    h.expect_nothing();
+    assert_eq!(
+        h.stored_access().as_deref(),
+        Some("AT1"),
+        "nothing cleared before the read"
+    );
+    h.loaded_from_storage();
+    h.expect_signed_out();
+    assert!(matches!(
+        h.expect_complete_err(r),
+        AuthError::Api { status: 400, .. }
+    ));
+    assert!(h.expect_current(get).is_none());
+    h.expect_nothing();
+    assert_eq!(h.refreshes, ["RT1"], "the dead token is not sent again");
+    assert!(h.storage.is_none());
+    h.assert_all_ops_completed_once();
+}
+
+/// The same when storage holds another chain by the time it is read
+/// (another tab signed in again): nothing is cleared, that chain is adopted
+/// and both callers get it, as for a rejection of the stored chain.
+#[test]
+fn cross_tab_terminal_for_an_unknown_token_that_became_the_stored_one_adopts_storage() {
+    let mut h = Harness::cross_tab_sessions();
+    h.sign_in_ok(session("AT0", "RT0", Some(FAR_FUTURE)));
+    let op = h.get_session();
+    h.expect_current_access(op, "AT0");
+    let clear = h.clear();
+    h.expect_signed_out();
+    assert!(h.expect_cleared(clear));
+    h.expect_nothing();
+    assert_eq!(h.verifier_removals, 1);
+
+    let r = h.refresh_with("RT1");
+    h.expect_refresh("RT1");
+    h.sign_in_ok(session("AT1", "RT1", Some(0)));
+    let get = h.get_session();
+    h.expect_nothing();
+
+    h.refresh_invalid();
+    h.expect_load();
+    let newer = session("AT9", "RT9", Some(FAR_FUTURE));
+    h.storage_written_elsewhere(Some(&newer));
+    h.loaded_from_storage();
+    h.expect_sync(Some("AT9"));
+    h.expect_adopted_with(AuthChangeEvent::SignedIn, "AT9");
+    assert_eq!(access_of(&h.expect_tokens(r)), "AT9");
+    h.expect_current_access(get, "AT9");
+    h.expect_nothing();
+    assert_eq!(h.verifier_removals, 1, "nothing cleared");
+    assert!(h.storage.as_deref().unwrap().contains("AT9"));
+    assert_eq!(h.refreshes, ["RT1"]);
+    assert!(h.m.spent().is_empty(), "a new chain");
+    h.assert_all_ops_completed_once();
+}
+
+/// A `clear_session()` while the guard read for an unknown-token result is
+/// out: the result is discarded when the read comes back, whatever storage
+/// holds (auth-js's `_sessionRemovalEpoch`: a removal during the save undoes
+/// it). 0.6.0 committed it over the sign-out.
+#[test]
+fn cross_tab_clear_during_the_guard_read_of_an_unknown_token_result_discards_it() {
+    let mut h = Harness::cross_tab_sessions();
+    let get = h.get_session();
+    h.expect_load();
+    h.loaded(Ok(None));
+    assert!(h.expect_current(get).is_none());
+    let r = h.refresh_with("RT-OLD");
+    h.expect_refresh("RT-OLD");
+    h.refresh_ok(session("AT2", "RT2", Some(FAR_FUTURE)));
+    h.expect_load();
+    h.expect_nothing();
+    let clear = h.clear();
+    h.expect_signed_out();
+    assert!(h.expect_cleared(clear));
+    h.expect_nothing();
+
+    h.loaded_from_storage();
+    assert!(matches!(h.expect_complete_err(r), AuthError::NoSession));
+    h.expect_nothing();
+    assert!(h.m.tokens().is_none(), "not resurrected");
+    assert!(h.storage.is_none());
+    assert!(h.m.flight().is_none());
+    h.assert_all_ops_completed_once();
+}
+
+/// A store that replaces the chain held when the unknown token was sent
+/// discards the result at once, without a storage read: nothing is
+/// committed, so storage has nothing to veto. The caller gets the stored
+/// session.
+#[test]
+fn cross_tab_store_during_an_unknown_token_refresh_discards_the_result_without_a_read() {
+    let mut h = Harness::cross_tab_sessions();
+    h.sign_in_ok(session("AT0", "RT0", Some(FAR_FUTURE)));
+    let op = h.get_session();
+    h.expect_current_access(op, "AT0");
+    let r = h.refresh_with("RT-OLD");
+    h.expect_refresh("RT-OLD");
+    h.sign_in_ok(session("AT9", "RT9", Some(FAR_FUTURE)));
+    h.refresh_ok(session("AT2", "RT2", Some(FAR_FUTURE)));
+    assert_eq!(access_of(&h.expect_tokens(r)), "AT9");
+    h.expect_nothing();
+    assert!(!h.load_pending, "no guard read");
+    assert_eq!(h.stored_access().as_deref(), Some("AT9"));
     h.assert_all_ops_completed_once();
 }
 

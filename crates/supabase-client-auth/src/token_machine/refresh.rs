@@ -117,14 +117,24 @@ pub(crate) enum Holder {
         /// Who asked.
         path: Path,
     },
-    /// `refresh_session`'s unknown-token arm: `token` is not the stored
-    /// chain's. Its result replaces the stored tokens; errors are returned
-    /// as they are and clear nothing.
+    /// `refresh_session`'s unknown-token arm: `token` was not the stored
+    /// chain's when it was sent. Its result replaces the stored tokens,
+    /// unless the chain held when it was sent (`start`) was cleared or
+    /// replaced meanwhile, or a `Clear` ran while it was out
+    /// (`Flight::cleared`): then it is discarded (`discarded_unknown`).
+    /// Errors are returned as they are and clear nothing, unless the token
+    /// has become the stored chain's meanwhile (`holder_of_rejection`).
     Unknown {
         /// The caller.
         op: OpId,
         /// The token sent.
         token: String,
+        /// The stored chain's refresh token when the request was sent
+        /// (auth-js's pre-fetch storage snapshot in `_callRefreshToken`):
+        /// the result is committed only while the chain is still this one.
+        /// `None` when nothing was held: no guard, as auth-js's `null`
+        /// snapshot never fires.
+        start: Option<String>,
     },
 }
 
@@ -154,10 +164,11 @@ impl fmt::Debug for Holder {
                 .field("used", &"[redacted]")
                 .field("path", path)
                 .finish(),
-            Holder::Unknown { op, .. } => f
+            Holder::Unknown { op, start, .. } => f
                 .debug_struct("Unknown")
                 .field("op", op)
                 .field("token", &"[redacted]")
+                .field("start", &start.as_ref().map(|_| "[redacted]"))
                 .finish(),
         }
     }
@@ -257,6 +268,11 @@ pub(crate) struct Flight {
     pub holder: Holder,
     /// Request out, (grants) persist out, or (cross-tab) storage read out.
     pub stage: Stage,
+    /// A `Clear` ran while this flight was out (auth-js's
+    /// `_sessionRemovalEpoch`): an unknown-arm result is then discarded
+    /// instead of resurrecting the cleared session. The stored arm needs no
+    /// flag: its "still current" check sees the chain gone.
+    pub cleared: bool,
 }
 
 impl Flight {
@@ -429,11 +445,12 @@ impl TokenMachine {
                 }
             }
             _ => {
+                let start = self.tokens.as_ref().map(|s| s.refresh_token.clone());
                 if let Some(held) = self.held.take_if(|held| held.spent == token) {
-                    self.start_persist(now, Holder::Unknown { op, token }, held.set);
+                    self.start_persist(now, Holder::Unknown { op, token, start }, held.set);
                     return;
                 }
-                self.start_refresh(Holder::Unknown { op, token });
+                self.start_refresh(Holder::Unknown { op, token, start });
             }
         }
     }
@@ -448,6 +465,7 @@ impl TokenMachine {
                 attempt,
                 token: token.clone(),
             },
+            cleared: false,
         });
         self.emit(Output::Refresh {
             attempt,
@@ -477,6 +495,7 @@ impl TokenMachine {
         self.flight = Some(Flight {
             holder,
             stage: Stage::Persisting { id, set },
+            cleared: false,
         });
         self.emit(Output::Persist {
             id,
@@ -504,7 +523,9 @@ impl TokenMachine {
         match result {
             Ok(mut set) => {
                 fill_expires_at(&mut set, now);
-                if self.kind == TokenKind::OAuthGrant {
+                if let Some(op) = self.discarded_unknown(&flight) {
+                    self.complete_discarded(op);
+                } else if self.kind == TokenKind::OAuthGrant {
                     match flight.holder {
                         // The chain the request was for is gone (cleared,
                         // revoked) or replaced: its result is written
@@ -535,7 +556,7 @@ impl TokenMachine {
             }
             Err(err) if err.is_client_auth() => {
                 let info = super::RevokedInfo::of(&err.into_inner());
-                match flight.holder {
+                match self.holder_of_rejection(flight.holder) {
                     Holder::Stored { used, path } => {
                         // Remembered only while the rejected chain is the
                         // stored one.
@@ -556,7 +577,7 @@ impl TokenMachine {
             Err(err) => {
                 let terminal = err.is_terminal();
                 let err = err.into_inner();
-                match flight.holder {
+                match self.holder_of_rejection(flight.holder) {
                     Holder::Stored { used, path } if terminal && self.cross_tab => {
                         // Cleared only if storage still holds the rejected
                         // chain (another tab may have rotated it).
@@ -572,12 +593,72 @@ impl TokenMachine {
                         };
                         self.resolve(now, path, Outcome::Failed { err, terminal });
                     }
-                    // The token was not the stored chain's: nothing to clear.
+                    // The token is not the stored chain's: nothing to clear.
                     Holder::Unknown { op, .. } => self.complete(op, Err(err)),
                 }
             }
         }
         self.drain(now);
+    }
+
+    /// The holder of a rejected request, settled against the tokens held
+    /// now. The unknown arm's token may have become the stored chain's
+    /// while the request was out (a store, or an adoption from another tab,
+    /// of the same tokens): the rejection is then the stored chain's and is
+    /// handled as one, exactly as `refresh_session(token)` would have been
+    /// had the tokens been stored before the call (`decide_with`). A
+    /// terminal error so clears the session / revokes the grant (under the
+    /// commit guard in cross-tab mode) instead of leaving the dead token
+    /// stored for the next waiter to send again (invariant 3), and a
+    /// client-authentication failure pauses the chain. Any other holder is
+    /// returned as it is.
+    fn holder_of_rejection(&self, holder: Holder) -> Holder {
+        match holder {
+            Holder::Unknown { op, token, .. }
+                if self
+                    .tokens
+                    .as_ref()
+                    .is_some_and(|s| s.refresh_token == token) =>
+            {
+                Holder::Stored {
+                    used: token,
+                    path: Path::RefreshWith(op),
+                }
+            }
+            holder => holder,
+        }
+    }
+
+    /// Whether `flight`'s result, if it is an unknown-arm request's, must be
+    /// discarded instead of committed: a `Clear` ran while the request (or
+    /// its persist / guard read) was out, or the chain held when it was
+    /// sent is gone or replaced (auth-js's commit guard in
+    /// `_callRefreshToken`: a non-null pre-fetch snapshot that was cleared
+    /// or rotated under the request discards the rotated tokens; its
+    /// `_sessionRemovalEpoch` catches a removal during the save). Nothing
+    /// held at the start and no clear: the result is installed, as auth-js
+    /// does with a `null` snapshot. Returns the caller to complete.
+    pub(super) fn discarded_unknown(&self, flight: &Flight) -> Option<OpId> {
+        let Holder::Unknown { op, start, .. } = &flight.holder else {
+            return None;
+        };
+        let current = self.tokens.as_ref().map(|s| s.refresh_token.as_str());
+        let replaced = start.is_some() && current != start.as_deref();
+        (flight.cleared || replaced).then_some(*op)
+    }
+
+    /// Complete the caller of a discarded unknown-arm result with what the
+    /// stored arm gives a caller whose chain was replaced or cleared under
+    /// its request: the tokens held now, or `NoSession` (`GrantRevoked` for
+    /// a revoked grant). The result is written nowhere, and the spent
+    /// history is left as the clear or store left it.
+    pub(super) fn complete_discarded(&mut self, op: OpId) {
+        debug!("discarding the result of refresh_session(token): the session was cleared or replaced while the request was out");
+        let result = match &self.tokens {
+            Some(set) => Ok(OpOk::Tokens(set.clone())),
+            None => Err(self.no_tokens_error()),
+        };
+        self.complete(op, result);
     }
 
     /// Cross-tab mode: keep the lock while storage is read again, then
@@ -599,6 +680,7 @@ impl TokenMachine {
                 pending,
                 fresh,
             }),
+            cleared: false,
         });
     }
 
@@ -608,16 +690,24 @@ impl TokenMachine {
             // A session persist (fire-and-forget), or an unknown id.
             return;
         }
-        let Some(Flight {
+        let Some(flight) = self.flight.take() else {
+            return;
+        };
+        // Cleared or replaced while the persist was out: the result is
+        // dropped (not held for a retry either), whatever the persist did.
+        let discarded = self.discarded_unknown(&flight);
+        let Flight {
             holder,
             stage: Stage::Persisting { set, .. },
-        }) = self.flight.take()
+            ..
+        } = flight
         else {
             return;
         };
-        match result {
-            Ok(()) => self.commit_result(now, holder, set),
-            Err(err) => {
+        match (discarded, result) {
+            (Some(op), _) => self.complete_discarded(op),
+            (None, Ok(())) => self.commit_result(now, holder, set),
+            (None, Err(err)) => {
                 self.held = Some(Held {
                     spent: holder.token().to_string(),
                     set,
@@ -660,7 +750,7 @@ impl TokenMachine {
                 };
                 self.resolve(now, path, outcome);
             }
-            Holder::Unknown { op, token } => {
+            Holder::Unknown { op, token, .. } => {
                 let set = if persist {
                     self.store_spending(now, set, AuthChangeEvent::TokenRefreshed, Some(&token))
                 } else {

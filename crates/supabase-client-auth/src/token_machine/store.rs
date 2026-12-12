@@ -459,6 +459,13 @@ impl TokenMachine {
                 cleared
             }
         };
+        if cleared {
+            // A refresh in flight finishes, but an unknown-token result must
+            // not resurrect what was just cleared (`Flight::cleared`).
+            if let Some(flight) = &mut self.flight {
+                flight.cleared = true;
+            }
+        }
         self.complete(op, Ok(OpOk::Cleared(cleared)));
     }
 

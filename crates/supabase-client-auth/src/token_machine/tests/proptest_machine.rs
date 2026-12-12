@@ -31,7 +31,12 @@
 //! - a grant never emits `Persist(Some)` for a stored-chain refresh result
 //!   whose token is no longer the stored one when the result arrives
 //!   (cleared or replaced under the request): storage never resurrects a
-//!   signed-out grant.
+//!   signed-out grant;
+//! - an unknown-token `refresh_session` result is discarded (never held,
+//!   never persisted, for the rest of the run) when a `Clear` ran while
+//!   the request, its persist or its guard read was out, or when the chain
+//!   held at the start was cleared or replaced meanwhile (auth-js's commit
+//!   guard); with nothing held at the start and no clear it is installed.
 //!
 //! Cross-tab sync (0.6.0, `sync.rs`) is in the mix: session machines run in
 //! cross-tab mode at random; another tab's events arrive
@@ -41,8 +46,10 @@
 //! something else. Checked on top:
 //!
 //! - in cross-tab mode a refresh result (and a terminal rejection of the
-//!   stored chain) never commits or clears in the step it arrives: the
-//!   flight waits for a storage read (`Stage::Verifying`);
+//!   stored chain, including one of an unknown-arm token that became the
+//!   stored chain's while the request was out) never commits or clears in
+//!   the step it arrives: the flight waits for a storage read
+//!   (`Stage::Verifying`);
 //! - **the hazard**: a terminal rejection whose storage read finds another
 //!   chain (or nothing) never emits `Persist(None)` / `SignedOut` /
 //!   `RemoveCodeVerifier`; the read's chain is adopted instead;
@@ -506,6 +513,14 @@ struct Run {
     revoked: bool,
     /// The machine runs in cross-tab mode (the commit guard is on).
     cross_tab: bool,
+    /// The unknown-arm request in flight, for the discard rule (auth-js's
+    /// commit guard in `_callRefreshToken`: a result whose chain held at
+    /// the start was cleared or replaced, or during which a `Clear` ran, is
+    /// never installed).
+    unknown: Option<UnknownFlight>,
+    /// Refresh tokens of discarded unknown-arm results: never held, never
+    /// persisted, for the rest of the run.
+    banned: Vec<String>,
 }
 
 /// What the guard holds when a storage read is answered, for the hazard
@@ -514,7 +529,142 @@ struct GuardedTerminal {
     snapshot: String,
 }
 
+/// The oracle's view of an unknown-arm request (`Holder::Unknown`).
+struct UnknownFlight {
+    /// Its caller (identifies the flight).
+    op: OpId,
+    /// The stored chain's refresh token when it was sent.
+    start: Option<String>,
+    /// A `Clear` ran while it was out.
+    cleared: bool,
+    /// The refresh token of its `Ok` result, once answered and not yet
+    /// decided (a grant's persist or the cross-tab guard read is out).
+    result: Option<String>,
+}
+
 impl Run {
+    /// The caller of the unknown-arm request in flight, if the flight is one.
+    fn unknown_holder(&self) -> Option<OpId> {
+        self.h.m.flight().and_then(|f| match &f.holder {
+            Holder::Unknown { op, .. } => Some(*op),
+            Holder::Stored { .. } => None,
+        })
+    }
+
+    /// Whether the unknown-arm result in flight (or about to arrive) must be
+    /// discarded, decided against `decision_rt`, the chain held at the
+    /// moment the machine decides.
+    fn unknown_discards_against(&self, decision_rt: &Option<String>) -> bool {
+        let Some(u) = &self.unknown else {
+            return false;
+        };
+        if Some(u.op) != self.unknown_holder() {
+            return false;
+        }
+        u.cleared || (u.start.is_some() && u.start != *decision_rt)
+    }
+
+    /// Whether the unknown-arm result must be discarded, decided against
+    /// the tokens held now (a result arriving, a grant's `persisted`).
+    fn unknown_discards(&self) -> bool {
+        self.unknown_discards_against(&self.h.stored_refresh())
+    }
+
+    /// An unknown-arm result awaiting its persist / guard read is decided
+    /// by this input: ban it if the rule says discard.
+    fn decide_unknown(&mut self, decision_rt: &Option<String>) {
+        if !self.unknown_discards_against(decision_rt) {
+            return;
+        }
+        if let Some(rt) = self.unknown.as_ref().and_then(|u| u.result.clone()) {
+            self.ban(rt);
+        }
+    }
+
+    /// The storage read `result` answers a fresh guard read for an
+    /// unknown-arm result: a reload served by the same read adopts what
+    /// storage holds first, so the guard decides against that chain.
+    fn decide_unknown_on_load(&mut self, result: &Result<Option<String>, String>) {
+        let fresh_ok = self
+            .h
+            .m
+            .flight()
+            .and_then(|f| f.verify())
+            .is_some_and(|v| v.fresh && matches!(v.pending, Pending::Ok(_)));
+        if !fresh_ok {
+            return;
+        }
+        let decision_rt = if self.h.m.reload().is_some() {
+            match result {
+                // Adopted (an unreadable value is removed, with the tokens).
+                Ok(raw) => self.rt_of(raw.as_deref()),
+                // A failed read fails the reload callers and adopts nothing.
+                Err(_) => self.h.stored_refresh(),
+            }
+        } else {
+            self.h.stored_refresh()
+        };
+        self.decide_unknown(&decision_rt);
+    }
+
+    fn ban(&mut self, refresh_token: String) {
+        if !self.banned.contains(&refresh_token) {
+            self.banned.push(refresh_token);
+        }
+    }
+
+    /// Nothing discarded is held or was persisted since `outputs_before`.
+    fn check_banned(&self, outputs_before: usize) -> Result<(), TestCaseError> {
+        for rt in &self.banned {
+            prop_assert!(
+                self.h.stored_refresh().as_deref() != Some(rt.as_str()),
+                "a discarded refresh_session result ({}) was installed",
+                rt
+            );
+            for output in self.h.log.iter().skip(outputs_before) {
+                if let Output::Persist {
+                    value: Some(json), ..
+                } = output
+                {
+                    prop_assert!(
+                        self.rt_of(Some(json)).as_deref() != Some(rt.as_str()),
+                        "a discarded refresh_session result ({}) was persisted",
+                        rt
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Follow the unknown-arm flight across a step: a new one starts with
+    /// the chain held now, a finished one is forgotten.
+    fn track_unknown(&mut self) {
+        match self.unknown_holder() {
+            Some(op) if self.unknown.as_ref().is_some_and(|u| u.op == op) => {}
+            Some(op) => {
+                self.unknown = Some(UnknownFlight {
+                    op,
+                    start: self.h.stored_refresh(),
+                    cleared: false,
+                    result: None,
+                });
+            }
+            None => self.unknown = None,
+        }
+    }
+
+    /// A `Clear` ran (and cleared) in this step: an unknown-arm flight out
+    /// since before it discards its result.
+    fn note_cleared(&mut self) {
+        let Some(u) = &mut self.unknown else {
+            return;
+        };
+        u.cleared = true;
+        if let Some(rt) = u.result.clone() {
+            self.ban(rt);
+        }
+    }
     /// The fake store's content as tokens, if it holds a readable session.
     fn stored_set(&self) -> Option<TokenSet> {
         let raw = self.h.storage.as_deref()?;
@@ -539,14 +689,26 @@ impl Run {
         self.model_spent.push_back(token.to_string());
     }
 
-    /// The in-flight refresh succeeded with a fresh set.
+    /// The in-flight refresh succeeded with a fresh set. Returns whether it
+    /// is an unknown-arm result the machine must discard (never install).
     fn answer_ok(
         &mut self,
         attempt: AttemptId,
         token: String,
         expiry: Expiry,
-    ) -> Result<(), TestCaseError> {
+    ) -> Result<bool, TestCaseError> {
         let set = self.fresh_set(expiry);
+        // An unknown-arm result: discarded if its chain was cleared or
+        // replaced (decided now, or later if a persist / guard read is out).
+        let unknown = self.unknown_holder().is_some();
+        let discarded = self.unknown_discards();
+        if unknown {
+            if discarded {
+                self.ban(set.refresh_token.clone());
+            } else if let Some(u) = &mut self.unknown {
+                u.result = Some(set.refresh_token.clone());
+            }
+        }
         // A grant persists a stored-chain result only while that chain is
         // still the stored one: cleared or replaced under the request, the
         // result is written nowhere (storage must never resurrect a
@@ -575,7 +737,7 @@ impl Run {
                 "a grant persisted a refresh result of a chain that is no longer stored"
             );
         }
-        Ok(())
+        Ok(discarded)
     }
 
     fn fresh_set(&mut self, expiry: Expiry) -> TokenSet {
@@ -711,11 +873,15 @@ impl Run {
                 _ => None,
             }
         });
-        let holder_stored = self
-            .h
-            .m
-            .flight()
-            .is_some_and(|f| matches!(f.holder, Holder::Stored { .. }));
+        // A rejection of the stored chain: the holder refreshes it, or is
+        // an unknown-arm request whose token has become the stored chain's
+        // meanwhile (`holder_of_rejection`).
+        let holder_stored = self.h.m.flight().is_some_and(|f| match &f.holder {
+            Holder::Stored { .. } => true,
+            Holder::Unknown { token, .. } => {
+                self.h.stored_refresh().as_deref() == Some(token.as_str())
+            }
+        });
         match step {
             Step::Store {
                 expiry,
@@ -758,6 +924,7 @@ impl Run {
                 self.command(Rec::Clear)?;
                 prop_assert!(self.h.m.tokens().is_none());
                 prop_assert!(!self.h.m.is_auto_refresh_running());
+                self.note_cleared();
             }
             Step::SignOut { matching } => {
                 let access = if matching {
@@ -771,6 +938,7 @@ impl Run {
                 self.command(|op| Rec::SignOut(op, access))?;
                 if matching && had {
                     prop_assert!(self.h.m.tokens().is_none());
+                    self.note_cleared();
                 }
             }
             Step::Initialize => {
@@ -815,9 +983,10 @@ impl Run {
                 }
                 (Some((attempt, token)), Answer::Ok(expiry)) => {
                     refresh_commit = true;
-                    self.answer_ok(attempt, token, expiry)?;
-                    if self.cross_tab {
-                        // Committed only after a storage read.
+                    let discarded = self.answer_ok(attempt, token, expiry)?;
+                    if self.cross_tab && !discarded {
+                        // Committed only after a storage read (a discarded
+                        // unknown-arm result commits nothing: no read).
                         self.assert_guarded(outputs_before, "a refresh result")?;
                     }
                 }
@@ -936,6 +1105,8 @@ impl Run {
                     persisted_ok = ok && awaited;
                     refresh_commit = persisted_ok;
                     if awaited {
+                        let current = self.h.stored_refresh();
+                        self.decide_unknown(&current);
                         self.feed(Rec::Persisted(id, ok))?;
                     } else {
                         // A session persist, or a grant store's: fire-and-forget.
@@ -987,10 +1158,15 @@ impl Run {
                     self.h.note_persisted(true);
                     persisted_ok = true;
                     refresh_commit = true;
+                    let current = self.h.stored_refresh();
+                    self.decide_unknown(&current);
                     self.feed(Rec::Persisted(id, true))?;
                 }
             }
         }
+        self.track_unknown();
+        self.check_banned(outputs_before)?;
+
         // Tokens adopted from another tab / from storage are reported as
         // such (an adoption that changes the tokens always is).
         let adopted_now = self
@@ -1073,6 +1249,7 @@ impl Run {
         let read_valid = read_rt.is_some() || matches!(result, Ok(None));
         self.h.load_pending = false;
         self.h.note_load_result(result.is_ok());
+        self.decide_unknown_on_load(&result);
         self.feed(Rec::Loaded(result))?;
         if let Some(guard) = guarded_terminal {
             // The hazard: with another chain (or nothing) in storage,
@@ -1264,6 +1441,8 @@ fn run(config: MachineConfig, steps: Vec<Step>) -> Result<(), TestCaseError> {
         last_ok_rt: None,
         revoked: false,
         cross_tab: config.cross_tab,
+        unknown: None,
+        banned: Vec::new(),
     };
     for step in steps {
         r.step(step)?;
@@ -1272,6 +1451,7 @@ fn run(config: MachineConfig, steps: Vec<Step>) -> Result<(), TestCaseError> {
     // Flush: answer whatever is outstanding until the machine is idle. Each
     // answer resolves at least one waiter, so this ends. Storage reads are
     // answered with what the store holds (a real store's answer).
+    let flush_outputs = r.h.log.len();
     let mut rounds = 0;
     loop {
         rounds += 1;
@@ -1284,16 +1464,21 @@ fn run(config: MachineConfig, steps: Vec<Step>) -> Result<(), TestCaseError> {
             if let Some(set) = r.stored_set() {
                 r.h.note_store(&set);
             }
-            let raw = r.h.storage.clone();
-            r.feed(Rec::Loaded(Ok(raw)))?;
+            let raw = Ok(r.h.storage.clone());
+            r.decide_unknown_on_load(&raw);
+            r.feed(Rec::Loaded(raw))?;
         } else if let Some(id) = r.h.m.flight().and_then(|f| f.persist()) {
             r.h.pending_persists.retain(|(p, _)| *p != id);
             r.h.note_persisted(true);
+            let current = r.h.stored_refresh();
+            r.decide_unknown(&current);
             r.feed(Rec::Persisted(id, true))?;
         } else {
             break;
         }
+        r.track_unknown();
     }
+    r.check_banned(flush_outputs)?;
     r.command(Rec::StopAuto)?;
     prop_assert!(r.h.m.flight().is_none());
     prop_assert!(r.h.m.queue().is_empty());

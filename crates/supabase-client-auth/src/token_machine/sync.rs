@@ -200,6 +200,13 @@ impl TokenMachine {
         let Some(flight) = self.flight.take() else {
             return;
         };
+        // An unknown-arm result whose session was cleared while the read
+        // was out is dropped before storage gets a say.
+        if let Some(op) = self.discarded_unknown(&flight) {
+            self.complete_discarded(op);
+            self.drain(now);
+            return;
+        }
         let Stage::Verifying(verify) = flight.stage else {
             return;
         };
