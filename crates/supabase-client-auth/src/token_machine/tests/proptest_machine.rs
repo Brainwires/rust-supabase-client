@@ -27,7 +27,11 @@
 //!   recorded; 16 entries, deduplicated) never sees one of its tokens in a
 //!   `Refresh`;
 //! - once a grant is revoked no refresh of a stored chain is sent until new
-//!   tokens are stored.
+//!   tokens are stored;
+//! - a grant never emits `Persist(Some)` for a stored-chain refresh result
+//!   whose token is no longer the stored one when the result arrives
+//!   (cleared or replaced under the request): storage never resurrects a
+//!   signed-out grant.
 //!
 //! Cross-tab sync (0.6.0, `sync.rs`) is in the mix: session machines run in
 //! cross-tab mode at random; another tab's events arrive
@@ -543,10 +547,35 @@ impl Run {
         expiry: Expiry,
     ) -> Result<(), TestCaseError> {
         let set = self.fresh_set(expiry);
+        // A grant persists a stored-chain result only while that chain is
+        // still the stored one: cleared or replaced under the request, the
+        // result is written nowhere (storage must never resurrect a
+        // signed-out grant).
+        let stale_chain = self.kind == TokenKind::OAuthGrant
+            && self
+                .h
+                .m
+                .flight()
+                .is_some_and(|f| matches!(f.holder, Holder::Stored { .. }))
+            && self.h.stored_refresh().as_deref() != Some(token.as_str());
+        let outputs = self.h.log.len();
         self.h.in_flight = None;
         self.last_ok_token = Some(token);
         self.last_ok_rt = Some(set.refresh_token.clone());
-        self.feed(Rec::RefreshDone(attempt, RecAnswer::Ok(set)))
+        self.feed(Rec::RefreshDone(attempt, RecAnswer::Ok(set)))?;
+        if stale_chain {
+            let persisted = self
+                .h
+                .log
+                .iter()
+                .skip(outputs)
+                .any(|o| matches!(o, Output::Persist { value: Some(_), .. }));
+            prop_assert!(
+                !persisted,
+                "a grant persisted a refresh result of a chain that is no longer stored"
+            );
+        }
+        Ok(())
     }
 
     fn fresh_set(&mut self, expiry: Expiry) -> TokenSet {

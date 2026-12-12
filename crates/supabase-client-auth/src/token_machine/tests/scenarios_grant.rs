@@ -341,6 +341,171 @@ fn store_during_the_persist_discards_the_refresh_result() {
     assert!(!h.m.is_spent("R1"), "a new chain");
 }
 
+/// Proptest regression (seed `3f2144fc…`): a refresh result that the lazy
+/// load reads back from storage keeps its spent token. The result
+/// `A2`/`R2` of the chain `R1` is persisted first (persist-before-visible);
+/// the chain is signed out under that persist, and the first storage load,
+/// out since before the store, then answers with the persisted record (the
+/// store applied the write after the removal, or the read raced it) and
+/// installs it. When `persisted(Ok)` arrives the result is already held:
+/// the chain goes on from `R1`, so `R1` is remembered as spent (and
+/// `refresh_session(R1)` returns the current tokens instead of sending `R1`
+/// into GoTrue's reuse detection), exactly as if the commit had installed
+/// it.
+#[test]
+fn a_refresh_result_read_back_by_the_lazy_load_keeps_its_spent_token() {
+    let mut h = Harness::grants();
+    let get = h.get_session();
+    h.expect_load();
+    let start = h.start_auto(auto_config(ms(1), secs(8), 0));
+    h.expect_unit(start);
+    // Stored while the load is out; expired, so the first tick refreshes.
+    h.grant_store_ok(grant("A1", "R1", Some(0)));
+    h.tick();
+    h.expect_refresh("R1");
+
+    // The chain is current: its result is persisted before it is visible.
+    h.refresh_ok(grant("A2", "R2", Some(FAR_FUTURE)));
+    let record = h.expect_persist_some("A2");
+    h.expect_nothing();
+    assert_eq!(h.stored_access().as_deref(), Some("A1"), "not visible yet");
+
+    // Signed out under the persist: cleared, storage removed.
+    let out = h.sign_out("A1");
+    h.expect_persist_none();
+    assert!(matches!(h.expect_grant_revoked(), RevokedReason::Explicit));
+    assert!(h.expect_cleared(out));
+    h.expect_nothing();
+    assert_eq!(h.storage, None);
+    assert!(h.m.tokens().is_none());
+
+    // The lazy load answers with the record anyway and installs it.
+    h.loaded(Ok(Some(record)));
+    let current = h.expect_current(get).expect("the loaded tokens");
+    assert_eq!(current.access_token, "A2");
+    h.expect_nothing();
+    assert_eq!(h.stored_refresh().as_deref(), Some("R2"));
+    assert!(!h.m.is_spent("R1"), "a chain installed from storage");
+
+    // The persist completes: the result is what is held, so the token it
+    // spent belongs to this chain.
+    h.persisted(Ok(()));
+    h.expect_nothing();
+    assert_eq!(h.stored_refresh().as_deref(), Some("R2"));
+    assert!(h.m.flight().is_none());
+    assert!(h.m.is_spent("R1"), "R1 was rotated into the held R2");
+    assert_eq!(h.m.spent().len(), 1);
+
+    // A caller still holding R1 gets the current tokens; R1 is never sent
+    // again.
+    let op = h.refresh_with("R1");
+    assert_eq!(h.expect_tokens(op).access_token, "A2");
+    h.expect_nothing();
+    assert_eq!(h.refreshes, ["R1"]);
+    h.assert_all_ops_completed_once();
+}
+
+/// The lazy load installs another chain while the grant is revoked: the
+/// terminal rejection of `R1` revoked it during the load, and storage then
+/// turned out to hold tokens of its own (written by another client). Like
+/// any store, the tokens lift the revocation: `access_token()` works again
+/// and nothing fails with `GrantRevoked`.
+#[test]
+fn tokens_loaded_from_storage_lift_a_revocation() {
+    let mut h = Harness::grants();
+    let get = h.get_session();
+    h.expect_load();
+    let start = h.start_auto(auto_config(ms(1), secs(8), 0));
+    h.expect_unit(start);
+    h.grant_store_ok(grant("A1", "R1", Some(0)));
+    h.tick();
+    h.expect_refresh("R1");
+    h.refresh_invalid();
+    h.expect_persist_none();
+    assert!(matches!(
+        h.expect_grant_revoked(),
+        RevokedReason::Terminal(_)
+    ));
+    h.expect_nothing();
+    assert!(h.m.is_revoked());
+
+    // Storage holds another client's tokens.
+    h.loaded(Ok(Some(
+        grant("B1", "S1", Some(FAR_FUTURE)).stored_json().unwrap(),
+    )));
+    let current = h.expect_current(get).expect("the loaded tokens");
+    assert_eq!(current.access_token, "B1");
+    h.expect_nothing();
+    assert!(!h.m.is_revoked(), "tokens were stored, by the load");
+    let op = h.access_token();
+    assert_eq!(h.expect_access_token(op), "B1");
+    h.expect_nothing();
+    assert_eq!(h.refreshes, ["R1"]);
+    h.assert_all_ops_completed_once();
+}
+
+/// A refresh result arriving after the chain was cleared is written
+/// nowhere: no `Persist`, storage stays empty (a later load, here or in
+/// another process, cannot resurrect the signed-out grant), the caller gets
+/// `NoSession`, and nothing is held. (A terminal rejection cannot precede
+/// such a result: it *is* the single in-flight request's outcome.)
+#[test]
+fn a_refresh_result_after_a_clear_is_not_persisted() {
+    let mut h = Harness::grants();
+    h.grant_store_ok(grant("A1", "R1", Some(0)));
+    let op = h.access_token();
+    h.expect_refresh("R1");
+    let clear = h.clear();
+    h.expect_persist_none();
+    assert!(matches!(h.expect_grant_revoked(), RevokedReason::Explicit));
+    assert!(h.expect_cleared(clear));
+    h.expect_nothing();
+    let persists = h.pending_persists.len();
+
+    h.refresh_ok(grant("A2", "R2", Some(FAR_FUTURE)));
+    assert!(matches!(h.expect_complete_err(op), AuthError::NoSession));
+    h.expect_nothing();
+    assert_eq!(h.storage, None, "storage never saw the result");
+    assert_eq!(
+        h.pending_persists.len(),
+        persists,
+        "no Persist for the result"
+    );
+    assert!(h.m.tokens().is_none());
+    assert!(h.m.flight().is_none());
+    assert!(h.m.held().is_none());
+
+    // The sign-out sticks: no tokens, no request.
+    let op = h.access_token();
+    assert!(matches!(h.expect_complete_err(op), AuthError::NoSession));
+    h.expect_nothing();
+    assert_eq!(h.refreshes, ["R1"]);
+    h.assert_all_ops_completed_once();
+}
+
+/// A refresh result arriving after a `Store` replaced the chain is written
+/// nowhere either: storage keeps the newer tokens, which the caller gets.
+#[test]
+fn a_refresh_result_after_a_store_replaced_the_chain_is_not_persisted() {
+    let mut h = Harness::grants();
+    h.grant_store_ok(grant("A1", "R1", Some(0)));
+    let op = h.access_token();
+    h.expect_refresh("R1");
+    h.grant_store_ok(grant("B1", "S1", Some(FAR_FUTURE)));
+
+    h.refresh_ok(grant("A2", "R2", Some(FAR_FUTURE)));
+    assert_eq!(h.expect_access_token(op), "B1");
+    h.expect_nothing();
+    let stored: serde_json::Value =
+        serde_json::from_str(h.storage.as_deref().expect("the store's tokens")).unwrap();
+    assert_eq!(stored["access_token"], "B1");
+    assert_eq!(h.stored_access().as_deref(), Some("B1"));
+    assert!(!h.m.is_spent("R1"), "a new chain");
+    assert!(h.m.flight().is_none());
+    assert_eq!(h.refreshes, ["R1"]);
+    h.assert_all_ops_completed_once();
+}
+
 /// `Clear` on a grant: the stored tokens are removed, `GrantRevoked
 /// (Explicit)` is emitted, and `access_token()` is `NoSession`.
 #[test]

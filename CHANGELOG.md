@@ -42,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - auth: a client that fell behind another client's refresh-token rotation on a shared store (a second browser tab, two rotations behind) got `refresh_token_already_used` and removed the stored session, signing the other tab out. In cross-tab mode (the default on `LocalStorageStore`) the rejection is checked against a fresh storage read: when storage holds another chain, that chain is adopted and nothing is cleared.
+- auth: a `ManagedOAuthGrant` on a `SessionStore` whose refresh result arrived after the grant had been revoked or its tokens replaced still wrote that result to the store (the new tokens were persisted before the "still current" check), so a later load — in another process, or the first load of this one, if it was still out — resurrected a signed-out grant. The result of a chain that is no longer the stored one is now written nowhere; the caller gets the newer tokens or `NoSession` / `GrantRevoked`, as the in-memory checks already did.
+- auth: a grant's refresh result that the first storage load had already read back and installed (the persisted record outliving a sign-out under the persist) was treated as "replaced while in flight", so the refresh token it had spent was forgotten and a later `refresh_session` with that token would have sent it again into GoTrue's reuse detection; it is now remembered as spent, like any rotation. Tokens the first load installs also lift a grant's revocation, an `invalidate()` and a client-authentication pause, as a store does (found by the whole-machine property test and its hunt for siblings; both are deterministic scenarios now).
 
 ### Tests and CI
 

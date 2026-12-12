@@ -505,8 +505,27 @@ impl TokenMachine {
             Ok(mut set) => {
                 fill_expires_at(&mut set, now);
                 if self.kind == TokenKind::OAuthGrant {
-                    // Visible only once persisted.
-                    self.start_persist(now, flight.holder, set);
+                    match flight.holder {
+                        // The chain the request was for is gone (cleared,
+                        // revoked) or replaced: its result is written
+                        // nowhere, so storage never resurrects a signed-out
+                        // grant, and the caller gets what the in-memory
+                        // checks give it (the newer tokens, or nothing).
+                        Holder::Stored { used, path }
+                            if !self
+                                .tokens
+                                .as_ref()
+                                .is_some_and(|s| s.refresh_token == used) =>
+                        {
+                            let outcome = match &self.tokens {
+                                Some(s) => Outcome::Tokens(s.clone()),
+                                None => Outcome::NoSession,
+                            };
+                            self.resolve(now, path, outcome);
+                        }
+                        // Visible only once persisted.
+                        holder => self.start_persist(now, holder, set),
+                    }
                 } else if self.cross_tab {
                     // Committed only once storage has been read again.
                     self.start_verify(flight.holder, Pending::Ok(set));
@@ -619,6 +638,18 @@ impl TokenMachine {
                     Some(s) if s.refresh_token == used => {
                         self.commit_refresh(set.clone(), &used, persist);
                         Outcome::Tokens(set)
+                    }
+                    // The result itself is already held: a grant persists
+                    // it before it is visible, and the lazy load (out since
+                    // before the chain was stored, then cleared under the
+                    // request) read it back from storage as a new chain.
+                    // The chain goes on from `used`, which is remembered as
+                    // spent like any rotation, so it is never sent again
+                    // (a `refresh_session(used)` gets these tokens).
+                    Some(s) if s.refresh_token == set.refresh_token => {
+                        let held = s.clone();
+                        self.remember_spent(&used);
+                        Outcome::Tokens(held)
                     }
                     // Replaced while the request was in flight: keep the
                     // newer one.

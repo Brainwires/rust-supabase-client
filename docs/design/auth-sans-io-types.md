@@ -121,7 +121,7 @@ src/token_driver/  (phase 2)
 - **Extra commands.** `Stored` (the `stored_session()` read) and `InitialSession` (`GetSession` that falls back
   to the stored tokens and never fails; the subscription's first `next()` uses it).
 - **Grants:**
-  - only refresh results are persist-before-visible; a failed persist holds the tokens and the next decision
+  - only refresh results are persist-before-visible, and only while their chain is still the stored one (a result for a cleared, revoked or replaced chain is never persisted, since 0.6.0); a failed persist holds the tokens and the next decision
     re-persists rather than re-sending the rotated token;
   - a `Store` of new tokens is what clears `revoked`, not `Clear`;
   - the op that hits a terminal error gets `AuthError::GrantRevoked`;

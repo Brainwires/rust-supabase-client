@@ -587,8 +587,15 @@ impl TokenMachine {
             return self.finish_init(now, waiters);
         }
         // Came from storage, so no need to write it back. A new chain: no
-        // refresh token has been spent on it yet.
+        // refresh token has been spent on it yet, and like any store it
+        // lifts what the previous chain left behind (`write_tokens`): a
+        // grant's revocation (a terminal rejection of the chain this load
+        // was racing with), an `Invalidate` and a client-authentication
+        // pause. `held` stays: tokens whose persist failed may be these.
         self.spent.clear();
+        self.revoked = None;
+        self.invalidated = false;
+        self.client_auth_failed = None;
         if self.kind == TokenKind::UserSession {
             self.emit(Output::SyncTokenSink(Some(set.access_token.clone())));
         }
