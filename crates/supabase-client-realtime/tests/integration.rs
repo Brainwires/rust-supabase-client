@@ -890,3 +890,105 @@ mod integration {
         client.disconnect().await.unwrap();
     }
 }
+
+// ── 0.4.1 additions (require local Supabase) ─────────────────────────────────
+
+mod integration_0_4_1 {
+    use super::*;
+
+    fn should_run() -> bool {
+        std::env::var("SKIP_REALTIME_TESTS").is_err()
+    }
+
+    /// A channel name unique to this run, so stale subscribers from other
+    /// runs never see (or send) the test messages.
+    fn unique_topic(prefix: &str) -> String {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        format!("{prefix}-{ts}")
+    }
+
+    /// `RealtimeClient::broadcast` (HTTP, no channel) reaches a channel
+    /// subscribed over the WebSocket on the same public topic.
+    #[tokio::test]
+    async fn client_http_broadcast_received_by_subscribed_channel() {
+        if !should_run() {
+            return;
+        }
+        let topic = unique_topic("http-bcast");
+
+        let receiver = RealtimeClient::new(get_url(), get_key()).unwrap();
+        receiver.connect().await.unwrap();
+        let (msg_tx, mut msg_rx) = mpsc::channel(10);
+        let _ch = receiver
+            .channel(&topic)
+            .on_broadcast("ping", move |payload| {
+                let _ = msg_tx.try_send(payload);
+            })
+            .subscribe(|_, _| {})
+            .await
+            .unwrap();
+
+        // A separate client that never connects: broadcast needs no socket.
+        let sender = RealtimeClient::new(get_url(), get_key()).unwrap();
+        sender
+            .broadcast(&topic, "ping", json!({"via": "client.broadcast", "n": 1}))
+            .await
+            .expect("RealtimeClient::broadcast failed");
+
+        let received = tokio::time::timeout(Duration::from_secs(10), msg_rx.recv())
+            .await
+            .expect("no broadcast received within 10s")
+            .expect("broadcast channel closed");
+        assert_eq!(received["via"], "client.broadcast");
+        assert_eq!(received["n"], 1);
+
+        receiver.remove_all_channels().await.unwrap();
+        receiver.disconnect().await.unwrap();
+    }
+
+    /// `RealtimeChannel::http_send` on a joined channel goes over HTTP and is
+    /// delivered to another client's subscription on the same topic.
+    #[tokio::test]
+    async fn channel_http_send_received_by_other_subscriber() {
+        if !should_run() {
+            return;
+        }
+        let topic = unique_topic("http-send");
+
+        let receiver = RealtimeClient::new(get_url(), get_key()).unwrap();
+        receiver.connect().await.unwrap();
+        let (msg_tx, mut msg_rx) = mpsc::channel(10);
+        let _rx_ch = receiver
+            .channel(&topic)
+            .on_broadcast("chat", move |payload| {
+                let _ = msg_tx.try_send(payload);
+            })
+            .subscribe(|_, _| {})
+            .await
+            .unwrap();
+
+        let sender = RealtimeClient::new(get_url(), get_key()).unwrap();
+        sender.connect().await.unwrap();
+        let tx_ch = sender.channel(&topic).subscribe(|_, _| {}).await.unwrap();
+        assert_eq!(tx_ch.state().await, ChannelState::Joined);
+
+        tx_ch
+            .http_send("chat", json!({"msg": "over http"}))
+            .await
+            .expect("http_send failed");
+
+        let received = tokio::time::timeout(Duration::from_secs(10), msg_rx.recv())
+            .await
+            .expect("no broadcast received within 10s")
+            .expect("broadcast channel closed");
+        assert_eq!(received["msg"], "over http");
+
+        receiver.remove_all_channels().await.unwrap();
+        receiver.disconnect().await.unwrap();
+        sender.remove_all_channels().await.unwrap();
+        sender.disconnect().await.unwrap();
+    }
+}

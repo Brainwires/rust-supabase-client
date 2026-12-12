@@ -11,12 +11,19 @@ use crate::error::FunctionsError;
 /// HTTP methods supported for Edge Function invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpMethod {
+    /// HTTP `GET`.
     Get,
+    /// HTTP `POST`.
     Post,
+    /// HTTP `PUT`.
     Put,
+    /// HTTP `PATCH`.
     Patch,
+    /// HTTP `DELETE`.
     Delete,
+    /// HTTP `OPTIONS`.
     Options,
+    /// HTTP `HEAD`.
     Head,
 }
 
@@ -41,24 +48,43 @@ impl fmt::Display for HttpMethod {
 /// (functions-js behaviour).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FunctionRegion {
+    /// `us-east-1`.
     UsEast1,
+    /// `us-west-1`.
     UsWest1,
+    /// `us-central-1`.
     UsCentral1,
+    /// `eu-west-1`.
     EuWest1,
+    /// `eu-west-2`.
     EuWest2,
+    /// `eu-west-3`.
     EuWest3,
+    /// `eu-central-1`.
     EuCentral1,
+    /// `eu-central-2`.
     EuCentral2,
+    /// `ap-southeast-1`.
     ApSoutheast1,
+    /// `ap-southeast-2`.
     ApSoutheast2,
+    /// `ap-northeast-1`.
     ApNortheast1,
+    /// `ap-northeast-2`.
     ApNortheast2,
+    /// `ap-south-1`.
     ApSouth1,
+    /// `sa-east-1`.
     SaEast1,
+    /// `ca-central-1`.
     CaCentral1,
+    /// `me-south-1`.
     MeSouth1,
+    /// `af-south-1`.
     AfSouth1,
+    /// `any`: no region is forced.
     Any,
+    /// A region not covered by the other variants.
     Custom(String),
 }
 
@@ -91,14 +117,18 @@ impl fmt::Display for FunctionRegion {
 /// Body types for Edge Function invocation.
 #[derive(Debug, Clone)]
 pub enum InvokeBody {
+    /// A JSON body, sent as `application/json`.
     Json(Value),
+    /// A raw bytes body, sent as `application/octet-stream`.
     Bytes(Vec<u8>),
+    /// A plain-text body, sent as `text/plain`.
     Text(String),
     /// `multipart/form-data`; the boundary is set automatically.
     Multipart(MultipartForm),
     /// A streamed body (native targets only). See [`StreamBody`].
     #[cfg(not(target_arch = "wasm32"))]
     Stream(StreamBody),
+    /// No body.
     None,
 }
 

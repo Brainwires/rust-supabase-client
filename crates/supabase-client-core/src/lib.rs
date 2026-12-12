@@ -33,6 +33,7 @@
 //!   bypassing PostgREST for queries.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
+#![warn(missing_docs)]
 
 #[cfg(all(feature = "direct-sql", target_arch = "wasm32"))]
 compile_error!(
@@ -42,17 +43,22 @@ compile_error!(
 );
 
 pub mod auth_token;
+/// The [`SupabaseClient`] and its [`ClientBuilder`].
 pub mod client;
+/// Client configuration ([`SupabaseConfig`]).
 pub mod config;
 #[doc(hidden)]
 pub mod datetime_fmt;
+/// Error types ([`SupabaseError`]) and result aliases.
 pub mod error;
 pub mod extensions;
 pub mod http;
 pub mod keys;
 pub mod platform;
+/// The [`SupabaseResponse`] wrapper returned by queries.
 pub mod response;
 pub mod retry;
+/// Dynamic row values and conversions from database/JSON data.
 pub mod value;
 
 pub use auth_token::AccessToken;

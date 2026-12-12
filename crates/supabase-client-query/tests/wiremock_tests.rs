@@ -93,6 +93,38 @@ async fn max_retries_is_respected_and_the_last_error_is_returned() {
 }
 
 #[tokio::test]
+async fn retried_selects_carry_x_retry_count() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+
+    let resp = client(&server, fast_retry())
+        .from("cities")
+        .select("*")
+        .execute()
+        .await;
+    assert!(resp.is_err());
+    let counts: Vec<Option<String>> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            r.headers
+                .get("x-retry-count")
+                .map(|v| v.to_str().unwrap().to_owned())
+        })
+        .collect();
+    // No header on the first attempt, then 1, 2, 3 on the default 3 retries.
+    assert_eq!(
+        counts,
+        [None, Some("1"), Some("2"), Some("3")].map(|c| c.map(str::to_owned))
+    );
+}
+
+#[tokio::test]
 async fn post_is_never_retried() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -235,4 +267,270 @@ async fn request_timeout_is_a_structured_http_error() {
         err,
         supabase_client_core::SupabaseError::Http { .. }
     ));
+}
+
+#[tokio::test]
+async fn mutations_and_rpc_post_are_sent_exactly_once_on_503() {
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(503).insert_header("retry-after", "0"))
+        .mount(&server)
+        .await;
+    let c = client(&server, fast_retry());
+
+    let mut sent = 0;
+    let mut check = |label: &str, reqs: &[wiremock::Request], method: &str| {
+        sent += 1;
+        assert_eq!(reqs.len(), sent, "{label}: retried");
+        let last = reqs.last().unwrap();
+        assert_eq!(last.method.as_str(), method, "{label}");
+        assert!(last.headers.get("x-retry-count").is_none(), "{label}");
+    };
+
+    // UPDATE -> PATCH
+    let resp = c
+        .from("cities")
+        .update(supabase_client_core::row!(("name", "x")))
+        .eq("id", 1)
+        .execute()
+        .await;
+    assert_eq!(resp.error.as_ref().and_then(|e| e.status()), Some(503));
+    check(
+        "update",
+        &server.received_requests().await.unwrap(),
+        "PATCH",
+    );
+
+    // DELETE
+    let resp = c.from("cities").delete().eq("id", 1).execute().await;
+    assert_eq!(resp.error.as_ref().and_then(|e| e.status()), Some(503));
+    check(
+        "delete",
+        &server.received_requests().await.unwrap(),
+        "DELETE",
+    );
+
+    // UPSERT -> POST
+    let resp = c
+        .from("cities")
+        .upsert(supabase_client_core::row!(("id", 1), ("name", "x")))
+        .execute()
+        .await;
+    assert_eq!(resp.error.as_ref().and_then(|e| e.status()), Some(503));
+    check("upsert", &server.received_requests().await.unwrap(), "POST");
+
+    // RPC over POST (the default)
+    let resp = c.rpc("do_thing", json!({"a": 1})).unwrap().execute().await;
+    assert_eq!(resp.error.as_ref().and_then(|e| e.status()), Some(503));
+    check("rpc", &server.received_requests().await.unwrap(), "POST");
+}
+
+/// Collect every value of `name` the server received on its only request.
+async fn header_values(server: &MockServer, name: &str) -> Vec<String> {
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    reqs[0]
+        .headers
+        .get_all(name)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Mount a catch-all mock answering `method` with `body`.
+async fn mount_ok(server: &MockServer, verb: &str, body: serde_json::Value) {
+    Mock::given(method(verb))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(server)
+        .await;
+}
+
+/// supabase-js parity (`fetchWithAuth`): a global `Authorization` (third-
+/// party auth such as Clerk/Auth0/Firebase) reaches PostgREST as is and wins
+/// over both the API-key fallback and a signed-in user's access token. The
+/// `apikey` header is still the project API key, and no header is ever sent
+/// twice.
+#[tokio::test]
+async fn global_authorization_reaches_postgrest() {
+    let server = MockServer::start().await;
+    mount_ok(&server, "GET", json!([])).await;
+    let c = SupabaseClient::builder(server.uri(), "anon")
+        .header("Authorization", "Bearer third-party-jwt")
+        .build()
+        .unwrap();
+
+    let resp = c.from("cities").select("*").execute().await;
+    assert!(resp.is_ok(), "{:?}", resp.error);
+    assert_eq!(header_values(&server, "apikey").await, ["anon"]);
+    assert_eq!(
+        header_values(&server, "authorization").await,
+        ["Bearer third-party-jwt"]
+    );
+
+    // It also wins over a signed-in user's access token.
+    c.set_access_token("user-jwt");
+    for build in ["select", "csv", "geojson", "builder-token"] {
+        server.reset().await;
+        mount_ok(&server, "GET", json!([])).await;
+        let ok = match build {
+            "select" => c.from("cities").select("*").execute().await.is_ok(),
+            "csv" => c.from("cities").select("*").csv().execute().await.is_ok(),
+            "geojson" => c
+                .from("cities")
+                .select("*")
+                .geojson()
+                .execute()
+                .await
+                .is_ok(),
+            _ => c
+                .from("cities")
+                .access_token("builder-jwt")
+                .select("*")
+                .execute()
+                .await
+                .is_ok(),
+        };
+        assert!(ok, "{build}");
+        assert_eq!(header_values(&server, "apikey").await, ["anon"], "{build}");
+        assert_eq!(
+            header_values(&server, "authorization").await,
+            ["Bearer third-party-jwt"],
+            "{build}"
+        );
+    }
+
+    // RPC follows the same rule.
+    server.reset().await;
+    mount_ok(&server, "POST", json!(null)).await;
+    let resp = c.rpc("f", json!({})).unwrap().execute().await;
+    assert!(resp.is_ok(), "{:?}", resp.error);
+    assert_eq!(header_values(&server, "apikey").await, ["anon"]);
+    assert_eq!(
+        header_values(&server, "authorization").await,
+        ["Bearer third-party-jwt"]
+    );
+}
+
+/// supabase-js parity: `apikey` is set only when the global headers do not
+/// already carry one, so a global `apikey` is sent instead of the client's.
+#[tokio::test]
+async fn global_apikey_reaches_postgrest() {
+    let server = MockServer::start().await;
+    mount_ok(&server, "GET", json!([])).await;
+    let c = SupabaseClient::builder(server.uri(), "anon")
+        .header("apikey", "global-key")
+        .build()
+        .unwrap();
+
+    let resp = c.from("cities").select("*").execute().await;
+    assert!(resp.is_ok(), "{:?}", resp.error);
+    assert_eq!(header_values(&server, "apikey").await, ["global-key"]);
+    // The bearer fallback is still the client's API key.
+    assert_eq!(
+        header_values(&server, "authorization").await,
+        ["Bearer anon"]
+    );
+}
+
+/// Without a global `Authorization`, a signed-in user's access token is the
+/// bearer; `apikey` stays the API key.
+#[tokio::test]
+async fn user_token_is_the_bearer_without_a_global_authorization() {
+    let server = MockServer::start().await;
+    mount_ok(&server, "GET", json!([])).await;
+    let c = SupabaseClient::builder(server.uri(), "anon")
+        .header("x-unrelated", "1")
+        .build()
+        .unwrap();
+    c.set_access_token("user-jwt");
+
+    let resp = c.from("cities").select("*").execute().await;
+    assert!(resp.is_ok(), "{:?}", resp.error);
+    assert_eq!(header_values(&server, "apikey").await, ["anon"]);
+    assert_eq!(
+        header_values(&server, "authorization").await,
+        ["Bearer user-jwt"]
+    );
+
+    server.reset().await;
+    mount_ok(&server, "POST", json!(null)).await;
+    let resp = c.rpc("f", json!({})).unwrap().execute().await;
+    assert!(resp.is_ok(), "{:?}", resp.error);
+    assert_eq!(
+        header_values(&server, "authorization").await,
+        ["Bearer user-jwt"]
+    );
+}
+
+/// Without a global `Authorization` and without a session, the API key is
+/// the bearer (the `anon` / `service_role` role).
+#[tokio::test]
+async fn api_key_is_the_bearer_without_a_global_authorization_or_session() {
+    let server = MockServer::start().await;
+    mount_ok(&server, "GET", json!([])).await;
+    let c = SupabaseClient::builder(server.uri(), "anon")
+        .build()
+        .unwrap();
+
+    let resp = c.from("cities").select("*").execute().await;
+    assert!(resp.is_ok(), "{:?}", resp.error);
+    assert_eq!(header_values(&server, "apikey").await, ["anon"]);
+    assert_eq!(
+        header_values(&server, "authorization").await,
+        ["Bearer anon"]
+    );
+}
+
+/// PostgREST error responses that are not the usual JSON object still map
+/// to a `PostgRest` error carrying the HTTP status.
+#[tokio::test]
+async fn postgrest_error_bodies_map_to_structured_errors() {
+    let cases: &[(u16, &str, &str, Option<&str>)] = &[
+        // (status, body, expected message, expected code)
+        (
+            401,
+            r#"{"code":"PGRST301","message":"JWT expired"}"#,
+            "JWT expired",
+            Some("PGRST301"),
+        ),
+        (
+            403,
+            r#"{"code":"42501","message":"permission denied for table cities"}"#,
+            "permission denied for table cities",
+            Some("42501"),
+        ),
+        (401, "", "", None),
+        (403, "Forbidden", "Forbidden", None),
+        (
+            502,
+            "<html>Bad Gateway</html>",
+            "<html>Bad Gateway</html>",
+            None,
+        ),
+        (400, r#""just a string""#, "Unknown error", None),
+        (400, r#"{"message": 42, "code": 7}"#, "Unknown error", None),
+    ];
+    for &(status, body, message, code) in cases {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(body))
+            .mount(&server)
+            .await;
+        let err = client(&server, RetryConfig::disabled())
+            .from("cities")
+            .select("*")
+            .execute()
+            .await
+            .error
+            .expect("error");
+        assert_eq!(err.status(), Some(status), "{status} {body:?}: {err:?}");
+        assert_eq!(err.code(), code, "{status} {body:?}");
+        match &err {
+            supabase_client_core::SupabaseError::PostgRest { message: m, .. } => {
+                assert_eq!(m, message, "{status} {body:?}")
+            }
+            other => panic!("{status} {body:?}: expected PostgRest, got {other:?}"),
+        }
+        assert!(!err.is_timeout());
+    }
 }

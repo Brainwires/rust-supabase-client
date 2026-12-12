@@ -1,0 +1,5 @@
+error: expected string literal
+ --> tests/ui/fail/non_string_column_name.rs:5:21
+  |
+5 |     #[column(name = city_id)]
+  |                     ^^^^^^^

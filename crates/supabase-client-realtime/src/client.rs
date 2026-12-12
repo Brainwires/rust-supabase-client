@@ -49,7 +49,11 @@ impl ClientSender {
 
     /// Register a channel and send phx_join, waiting for acknowledgement.
     ///
-    /// The channel is only kept registered if the join succeeds.
+    /// A join that times out keeps the channel registered (`Errored`, status
+    /// `TimedOut`) and schedules a rejoin with backoff, like realtime-js'
+    /// `rejoinTimer`; `Ok(())` is returned so the caller gets the channel
+    /// handle. Every other failure (error reply, binding mismatch, lost
+    /// connection, send failure) unregisters the channel and is returned.
     pub(crate) async fn subscribe_channel(
         &self,
         channel: RealtimeChannel,
@@ -72,17 +76,35 @@ impl ClientSender {
                 .inner
                 .join_gen
                 .store(inner.conn_gen.load(Ordering::SeqCst), Ordering::SeqCst);
-            channels.insert(topic, channel.clone());
+            channels.insert(topic.clone(), channel.clone());
         }
         drop(inner);
 
-        let result = join_channel(&self.inner, &channel, timeout_dur).await;
-        if result.is_err() {
-            if let Some(inner) = self.inner.upgrade() {
-                inner.unregister(&channel);
+        match join_channel(&self.inner, &channel, timeout_dur).await {
+            Ok(()) => Ok(()),
+            Err(RealtimeError::SubscribeTimeout(_)) => {
+                let inner = self.upgrade()?;
+                if !inner.is_registered(&channel) {
+                    // Withdrawn (unsubscribed / removed) while the join was
+                    // in flight, like a late reply to a withdrawn join.
+                    return Err(RealtimeError::ChannelNotFound(topic));
+                }
+                // `Errored` by `fail_join`: retry with backoff. Any other
+                // state (closed by `disconnect()`) is left to the next
+                // `connect()`, which rejoins every registered channel.
+                if *channel.inner.state.read().await == ChannelState::Errored {
+                    warn!(topic = %topic, "Channel join timed out; retrying with backoff");
+                    schedule_rejoin(&inner, channel);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if let Some(inner) = self.inner.upgrade() {
+                    inner.unregister(&channel);
+                }
+                Err(e)
             }
         }
-        result
     }
 
     /// Remove a channel from the client's registry (if it is still the one
@@ -140,17 +162,19 @@ impl ClientSender {
         }
     }
 
-    /// Broadcast through the REST endpoint (`POST /realtime/v1/api/broadcast`)
-    /// for a channel that is not joined; realtime-js does the same.
+    /// Broadcast through the REST endpoint (`POST /realtime/v1/api/broadcast`):
+    /// the fallback for a channel that is not joined (realtime-js does the
+    /// same), [`RealtimeChannel::http_send`] and [`RealtimeClient::broadcast`].
+    /// Bounded by `config.send_timeout`, like a WebSocket write.
     pub(crate) async fn send_broadcast_http(
         &self,
         sub_topic: &str,
         event: &str,
         payload: Value,
         is_private: bool,
-        timeout_dur: Duration,
     ) -> Result<(), RealtimeError> {
         let inner = self.upgrade()?;
+        let timeout_dur = inner.config.send_timeout;
         let url = build_broadcast_http_url(&inner.config.url)?;
         let api_key = inner.config.api_key.clone();
         let token = inner
@@ -173,10 +197,7 @@ impl ClientSender {
             .send();
         drop(inner);
 
-        debug!(
-            topic = sub_topic,
-            event, "Sending broadcast over HTTP (channel not joined)"
-        );
+        debug!(topic = sub_topic, event, "Sending broadcast over HTTP");
         let response = platform::timeout(timeout_dur, request)
             .await
             .map_err(|_| RealtimeError::SendTimeout(timeout_dur))??;
@@ -393,6 +414,34 @@ async fn join_channel(
 
             *channel.inner.state.write().await = ChannelState::Joined;
             channel.inner.cancel_rejoin();
+
+            // A token change (`set_auth`, a refresh in the followed session)
+            // that landed while this join was in flight only updated the
+            // stored payload (the channel was not `Joined` yet) and may
+            // already be recorded as synced: the server-side channel still
+            // holds the token this join carried. Push the current one now.
+            if let Some(current) = inner.managed_access_token() {
+                if join_payload.access_token.as_deref() != Some(current.as_str()) {
+                    debug!(topic = %topic, "Access token changed during the join; pushing it");
+                    channel.inner.join_payload.write().await.access_token = Some(current.clone());
+                    let msg = protocol::build_access_token(
+                        &topic,
+                        &current,
+                        &join_ref,
+                        &inner.ref_counter,
+                    );
+                    if let Err(e) = send_message(&inner, msg).await {
+                        warn!(
+                            topic = %topic,
+                            error = %e,
+                            "Failed to push the access token after the join"
+                        );
+                        // Let the next heartbeat's sync retry it.
+                        *inner.synced_token() = None;
+                    }
+                }
+            }
+
             notify_status(channel, SubscriptionStatus::Subscribed, None).await;
             Ok(())
         }
@@ -931,25 +980,37 @@ impl RealtimeClient {
         }
     }
 
-    /// Remove a channel (unsubscribe and forget).
+    /// Remove a channel: [`RealtimeChannel::unsubscribe`] and forget it
+    /// (realtime-js `removeChannel`).
+    ///
+    /// Whatever its state (`Joined`, `Joining`, `Errored` and waiting for a
+    /// rejoin, ...), a pending rejoin is cancelled, `phx_leave` is sent when
+    /// the channel has a `join_ref` and the client is connected, the status
+    /// callback gets `Closed` and the channel is unregistered. A channel that
+    /// is already `Closed` or forgotten is removed without sending anything
+    /// or calling back. The channel is always removed; an error only means
+    /// the leave could not be sent (a lost connection is not an error).
     pub async fn remove_channel(&self, channel: &RealtimeChannel) -> Result<(), RealtimeError> {
-        // Send leave if joined
-        let state = *channel.inner.state.read().await;
-        if state == ChannelState::Joined || state == ChannelState::Joining {
-            let _ = channel.unsubscribe().await;
-        }
-        channel.inner.cancel_rejoin();
-        *channel.inner.state.write().await = ChannelState::Closed;
+        let result = channel.unsubscribe().await;
+        // `unsubscribe` forgets the channel through its own client handle;
+        // this keeps the guarantee for a channel of a client whose handle
+        // is gone.
         self.inner.unregister(channel);
-        Ok(())
+        result
     }
 
-    /// Remove all channels.
+    /// Remove all channels (see [`remove_channel`](Self::remove_channel)).
+    ///
+    /// Every channel is removed even if one leave fails to send; the first
+    /// such error is returned.
     pub async fn remove_all_channels(&self) -> Result<(), RealtimeError> {
+        let mut first_err = None;
         for ch in self.inner.channel_list() {
-            self.remove_channel(&ch).await?;
+            if let Err(e) = self.remove_channel(&ch).await {
+                first_err.get_or_insert(e);
+            }
         }
-        Ok(())
+        first_err.map_or(Ok(()), Err)
     }
 
     /// Get a list of all registered channels.
@@ -977,6 +1038,33 @@ impl RealtimeClient {
             *self.inner.synced_token() = Some(token.to_string());
         }
         result
+    }
+
+    /// Send one broadcast message over HTTP (`POST /realtime/v1/api/broadcast`)
+    /// without creating or joining a channel.
+    ///
+    /// `topic` is the channel name as passed to [`channel`](Self::channel),
+    /// without the `realtime:` prefix; the message is public
+    /// (`private: false`). Use [`RealtimeChannel::http_send`] on a channel
+    /// built with [`private`](ChannelBuilder::private) for private topics.
+    /// The request carries the `apikey` header and `Authorization: Bearer
+    /// <token>` with the current access token (from
+    /// [`set_auth`](Self::set_auth) or the followed session) or else the API
+    /// key. No WebSocket connection is needed. It fails after
+    /// [`RealtimeConfig::send_timeout`] with [`RealtimeError::SendTimeout`],
+    /// and with [`RealtimeError::ServerError`] when the server answers with
+    /// a non-success status.
+    pub async fn broadcast(
+        &self,
+        topic: &str,
+        event: &str,
+        payload: Value,
+    ) -> Result<(), RealtimeError> {
+        ClientSender {
+            inner: Arc::downgrade(&self.inner),
+        }
+        .send_broadcast_http(topic, event, payload, false)
+        .await
     }
 
     /// Check if the client is currently connected.
@@ -2085,5 +2173,158 @@ mod tests {
         assert_eq!(config.delay_for(0), Duration::from_secs(1));
         assert_eq!(config.delay_for(3), Duration::from_secs(10));
         assert_eq!(config.delay_for(99), config.fallback);
+    }
+}
+
+/// The reader's decode-and-dispatch path (`handle_message`) never panics,
+/// whatever the server sends.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod reader_fuzz {
+    use std::sync::atomic::{AtomicU32, AtomicU64};
+
+    use proptest::prelude::*;
+    use tokio::sync::RwLock;
+
+    use super::*;
+    use crate::callback::CallbackRegistry;
+    use crate::channel::ChannelInner;
+    use crate::protocol::tests::arb_json;
+    use crate::types::{JoinConfig, JoinPayload, PresenceConfig, PresenceState};
+
+    /// A client with one joined channel `realtime:room` that has every kind
+    /// of binding and a postgres_changes id map ({1 → 0}).
+    fn client_with_channel() -> RealtimeClient {
+        let client = RealtimeClient::new("http://localhost:54321", "key").unwrap();
+        let bindings = vec![
+            Binding::PostgresChanges {
+                filter_index: 0,
+                event: PostgresChangesEvent::All,
+                callback: Arc::new(|_| {}),
+            },
+            Binding::Broadcast {
+                event: "*".into(),
+                callback: Arc::new(|_| {}),
+            },
+            Binding::PresenceSync(Arc::new(|_| {})),
+            Binding::PresenceJoin(Arc::new(|_, _| {})),
+            Binding::PresenceLeave(Arc::new(|_, _| {})),
+            Binding::System(Arc::new(|_| {})),
+        ];
+        let mut registry = CallbackRegistry::new();
+        registry.bindings = Arc::new(RwLock::new(bindings));
+        let channel = RealtimeChannel {
+            inner: Arc::new(ChannelInner {
+                name: "room".into(),
+                topic: "realtime:room".into(),
+                state: RwLock::new(ChannelState::Joined),
+                join_ref: RwLock::new(Some("1".into())),
+                join_payload: RwLock::new(JoinPayload {
+                    config: JoinConfig {
+                        broadcast: BroadcastConfig::default(),
+                        presence: PresenceConfig::default(),
+                        postgres_changes: vec![PostgresChangesFilter::new("public", "a")],
+                        private: false,
+                    },
+                    access_token: None,
+                }),
+                registry,
+                presence_state: RwLock::new(PresenceState::new()),
+                presence_join_ref: RwLock::new(Some("1".into())),
+                pending_presence_diffs: RwLock::new(Vec::new()),
+                pg_change_id_map: RwLock::new(HashMap::from([(1, 0)])),
+                join_gen: AtomicU64::new(0),
+                rejoin_gen: AtomicU64::new(0),
+                rejoin_attempt: AtomicU32::new(0),
+                timeout: Duration::from_secs(1),
+                client_sender: ClientSender {
+                    inner: Arc::downgrade(&client.inner),
+                },
+            }),
+        };
+        client
+            .inner
+            .channels_mut()
+            .insert("realtime:room".into(), channel);
+        client
+    }
+
+    fn feed(texts: &[String]) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let client = client_with_channel();
+            for text in texts {
+                handle_message(&client.inner, text).await;
+            }
+        });
+    }
+
+    /// Payloads shaped like the ones the handlers look into, with arbitrary
+    /// values in every slot, next to fully arbitrary JSON.
+    fn arb_payload() -> impl Strategy<Value = Value> {
+        prop_oneof![
+            arb_json(),
+            (arb_json(), arb_json(), arb_json(), arb_json()).prop_map(|(a, b, c, d)| json!({
+                "joins": a, "leaves": b, "ids": c, "data": d,
+                "status": "ok", "response": {"postgres_changes": []},
+            })),
+            (arb_json(), arb_json()).prop_map(|(a, b)| json!({
+                "joins": {"u": {"metas": [a]}}, "leaves": {"u": {"metas": [b]}},
+            })),
+            (arb_json(), arb_json()).prop_map(|(ids, record)| json!({
+                "ids": ids,
+                "data": {"schema": "public", "table": "a", "type": "INSERT", "record": record},
+            })),
+            arb_json().prop_map(|p| json!({"type": "broadcast", "event": "e", "payload": p})),
+            arb_json().prop_map(|r| json!({"status": "error", "message": r, "reason": r})),
+        ]
+    }
+
+    fn arb_frame() -> impl Strategy<Value = String> {
+        let event = prop_oneof![
+            Just("phx_reply".to_string()),
+            Just("postgres_changes".to_string()),
+            Just("broadcast".to_string()),
+            Just("presence_state".to_string()),
+            Just("presence_diff".to_string()),
+            Just("phx_close".to_string()),
+            Just("phx_error".to_string()),
+            Just("system".to_string()),
+            any::<String>(),
+        ];
+        let topic = prop_oneof![
+            3 => Just(Value::from("realtime:room")),
+            1 => Just(Value::from("phoenix")),
+            1 => arb_json(),
+        ];
+        let reference = prop_oneof![
+            Just(Value::Null),
+            Just(Value::from("1")),
+            any::<String>().prop_map(Value::from),
+            arb_json(),
+        ];
+        (event, topic, arb_payload(), reference.clone(), reference).prop_map(
+            |(event, topic, payload, msg_ref, join_ref)| {
+                json!({
+                    "event": event, "topic": topic, "payload": payload,
+                    "ref": msg_ref, "join_ref": join_ref,
+                })
+                .to_string()
+            },
+        )
+    }
+
+    proptest! {
+        #[test]
+        fn reader_never_panics_on_arbitrary_text(texts in prop::collection::vec(any::<String>(), 1..4)) {
+            feed(&texts);
+        }
+
+        #[test]
+        fn reader_never_panics_on_arbitrary_frames(frames in prop::collection::vec(arb_frame(), 1..6)) {
+            feed(&frames);
+        }
     }
 }

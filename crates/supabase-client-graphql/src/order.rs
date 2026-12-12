@@ -5,9 +5,13 @@ use serde_json::{json, Value};
 /// Maps to pg_graphql's `OrderByDirection` enum which includes null ordering.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OrderByDirection {
+    /// Ascending, nulls first.
     AscNullsFirst,
+    /// Ascending, nulls last.
     AscNullsLast,
+    /// Descending, nulls first.
     DescNullsFirst,
+    /// Descending, nulls last.
     DescNullsLast,
 }
 
@@ -26,7 +30,9 @@ impl OrderByDirection {
 /// An order-by clause entry.
 #[derive(Debug, Clone)]
 pub struct OrderByEntry {
+    /// Column to order by.
     pub column: String,
+    /// Sort direction.
     pub direction: OrderByDirection,
 }
 

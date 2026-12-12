@@ -103,14 +103,9 @@ jobs:
         run: cargo test --workspace --all-features --locked --lib
 
       - name: Offline integration tests
-        # wiremock / in-process servers only, no Supabase stack.
-        run: >-
-          cargo test --workspace --all-features --locked
-          --test session_token
-          --test security_regressions
-          --test wiremock_tests
-          --test protocol_regressions
-          --test derive_table
+        # wiremock / in-process servers and trybuild only, no Supabase
+        # stack. The test list is OFFLINE_TESTS in the Makefile.
+        run: make test-offline-integration
 
       - name: Doctests
         run: cargo test --workspace --all-features --locked --doc
@@ -356,15 +351,18 @@ jobs:
         with:
           tool: cargo-llvm-cov
       # Offline tests only (unit + wiremock); the live suites need the
-      # Supabase stack and run in `live_integration`.
+      # Supabase stack and run in `live_integration`. Fails below 90% line
+      # coverage (COV_FAIL_UNDER_LINES in the Makefile); the reports are
+      # still uploaded, and the Codecov upload stays informational.
       - run: make coverage-ci
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
         with:
           name: coverage-lcov
           path: coverage/lcov.info
           if-no-files-found: error
       - name: Upload to Codecov
-        if: ${{ env.CODECOV_TOKEN != '' }}
+        if: ${{ !cancelled() && env.CODECOV_TOKEN != '' }}
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           files: coverage/lcov.info

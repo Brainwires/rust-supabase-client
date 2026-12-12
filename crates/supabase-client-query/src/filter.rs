@@ -922,6 +922,7 @@ pub struct FilterCollector<'a> {
 }
 
 impl<'a> FilterCollector<'a> {
+    /// Create a collector that records its filters and bound values in `params`.
     pub fn new(params: &'a mut ParamStore) -> Self {
         Self {
             filters: Vec::new(),
@@ -929,6 +930,7 @@ impl<'a> FilterCollector<'a> {
         }
     }
 
+    /// Match rows where `column` is equal to `value` (`eq`).
     pub fn eq(mut self, column: &str, value: impl IntoSqlParam) -> Self {
         if let Err(e) = validate_column_name(column) {
             self.filters.push(FilterCondition::Invalid(format!(
@@ -945,6 +947,7 @@ impl<'a> FilterCollector<'a> {
         self
     }
 
+    /// Match rows where `column` is not equal to `value` (`neq`).
     pub fn neq(mut self, column: &str, value: impl IntoSqlParam) -> Self {
         if let Err(e) = validate_column_name(column) {
             self.filters.push(FilterCondition::Invalid(format!(
@@ -961,6 +964,7 @@ impl<'a> FilterCollector<'a> {
         self
     }
 
+    /// Match rows where `column` is greater than `value` (`gt`).
     pub fn gt(mut self, column: &str, value: impl IntoSqlParam) -> Self {
         if let Err(e) = validate_column_name(column) {
             self.filters.push(FilterCondition::Invalid(format!(
@@ -977,6 +981,7 @@ impl<'a> FilterCollector<'a> {
         self
     }
 
+    /// Match rows where `column` is greater than or equal to `value` (`gte`).
     pub fn gte(mut self, column: &str, value: impl IntoSqlParam) -> Self {
         if let Err(e) = validate_column_name(column) {
             self.filters.push(FilterCondition::Invalid(format!(
@@ -993,6 +998,7 @@ impl<'a> FilterCollector<'a> {
         self
     }
 
+    /// Match rows where `column` is less than `value` (`lt`).
     pub fn lt(mut self, column: &str, value: impl IntoSqlParam) -> Self {
         if let Err(e) = validate_column_name(column) {
             self.filters.push(FilterCondition::Invalid(format!(
@@ -1009,6 +1015,7 @@ impl<'a> FilterCollector<'a> {
         self
     }
 
+    /// Match rows where `column` is less than or equal to `value` (`lte`).
     pub fn lte(mut self, column: &str, value: impl IntoSqlParam) -> Self {
         if let Err(e) = validate_column_name(column) {
             self.filters.push(FilterCondition::Invalid(format!(
@@ -1025,6 +1032,7 @@ impl<'a> FilterCollector<'a> {
         self
     }
 
+    /// Match rows where `column` matches the case-sensitive `LIKE` `pattern` (`like`).
     pub fn like(mut self, column: &str, pattern: impl IntoSqlParam) -> Self {
         if let Err(e) = validate_column_name(column) {
             self.filters.push(FilterCondition::Invalid(format!(
@@ -1041,6 +1049,7 @@ impl<'a> FilterCollector<'a> {
         self
     }
 
+    /// Match rows where `column` matches the case-insensitive `ILIKE` `pattern` (`ilike`).
     pub fn ilike(mut self, column: &str, pattern: impl IntoSqlParam) -> Self {
         if let Err(e) = validate_column_name(column) {
             self.filters.push(FilterCondition::Invalid(format!(
@@ -1057,6 +1066,7 @@ impl<'a> FilterCollector<'a> {
         self
     }
 
+    /// Match rows where `column` IS the given [`IsValue`] (`is`): `NULL`, `TRUE` or `FALSE`.
     pub fn is(mut self, column: &str, value: IsValue) -> Self {
         if let Err(e) = validate_column_name(column) {
             self.filters.push(FilterCondition::Invalid(format!(
@@ -1071,10 +1081,12 @@ impl<'a> FilterCollector<'a> {
         self
     }
 
+    /// Consume the collector, returning the recorded conditions (combined with AND by the caller).
     pub fn into_conditions(self) -> Vec<FilterCondition> {
         self.filters
     }
 
+    /// Consume the collector, returning one condition: the only one recorded, an `AND` of several, or `None` when empty.
     pub fn into_single_condition(self) -> Option<FilterCondition> {
         let mut filters = self.filters;
         if filters.len() == 1 {

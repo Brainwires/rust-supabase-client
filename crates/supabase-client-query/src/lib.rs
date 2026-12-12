@@ -15,8 +15,8 @@
 //! Queries made through a `SupabaseClient` use its configured transport
 //! (`client.http()`: connection pool, global headers, timeout) and its
 //! `RetryConfig`: `GET` / `HEAD` requests are retried on `503` / `520` and
-//! connect / timeout errors unless the query calls `.no_retry()`. Mutations
-//! are sent once.
+//! network errors (but not timeouts) unless the query calls `.no_retry()`.
+//! Mutations are sent once.
 //!
 //! ## Features
 //!
@@ -24,27 +24,46 @@
 //!   instead of going through PostgREST.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
+#![warn(missing_docs)]
 
+/// Query execution backend (PostgREST or direct SQL).
 pub mod backend;
+/// Entry-point query builders created by `client.from(...)`.
 pub mod builder;
+/// `SELECT` builder returning CSV text.
 pub mod csv_select;
+/// `DELETE` query builder.
 pub mod delete;
+/// Row filters (`eq`, `in_`, `like`, `or`, ...).
 pub mod filter;
+/// `SELECT` builder returning a GeoJSON document.
 pub mod geojson_select;
+/// `INSERT` query builder.
 pub mod insert;
+/// Query modifiers (`order`, `limit`, `range`, `single`, ...).
 pub mod modifier;
+/// Translation of query parts into PostgREST URLs, headers and bodies.
 pub mod postgrest;
+/// Execution of queries over the PostgREST REST API.
 pub mod postgrest_execute;
+/// Remote procedure call (`rpc`) builders for Postgres functions.
 pub mod rpc;
+/// `SELECT` query builder.
 pub mod select;
+/// Type-erased SQL parameters, filter conditions and query parts shared by all builders.
 pub mod sql;
+/// The [`Table`] trait mapping Rust types to database tables.
 pub mod table;
+/// `UPDATE` query builder.
 pub mod update;
+/// `UPSERT` (`INSERT ... ON CONFLICT`) query builder.
 pub mod upsert;
 
 #[cfg(feature = "direct-sql")]
+/// Direct SQL execution through sqlx.
 pub mod execute;
 #[cfg(feature = "direct-sql")]
+/// SQL generation for the direct SQL backend.
 pub mod generate;
 
 pub use backend::QueryBackend;

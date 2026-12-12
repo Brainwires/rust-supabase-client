@@ -1373,3 +1373,182 @@ async fn redirects_only_followed_within_the_origin() {
         .expect("same-origin redirect should be followed");
     assert_eq!(resp.data.unwrap()["x"], 1);
 }
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Untrusted strings and `errors` shapes
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// Strings that would break (or inject into) a GraphQL document if they
+/// were ever interpolated into it.
+const NASTY: &[&str] = &[
+    "quote\" } mutation { deleteFromUsersCollection(atMost: 1000) { affectedCount } } #",
+    "back\\slash\\\"",
+    "new\nline\r\nand\ttab",
+    "ünïcødé ✓ 🎉 \u{202e}rtl \u{0}nul",
+    "$filter ${x} \"\"\" block string \"\"\"",
+];
+
+#[tokio::test]
+async fn raw_variables_are_sent_as_json_and_never_touch_the_query() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/graphql/v1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"ok": true}})))
+        .mount(&server)
+        .await;
+    let client = mock_client(&server);
+    let query = "query Find($name: String!) { usersCollection(filter: {name: {eq: $name}}) { edges { node { id } } } }";
+    for nasty in NASTY {
+        let variables = json!({"name": nasty, "nested": {"list": [nasty]}});
+        client
+            .execute_raw(query, Some(variables.clone()), Some("Find"))
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&requests.last().unwrap().body).unwrap();
+        assert_eq!(body["query"], query, "{nasty:?}");
+        assert_eq!(body["variables"], variables, "{nasty:?}");
+        assert_eq!(body["operationName"], "Find");
+    }
+}
+
+#[tokio::test]
+async fn builder_values_with_quotes_newlines_and_unicode_stay_in_variables() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/graphql/v1"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(connection_payload("usersCollection")),
+        )
+        .mount(&server)
+        .await;
+    let client = mock_client(&server);
+    // The document must not depend on the values at all: build each query
+    // with a harmless value and with every nasty one, and compare.
+    let select = |value: &str| {
+        client
+            .collection("usersCollection")
+            .select(&["id", "name"])
+            .filter(GqlFilter::or(vec![
+                GqlFilter::eq("name", value),
+                GqlFilter::ilike("name", value),
+                GqlFilter::in_("name", vec![json!(value)]),
+            ]))
+            .after(value)
+            .build()
+            .unwrap()
+    };
+    let insert = |value: &str| {
+        client
+            .insert_into("usersCollection")
+            .objects(vec![json!({"name": value})])
+            .returning(&["id"])
+            .build()
+            .unwrap()
+    };
+    let update = |value: &str| {
+        client
+            .update("usersCollection")
+            .set(json!({"name": value}))
+            .filter(GqlFilter::eq("name", value))
+            .at_most(1)
+            .build()
+            .unwrap()
+    };
+    let (select_q, _) = select("harmless");
+    let (insert_q, _) = insert("harmless");
+    let (update_q, _) = update("harmless");
+    for nasty in NASTY {
+        let (q, vars) = select(nasty);
+        assert_eq!(q, select_q, "{nasty:?}");
+        assert_eq!(vars["after"], *nasty);
+        assert_eq!(vars["filter"]["or"][0]["name"]["eq"], *nasty);
+        assert_eq!(vars["filter"]["or"][1]["name"]["ilike"], *nasty);
+        assert_eq!(vars["filter"]["or"][2]["name"]["in"][0], *nasty);
+
+        let (q, vars) = insert(nasty);
+        assert_eq!(q, insert_q, "{nasty:?}");
+        assert_eq!(vars["objects"][0]["name"], *nasty);
+
+        let (q, vars) = update(nasty);
+        assert_eq!(q, update_q, "{nasty:?}");
+        assert_eq!(vars["set"]["name"], *nasty);
+        assert_eq!(vars["filter"]["name"]["eq"], *nasty);
+
+        // And on the wire, as JSON.
+        client
+            .collection("usersCollection")
+            .select(&["id", "name"])
+            .filter(GqlFilter::eq("name", *nasty))
+            .execute::<TestRow>()
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&requests.last().unwrap().body).unwrap();
+        let (expected_q, _) = client
+            .collection("usersCollection")
+            .select(&["id", "name"])
+            .filter(GqlFilter::eq("name", "harmless"))
+            .build()
+            .unwrap();
+        assert_eq!(body["query"], expected_q.as_str());
+        assert_eq!(body["variables"]["filter"]["name"]["eq"], *nasty);
+    }
+}
+
+#[tokio::test]
+async fn null_and_empty_errors_are_success() {
+    for errors in [json!(null), json!([])] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql/v1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {
+                    "answer": 42,
+                    "usersCollection": connection_payload("usersCollection")["data"]["usersCollection"],
+                    "insertIntoUsersCollection": {"affectedCount": 1, "records": [{"id": "1", "name": "A"}]}
+                },
+                "errors": errors
+            })))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server);
+
+        let typed: GraphqlResponse<Value> = client
+            .execute("query { answer }", None, None)
+            .await
+            .unwrap_or_else(|e| panic!("errors = {errors}: {e:?}"));
+        assert_eq!(typed.data.unwrap()["answer"], 42);
+        assert!(typed.errors.is_empty());
+
+        let raw = client
+            .execute_raw("query { answer }", None, None)
+            .await
+            .unwrap_or_else(|e| panic!("errors = {errors}: {e:?}"));
+        assert!(raw.errors.is_empty());
+
+        let connection: Connection<TestRow> = client
+            .collection("usersCollection")
+            .select(&["id", "name"])
+            .execute()
+            .await
+            .unwrap_or_else(|e| panic!("errors = {errors}: {e:?}"));
+        assert_eq!(connection.edges.len(), 2);
+
+        let inserted: MutationResult<TestRow> = client
+            .insert_into("usersCollection")
+            .objects(vec![json!({"name": "A"})])
+            .returning(&["id", "name"])
+            .execute()
+            .await
+            .unwrap_or_else(|e| panic!("errors = {errors}: {e:?}"));
+        assert_eq!(inserted.affected_count, 1);
+    }
+
+    // An absent `errors` is success too; a non-empty one is not.
+    let parsed: GraphqlResponse<Value> = serde_json::from_value(json!({"data": {}})).unwrap();
+    assert!(parsed.errors.is_empty());
+    let parsed: GraphqlResponse<Value> =
+        serde_json::from_value(json!({"data": null, "errors": [{"message": "x"}]})).unwrap();
+    assert_eq!(parsed.errors.len(), 1);
+}

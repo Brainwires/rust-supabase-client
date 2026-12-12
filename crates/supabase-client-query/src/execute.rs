@@ -248,6 +248,67 @@ mod tests {
     }
 
     #[test]
+    fn test_build_response_single_maybe_single_and_count_rules() {
+        let parts = |f: fn(&mut SqlParts)| {
+            let mut p = SqlParts::new(SqlOperation::Select, "public", "t");
+            f(&mut p);
+            p
+        };
+        // Plain: rows passed through, 200, no count.
+        let r = build_response(vec![1, 2], &parts(|_| {}));
+        assert_eq!(r.data, vec![1, 2]);
+        assert!(r.error.is_none() && r.count.is_none());
+        assert_eq!(r.status, StatusCode::Ok);
+
+        // single(): exactly one row.
+        let single = parts(|p| p.single = true);
+        assert!(matches!(
+            build_response(Vec::<i32>::new(), &single).error,
+            Some(SupabaseError::NoRows)
+        ));
+        assert_eq!(build_response(vec![7], &single).data, vec![7]);
+        assert!(matches!(
+            build_response(vec![1, 2, 3], &single).error,
+            Some(SupabaseError::MultipleRows(3))
+        ));
+
+        // maybe_single(): zero or one row.
+        let maybe = parts(|p| p.maybe_single = true);
+        let r = build_response(Vec::<i32>::new(), &maybe);
+        assert!(r.error.is_none() && r.data.is_empty());
+        assert_eq!(build_response(vec![7], &maybe).data, vec![7]);
+        assert!(matches!(
+            build_response(vec![1, 2], &maybe).error,
+            Some(SupabaseError::MultipleRows(2))
+        ));
+
+        // count=exact counts the returned rows; other options do not.
+        let exact = parts(|p| p.count = CountOption::Exact);
+        assert_eq!(build_response(vec![1, 2, 3], &exact).count, Some(3));
+        assert_eq!(build_response(Vec::<i32>::new(), &exact).count, Some(0));
+        for opt in [
+            CountOption::Planned,
+            CountOption::Estimated,
+            CountOption::None,
+        ] {
+            let mut p = SqlParts::new(SqlOperation::Select, "public", "t");
+            p.count = opt;
+            assert_eq!(build_response(vec![1], &p).count, None, "{opt:?}");
+        }
+
+        // Insert / upsert report 201; update / delete 200.
+        for (op, status) in [
+            (SqlOperation::Insert, StatusCode::Created),
+            (SqlOperation::Upsert, StatusCode::Created),
+            (SqlOperation::Update, StatusCode::Ok),
+            (SqlOperation::Delete, StatusCode::Ok),
+        ] {
+            let p = SqlParts::new(op, "public", "t");
+            assert_eq!(build_response(vec![1], &p).status, status, "{op:?}");
+        }
+    }
+
+    #[test]
     fn test_take_window_count_no_rows() {
         let mut parts = SqlParts::new(SqlOperation::Select, "public", "t");
         parts.count = CountOption::Exact;

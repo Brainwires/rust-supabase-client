@@ -1,7 +1,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, AUTHORIZATION};
 use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -45,6 +45,9 @@ pub struct StorageClient {
     auth_override: AccessToken,
     /// Session token shared with a `SupabaseClient`, if wired up.
     session_token: Option<AccessToken>,
+    /// The shared transport carries a global `Authorization` header, which
+    /// then wins over the session token (supabase-js parity).
+    global_authorization: bool,
     max_download_bytes: Option<u64>,
     timeout: Option<Duration>,
 }
@@ -97,19 +100,40 @@ impl StorageClient {
         }
         supabase_client_core::keys::warn_if_privileged_on_wasm(api_key, "storage");
 
+        // supabase-js parity (`fetchWithAuth`): a global `apikey` or
+        // `Authorization` header of the shared transport is sent instead of
+        // the API-key defaults (and a global `Authorization` also wins over
+        // the session token, see `request`).
+        let (global_apikey, global_authorization) = http.as_ref().map_or((false, false), |h| {
+            let globals = h.default_headers();
+            (
+                globals.contains_key("apikey"),
+                globals.contains_key(AUTHORIZATION),
+            )
+        });
         let mut default_headers = HeaderMap::new();
-        default_headers.insert(
-            "apikey",
-            sensitive_header(api_key).map_err(|e| {
-                StorageError::InvalidConfig(format!("Invalid API key header: {}", e))
-            })?,
-        );
-        default_headers.insert(
-            AUTHORIZATION,
-            bearer_header(api_key)
-                .map_err(|e| StorageError::InvalidConfig(format!("Invalid auth header: {}", e)))?,
-        );
-        default_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if !global_apikey {
+            default_headers.insert(
+                "apikey",
+                sensitive_header(api_key).map_err(|e| {
+                    StorageError::InvalidConfig(format!("Invalid API key header: {}", e))
+                })?,
+            );
+        }
+        if !global_authorization {
+            default_headers.insert(
+                AUTHORIZATION,
+                bearer_header(api_key).map_err(|e| {
+                    StorageError::InvalidConfig(format!("Invalid auth header: {}", e))
+                })?,
+            );
+        }
+        // No default `Content-Type`: a default fills every request that does
+        // not set one, and storage-api rejects an empty-body request that
+        // claims `application/json` (the TUS create `POST /upload/resumable`
+        // got 400). JSON bodies get theirs from `.json()`, uploads set the
+        // file's type, TUS PATCH sets `application/offset+octet-stream`
+        // (storage-js parity: content type only with a body).
 
         // Standalone: the crate family's defaults (same-origin redirects only,
         // so the `apikey` header is never sent to another origin, and a
@@ -126,6 +150,7 @@ impl StorageClient {
             api_key: api_key.to_string(),
             auth_override: AccessToken::new(),
             session_token: None,
+            global_authorization,
             max_download_bytes: None,
             timeout: None,
         })
@@ -134,7 +159,9 @@ impl StorageClient {
     /// Follow a shared session token (see `SupabaseClient::access_token_handle`).
     ///
     /// While the slot holds a user JWT, requests use it as the bearer token
-    /// (unless [`set_auth`](Self::set_auth) overrides it).
+    /// (unless [`set_auth`](Self::set_auth) overrides it, or the shared
+    /// transport carries a global `Authorization` header, which wins as in
+    /// supabase-js).
     pub fn with_session_token(mut self, token: AccessToken) -> Self {
         self.session_token = Some(token);
         self
@@ -272,6 +299,105 @@ impl StorageClient {
         self.handle_empty_response(resp).await
     }
 
+    // ─── Bucket Lifecycle ────────────────────────────────────────
+
+    /// Get the lifecycle policy stored on a bucket.
+    ///
+    /// Mirrors `supabase.storage.getBucketLifecycle(id)`
+    /// (`GET /bucket/<id>/lifecycle`).
+    ///
+    /// When the bucket has no policy the server answers with the error code
+    /// `NoSuchLifecycleConfiguration`; detect it with
+    /// [`StorageError::code`]:
+    ///
+    /// ```no_run
+    /// # async fn run(storage: supabase_client_storage::StorageClient)
+    /// # -> Result<(), supabase_client_storage::StorageError> {
+    /// match storage.get_bucket_lifecycle("avatars").await {
+    ///     Ok(config) => println!("{} rule(s)", config.rules.len()),
+    ///     Err(e) if e.code() == Some("NoSuchLifecycleConfiguration") => println!("no policy"),
+    ///     Err(e) => return Err(e),
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Lifecycle rules only expire noncurrent versions, so they need
+    /// versioning on the bucket. Standard buckets only; the server returns
+    /// `FeatureNotEnabled` when lifecycle is off for the project.
+    #[tracing::instrument(name = "storage.get_bucket_lifecycle", skip_all, fields(bucket = %id))]
+    pub async fn get_bucket_lifecycle(
+        &self,
+        id: &str,
+    ) -> Result<BucketLifecycleConfiguration, StorageError> {
+        let url = self.endpoint(&["bucket", bucket_segment(id)?, "lifecycle"]);
+        let resp = self.request(Method::GET, url).send().await?;
+        self.handle_response(resp).await
+    }
+
+    /// Replace the lifecycle policy on a bucket and return the stored policy.
+    ///
+    /// Mirrors `supabase.storage.updateBucketLifecycle(id, configuration)`
+    /// (`PUT /bucket/<id>/lifecycle`). `config` is the whole policy: anything
+    /// stored before is overwritten. Use
+    /// [`delete_bucket_lifecycle`](Self::delete_bucket_lifecycle) to remove it.
+    ///
+    /// The server validates the policy (it is not checked client-side): 1 to
+    /// 1000 rules, unique rule ids, `filter` must be `{}`, each rule needs a
+    /// [`NoncurrentVersionExpiration`] with `newer_noncurrent_versions` in
+    /// 1..=100. Invalid policies fail with the `InvalidParameter` code.
+    /// Rules only expire noncurrent versions, so the bucket needs versioning.
+    /// Standard buckets only; `FeatureNotEnabled` when lifecycle is off for
+    /// the project.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use supabase_client_storage::{
+    ///     BucketLifecycleConfiguration, LifecycleRule, LifecycleRuleStatus,
+    ///     NoncurrentVersionExpiration, StorageClient,
+    /// };
+    ///
+    /// # async fn run(storage: StorageClient) -> Result<(), supabase_client_storage::StorageError> {
+    /// let config = BucketLifecycleConfiguration::new().rule(
+    ///     LifecycleRule::new(LifecycleRuleStatus::Enabled)
+    ///         .id("expire-history")
+    ///         .noncurrent_version_expiration(
+    ///             NoncurrentVersionExpiration::new(30).newer_noncurrent_versions(2),
+    ///         ),
+    /// );
+    /// let stored = storage.update_bucket_lifecycle("avatars", config).await?;
+    /// println!("stored rule id: {:?}", stored.rules[0].id);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[tracing::instrument(name = "storage.update_bucket_lifecycle", skip_all, fields(bucket = %id))]
+    pub async fn update_bucket_lifecycle(
+        &self,
+        id: &str,
+        config: BucketLifecycleConfiguration,
+    ) -> Result<BucketLifecycleConfiguration, StorageError> {
+        let url = self.endpoint(&["bucket", bucket_segment(id)?, "lifecycle"]);
+        let resp = self.request(Method::PUT, url).json(&config).send().await?;
+        self.handle_response(resp).await
+    }
+
+    /// Remove the lifecycle policy from a bucket.
+    ///
+    /// Mirrors `supabase.storage.deleteBucketLifecycle(id)`
+    /// (`DELETE /bucket/<id>/lifecycle`). Succeeds when no policy is stored.
+    /// Standard buckets only; `FeatureNotEnabled` when lifecycle is off for
+    /// the project.
+    #[tracing::instrument(name = "storage.delete_bucket_lifecycle", skip_all, fields(bucket = %id))]
+    pub async fn delete_bucket_lifecycle(&self, id: &str) -> Result<(), StorageError> {
+        let url = self.endpoint(&["bucket", bucket_segment(id)?, "lifecycle"]);
+        let resp = self
+            .request(Method::DELETE, url)
+            .json(&json!({}))
+            .send()
+            .await?;
+        self.handle_empty_response(resp).await
+    }
+
     // ─── File API Factory ────────────────────────────────────────
 
     /// Create a file operations API scoped to a bucket.
@@ -289,6 +415,11 @@ impl StorageClient {
     /// Segments must already be validated: `PathSegmentsMut::push` silently
     /// drops `.` and `..`, and callers reject those up front so a request can
     /// never be redirected to a different endpoint.
+    ///
+    /// `Url` deletes ASCII tab, LF and CR from its input *after* `push` has
+    /// checked for `.`/`..`, so `".\t."` would become a `..` segment and
+    /// climb out of the prefix. They are removed here first, so the dot
+    /// check sees the final text.
     pub(crate) fn endpoint(&self, segments: &[&str]) -> Url {
         let mut url = self.base_url.clone();
         {
@@ -297,7 +428,11 @@ impl StorageClient {
                 .expect("base_url is checked to be a base in new()");
             path.pop_if_empty();
             for seg in segments {
-                path.push(seg);
+                if seg.contains(['\t', '\n', '\r']) {
+                    path.push(&seg.replace(['\t', '\n', '\r'], ""));
+                } else {
+                    path.push(seg);
+                }
             }
         }
         url
@@ -306,10 +441,15 @@ impl StorageClient {
     /// Start a request with the right `Authorization` header.
     pub(crate) fn request(&self, method: Method, url: Url) -> RequestBuilder {
         let mut req = self.http.request(method, url);
-        let token = self
-            .auth_override
-            .get()
-            .or_else(|| self.session_token.as_ref().and_then(|t| t.get()));
+        // `set_auth` wins; the session token is used unless a global
+        // `Authorization` header is set (supabase-js parity).
+        let token = self.auth_override.get().or_else(|| {
+            if self.global_authorization {
+                None
+            } else {
+                self.session_token.as_ref().and_then(|t| t.get())
+            }
+        });
         if let Some(token) = token {
             if let Ok(v) = bearer_header(&token) {
                 req = req.header(AUTHORIZATION, v);
@@ -559,7 +699,7 @@ mod tests {
 
     // ─── Wiremock Tests ──────────────────────────────────────
 
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// Helper: create a StorageClient pointing at the given mock server.
@@ -664,6 +804,7 @@ mod tests {
                 "id": "lake", "name": "lake", "public": false,
                 "type": "STANDARD", "versioning_status": "ENABLED"
             })))
+            .expect(1)
             .mount(&server)
             .await;
         let st = mock_client(&server);
@@ -719,15 +860,185 @@ mod tests {
             .is_err());
     }
 
+    const LIFECYCLE_PATH: &str = "/storage/v1/bucket/my%20bucket/lifecycle";
+
+    #[tokio::test]
+    async fn wiremock_get_bucket_lifecycle() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(LIFECYCLE_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"rules": [
+                {
+                    "id": "expire-history",
+                    "status": "Enabled",
+                    "filter": {},
+                    "noncurrentVersionExpiration": {
+                        "noncurrentDays": 30,
+                        "newerNoncurrentVersions": 2
+                    }
+                },
+                {
+                    "status": "Disabled",
+                    "filter": {},
+                    "noncurrentVersionExpiration": {"noncurrentDays": 7}
+                }
+            ]})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let config = mock_client(&server)
+            .get_bucket_lifecycle("my bucket")
+            .await
+            .unwrap();
+        assert_eq!(config.rules.len(), 2);
+        let full = &config.rules[0];
+        assert_eq!(full.id.as_deref(), Some("expire-history"));
+        assert_eq!(full.status, LifecycleRuleStatus::Enabled);
+        assert!(full.filter.is_empty());
+        assert_eq!(
+            full.noncurrent_version_expiration,
+            Some(NoncurrentVersionExpiration::new(30).newer_noncurrent_versions(2))
+        );
+        let minimal = &config.rules[1];
+        assert_eq!(minimal.id, None);
+        assert_eq!(minimal.status, LifecycleRuleStatus::Disabled);
+        let exp = minimal.noncurrent_version_expiration.unwrap();
+        assert_eq!(exp.noncurrent_days, 7);
+        assert_eq!(exp.newer_noncurrent_versions, None);
+    }
+
+    #[tokio::test]
+    async fn wiremock_get_bucket_lifecycle_no_policy() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/storage/v1/bucket/avatars/lifecycle"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+                "statusCode": "404",
+                "code": "NoSuchLifecycleConfiguration",
+                "error": "NoSuchLifecycleConfiguration",
+                "message": "The lifecycle configuration does not exist"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = mock_client(&server)
+            .get_bucket_lifecycle("avatars")
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), Some(404));
+        assert_eq!(err.code(), Some("NoSuchLifecycleConfiguration"));
+        match err {
+            StorageError::Api {
+                message,
+                status_code,
+                ..
+            } => {
+                assert_eq!(message, "The lifecycle configuration does not exist");
+                assert_eq!(status_code.as_deref(), Some("404"));
+            }
+            other => panic!("Expected Api error, got: {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn wiremock_update_bucket_lifecycle() {
+        use wiremock::matchers::{body_json, header};
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path(LIFECYCLE_PATH))
+            .and(header("content-type", "application/json"))
+            .and(body_json(json!({"rules": [
+                {
+                    "id": "expire-history",
+                    "status": "Enabled",
+                    "filter": {},
+                    "noncurrentVersionExpiration": {
+                        "noncurrentDays": 30,
+                        "newerNoncurrentVersions": 2
+                    }
+                },
+                {
+                    "status": "Disabled",
+                    "filter": {},
+                    "noncurrentVersionExpiration": {"noncurrentDays": 7}
+                }
+            ]})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"rules": [
+                {
+                    "id": "expire-history",
+                    "status": "Enabled",
+                    "filter": {},
+                    "noncurrentVersionExpiration": {
+                        "noncurrentDays": 30,
+                        "newerNoncurrentVersions": 2
+                    }
+                },
+                {
+                    "id": "generated-1",
+                    "status": "Disabled",
+                    "filter": {},
+                    "noncurrentVersionExpiration": {"noncurrentDays": 7}
+                }
+            ]})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let config = BucketLifecycleConfiguration::new()
+            .rule(
+                LifecycleRule::new(LifecycleRuleStatus::Enabled)
+                    .id("expire-history")
+                    .noncurrent_version_expiration(
+                        NoncurrentVersionExpiration::new(30).newer_noncurrent_versions(2),
+                    ),
+            )
+            .rule(
+                LifecycleRule::new(LifecycleRuleStatus::Disabled)
+                    .noncurrent_version_expiration(NoncurrentVersionExpiration::new(7)),
+            );
+        let stored = mock_client(&server)
+            .update_bucket_lifecycle("my bucket", config)
+            .await
+            .unwrap();
+        assert_eq!(stored.rules[1].id.as_deref(), Some("generated-1"));
+    }
+
+    #[tokio::test]
+    async fn wiremock_delete_bucket_lifecycle() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path(LIFECYCLE_PATH))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"message": "Successfully deleted"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let st = mock_client(&server);
+        st.delete_bucket_lifecycle("my bucket").await.unwrap();
+        // Bucket ids are validated before any request is made.
+        assert!(matches!(
+            st.delete_bucket_lifecycle("..").await,
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            st.get_bucket_lifecycle("a/b").await,
+            Err(StorageError::InvalidPath(_))
+        ));
+    }
+
     #[tokio::test]
     async fn wiremock_list_buckets_error() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/storage/v1/bucket"))
+            .and(header("apikey", "test-anon-key"))
+            .and(header("authorization", "Bearer test-anon-key"))
             .respond_with(
                 ResponseTemplate::new(403)
                     .set_body_json(serde_json::json!({"message": "Forbidden"})),
             )
+            .expect(1)
             .mount(&server)
             .await;
 
@@ -749,10 +1060,13 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/storage/v1/object/docs/secret.pdf"))
+            .and(header("apikey", "test-anon-key"))
+            .and(header("authorization", "Bearer test-anon-key"))
             .respond_with(
                 ResponseTemplate::new(401)
                     .set_body_json(serde_json::json!({"message": "Unauthorized"})),
             )
+            .expect(1)
             .mount(&server)
             .await;
 
@@ -775,7 +1089,9 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("DELETE"))
             .and(path("/storage/v1/bucket/locked"))
+            .and(header("apikey", "test-anon-key"))
             .respond_with(ResponseTemplate::new(409).set_body_string("conflict"))
+            .expect(1)
             .mount(&server)
             .await;
 
@@ -975,6 +1291,44 @@ mod tests {
         );
     }
 
+    /// supabase-js parity: a global `Authorization` / `apikey` header on the
+    /// shared transport wins over the API-key defaults and the session
+    /// token; `set_auth` still overrides it.
+    #[tokio::test]
+    async fn global_authorization_wins_over_session_token() {
+        let s = catch_all().await;
+        let shared = supabase_client_core::SupabaseClient::builder(s.uri(), "anon-key")
+            .header("Authorization", "Bearer third-party-jwt")
+            .header("apikey", "global-key")
+            .build()
+            .unwrap();
+        let slot = supabase_client_core::AccessToken::new();
+        let st = StorageClient::with_http_client(&s.uri(), "anon-key", shared.http().clone())
+            .unwrap()
+            .with_session_token(slot.clone());
+        let _ = st.list_buckets().await;
+        slot.set("session-jwt");
+        let _ = st.list_buckets().await;
+        st.set_auth("explicit");
+        let _ = st.list_buckets().await;
+        let reqs = s.received_requests().await.unwrap();
+        let all = |i: usize, name: &str| -> Vec<String> {
+            reqs[i]
+                .headers
+                .get_all(name)
+                .iter()
+                .map(|v| v.to_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(reqs.len(), 3);
+        for i in 0..3 {
+            assert_eq!(all(i, "apikey"), ["global-key"]);
+        }
+        assert_eq!(all(0, "authorization"), ["Bearer third-party-jwt"]);
+        assert_eq!(all(1, "authorization"), ["Bearer third-party-jwt"]);
+        assert_eq!(all(2, "authorization"), ["Bearer explicit"]);
+    }
+
     #[tokio::test]
     async fn download_size_cap() {
         let server = MockServer::start().await;
@@ -1004,17 +1358,486 @@ mod tests {
             .respond_with(ResponseTemplate::new(404).set_body_json(
                 serde_json::json!({"statusCode": 404, "error": "not_found", "message": "Bucket not found"}),
             ))
+            .expect(1)
             .mount(&server)
             .await;
         let st = StorageClient::new(&server.uri(), "k").unwrap();
         match st.get_bucket("missing").await.unwrap_err() {
             StorageError::Api {
-                status, message, ..
+                status,
+                message,
+                code,
+                status_code,
             } => {
                 assert_eq!(status, 404);
                 assert_eq!(message, "Bucket not found");
+                assert_eq!(code.as_deref(), Some("not_found"));
+                assert_eq!(status_code.as_deref(), Some("404"));
             }
             other => panic!("{:?}", other),
         }
+    }
+
+    // ─── Error body mapping ──────────────────────────────────
+
+    /// `(status, content type, body, message, code, status_code)`.
+    type ErrorCase = (
+        u16,
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        Option<&'static str>,
+    );
+
+    const ERROR_CASES: &[ErrorCase] = &[
+        // String `statusCode`; `error` doubles as the code.
+        (
+            400,
+            "application/json",
+            r#"{"statusCode":"409","error":"Duplicate","message":"The resource already exists"}"#,
+            "The resource already exists",
+            Some("Duplicate"),
+            Some("409"),
+        ),
+        // Numeric `statusCode`; `code` wins over `error`, `message` over `error`.
+        (
+            404,
+            "application/json",
+            r#"{"statusCode":404,"code":"NoSuchBucket","error":"Bucket not found","message":"The bucket does not exist"}"#,
+            "The bucket does not exist",
+            Some("NoSuchBucket"),
+            Some("404"),
+        ),
+        // Only `error`: it is the message and the code.
+        (
+            400,
+            "application/json",
+            r#"{"error":"InvalidJWT"}"#,
+            "InvalidJWT",
+            Some("InvalidJWT"),
+            None,
+        ),
+        // Only `code`.
+        (
+            403,
+            "application/json",
+            r#"{"code":"AccessDenied"}"#,
+            "Unknown error",
+            Some("AccessDenied"),
+            None,
+        ),
+        // Only `message`.
+        (
+            500,
+            "application/json",
+            r#"{"message":"boom"}"#,
+            "boom",
+            None,
+            None,
+        ),
+        // `statusCode: null` is no status code.
+        (
+            400,
+            "application/json",
+            r#"{"statusCode":null,"message":"m"}"#,
+            "m",
+            None,
+            None,
+        ),
+        // An empty JSON object.
+        (400, "application/json", "{}", "Unknown error", None, None),
+        // Empty body.
+        (500, "application/json", "", "HTTP 500", None, None),
+        // HTML from a proxy.
+        (
+            502,
+            "text/html",
+            "<html><body><h1>502 Bad Gateway</h1></body></html>",
+            "HTTP 502",
+            None,
+            None,
+        ),
+        // JSON that is not an object.
+        (503, "application/json", "[1,2]", "HTTP 503", None, None),
+        // A JSON error body is parsed whatever the content type says.
+        (
+            400,
+            "text/plain",
+            r#"{"statusCode":"400","error":"InvalidKey","message":"Invalid key"}"#,
+            "Invalid key",
+            Some("InvalidKey"),
+            Some("400"),
+        ),
+    ];
+
+    fn assert_api_error(err: StorageError, case: &ErrorCase, what: &str) {
+        let (want_status, _, body, want_message, want_code, want_status_code) = *case;
+        match err {
+            StorageError::Api {
+                status,
+                message,
+                code,
+                status_code,
+            } => {
+                assert_eq!(status, want_status, "{what} {body}");
+                assert_eq!(message, want_message, "{what} {body}");
+                assert_eq!(code.as_deref(), want_code, "{what} {body}");
+                assert_eq!(status_code.as_deref(), want_status_code, "{what} {body}");
+            }
+            other => panic!("{what} {body}: expected Api error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn error_bodies_map_to_api_errors() {
+        let server = MockServer::start().await;
+        for (i, case) in ERROR_CASES.iter().enumerate() {
+            let (status, content_type, body, ..) = *case;
+            let template =
+                ResponseTemplate::new(status).set_body_raw(body.as_bytes().to_vec(), content_type);
+            // JSON (`handle_response`), empty (`handle_empty_response`) and
+            // bytes (`handle_bytes_response`) responses share the mapping.
+            Mock::given(method("GET"))
+                .and(path(format!("/storage/v1/bucket/case{i}")))
+                .respond_with(template.clone())
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("DELETE"))
+                .and(path(format!("/storage/v1/bucket/case{i}")))
+                .respond_with(template.clone())
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!("/storage/v1/object/b/case{i}")))
+                .respond_with(template)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let st = mock_client(&server);
+        for (i, case) in ERROR_CASES.iter().enumerate() {
+            let id = format!("case{i}");
+            assert_api_error(st.get_bucket(&id).await.unwrap_err(), case, "get_bucket");
+            assert_api_error(
+                st.delete_bucket(&id).await.unwrap_err(),
+                case,
+                "delete_bucket",
+            );
+            assert_api_error(
+                st.from("b").download(&id).await.unwrap_err(),
+                case,
+                "download",
+            );
+        }
+    }
+
+    // ─── Regression: tab/newline dot segments ────────────────
+
+    /// `Url` deletes tabs and newlines after `push` has checked for dot
+    /// segments, so `".\t."` used to become `..` and climb out of the bucket
+    /// (`/object/b/.\t./x` requested `/object/x`).
+    #[tokio::test]
+    async fn regression_tab_and_newline_cannot_form_dot_segments() {
+        let s = catch_all().await;
+        let st = StorageClient::new(&s.uri(), "SERVICE_ROLE_KEY").unwrap();
+        for bad in [
+            ".\t./.\t./.\t./.\t./rest/v1/secrets",
+            ".\n./x",
+            "a/.\r./b",
+            "a\tb",
+        ] {
+            let err = st.from("avatars").download(bad).await.unwrap_err();
+            assert!(
+                matches!(err, StorageError::InvalidPath(_)),
+                "{bad:?}: {err:?}"
+            );
+        }
+        for bad in [".\t.", ".\n.", "a\tb"] {
+            let err = st.from(bad).download("x").await.unwrap_err();
+            assert!(
+                matches!(err, StorageError::InvalidPath(_)),
+                "{bad:?}: {err:?}"
+            );
+            let err = st.delete_bucket(bad).await.unwrap_err();
+            assert!(
+                matches!(err, StorageError::InvalidPath(_)),
+                "{bad:?}: {err:?}"
+            );
+        }
+        assert!(s.received_requests().await.unwrap().is_empty());
+
+        // The infallible public-URL builder drops such segments instead.
+        let st = StorageClient::new("https://x.supabase.co", "k").unwrap();
+        assert_eq!(
+            st.from(".\t.").get_public_url(".\t./.\n./x"),
+            "https://x.supabase.co/storage/v1/object/public/x"
+        );
+        assert_eq!(
+            st.from("b").get_public_url("a\tb"),
+            "https://x.supabase.co/storage/v1/object/public/b/ab"
+        );
+        // And `endpoint` itself never resolves them.
+        assert_eq!(
+            st.endpoint(&["iceberg", "v1", ".\t.", ".\r\n."]).path(),
+            "/storage/v1/iceberg/v1"
+        );
+    }
+}
+
+/// `Content-Type` is sent only with a body: JSON bodies carry
+/// `application/json`, uploads their file type, TUS chunks
+/// `application/offset+octet-stream`, and body-less requests none at all
+/// (storage-api answers a body-less `application/json` request with 400, which
+/// broke every TUS create in 0.4.0).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod content_type_tests {
+    use super::*;
+    use wiremock::matchers::{any, method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    /// A server answering every request with `200 {}`.
+    async fn catch_all() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// The `Content-Type` values of the one request matching `method` and `path`.
+    fn content_types(reqs: &[Request], method: &str, path: &str) -> Vec<String> {
+        let matching: Vec<_> = reqs
+            .iter()
+            .filter(|r| r.method.as_str() == method && r.url.path() == path)
+            .collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "expected one {method} {path}, got {matching:?}"
+        );
+        matching[0]
+            .headers
+            .get_all("content-type")
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn client_has_no_default_content_type() {
+        let st = StorageClient::new("https://example.supabase.co", "k").unwrap();
+        assert!(st.http.default_headers().get("content-type").is_none());
+        assert!(st.http.default_headers().get("apikey").is_some());
+    }
+
+    #[tokio::test]
+    async fn bodyless_requests_send_no_content_type() {
+        let server = catch_all().await;
+        let st = StorageClient::new(&server.uri(), "k").unwrap();
+        let _ = st.list_buckets().await;
+        let _ = st.get_bucket("b").await;
+        let _ = st.get_bucket_lifecycle("b").await;
+        let api = st.from("b");
+        let _ = api.download("dir/f.txt").await;
+        let _ = api.info("dir/f.txt").await;
+        let _ = api.exists("dir/f.txt").await;
+        let catalog = st.analytics().from("ab");
+        let _ = catalog.list_namespaces(Default::default()).await;
+        let _ = catalog.drop_namespace(&["ns"]).await;
+
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 8, "{reqs:?}");
+        for r in &reqs {
+            assert!(r.body.is_empty(), "{} {} has a body", r.method, r.url);
+            assert!(
+                r.headers.get("content-type").is_none(),
+                "{} {} sent content-type {:?}",
+                r.method,
+                r.url,
+                r.headers.get("content-type")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn json_requests_send_exactly_application_json() {
+        let server = catch_all().await;
+        let st = StorageClient::new(&server.uri(), "k").unwrap();
+        let _ = st.create_bucket("b", BucketOptions::default()).await;
+        let _ = st.empty_bucket("b").await;
+        let _ = st.delete_bucket("b").await;
+        let _ = st
+            .update_bucket_lifecycle("b", BucketLifecycleConfiguration::default())
+            .await;
+        let api = st.from("b");
+        let _ = api.list(None, None).await;
+        let _ = api.move_file("a.txt", "c.txt").await;
+        let _ = api.copy("a.txt", "d.txt").await;
+        let _ = api.remove(vec!["a.txt"]).await;
+        let _ = api.create_signed_url("a.txt", 60).await;
+        let _ = api.create_signed_urls(vec!["a.txt"], 60).await;
+        let _ = st.vectors().list_buckets(Default::default()).await;
+
+        let reqs = server.received_requests().await.unwrap();
+        let json = vec!["application/json".to_string()];
+        for (m, p) in [
+            ("POST", "/storage/v1/bucket"),
+            ("POST", "/storage/v1/bucket/b/empty"),
+            ("DELETE", "/storage/v1/bucket/b"),
+            ("PUT", "/storage/v1/bucket/b/lifecycle"),
+            ("POST", "/storage/v1/object/list/b"),
+            ("POST", "/storage/v1/object/move"),
+            ("POST", "/storage/v1/object/copy"),
+            ("DELETE", "/storage/v1/object/b"),
+            ("POST", "/storage/v1/object/sign/b/a.txt"),
+            ("POST", "/storage/v1/object/sign/b"),
+        ] {
+            assert_eq!(content_types(&reqs, m, p), json, "{m} {p}");
+        }
+        let vector: Vec<_> = reqs
+            .iter()
+            .filter(|r| r.url.path().starts_with("/storage/v1/vector/"))
+            .collect();
+        assert_eq!(vector.len(), 1, "{reqs:?}");
+        assert_eq!(vector[0].headers.get_all("content-type").iter().count(), 1);
+        assert_eq!(
+            vector[0].headers.get("content-type").unwrap(),
+            "application/json"
+        );
+        for r in &reqs {
+            assert!(
+                !r.body.is_empty(),
+                "{} {} has no JSON body",
+                r.method,
+                r.url
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn uploads_keep_their_file_content_type() {
+        let server = catch_all().await;
+        let st = StorageClient::new(&server.uri(), "k").unwrap();
+        let api = st.from("b");
+        let _ = api
+            .upload(
+                "pic.png",
+                b"png".to_vec(),
+                FileOptions::new().content_type("image/png"),
+            )
+            .await;
+        let _ = api
+            .update(
+                "doc.txt",
+                b"txt".to_vec(),
+                Some(FileOptions::new().content_type("text/plain")),
+            )
+            .await;
+
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(
+            content_types(&reqs, "POST", "/storage/v1/object/b/pic.png"),
+            vec!["image/png"]
+        );
+        assert_eq!(
+            content_types(&reqs, "PUT", "/storage/v1/object/b/doc.txt"),
+            vec!["text/plain"]
+        );
+    }
+
+    #[tokio::test]
+    async fn tus_create_and_head_send_no_content_type_and_patch_is_octet_stream() {
+        const UPLOAD: &str = "/storage/v1/upload/resumable/up-1";
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/upload/resumable"))
+            .respond_with(ResponseTemplate::new(201).insert_header("location", UPLOAD))
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path(UPLOAD))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("upload-offset", "0")
+                    .insert_header("upload-length", "4"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path(UPLOAD))
+            .respond_with(ResponseTemplate::new(204).insert_header("upload-offset", "4"))
+            .mount(&server)
+            .await;
+        let st = StorageClient::new(&server.uri(), "k").unwrap();
+
+        st.from("b")
+            .resumable_upload("v.mp4", b"abcd".to_vec())
+            .content_type("video/mp4")
+            .send()
+            .await
+            .unwrap();
+        let reqs = server.received_requests().await.unwrap();
+        let create = content_types(&reqs, "POST", "/storage/v1/upload/resumable");
+        assert!(create.is_empty(), "TUS create sent content-type {create:?}");
+        assert_eq!(
+            content_types(&reqs, "PATCH", UPLOAD),
+            vec!["application/offset+octet-stream"]
+        );
+
+        server.reset().await;
+        Mock::given(method("HEAD"))
+            .and(path(UPLOAD))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("upload-offset", "0")
+                    .insert_header("upload-length", "4"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path(UPLOAD))
+            .respond_with(ResponseTemplate::new(204).insert_header("upload-offset", "4"))
+            .mount(&server)
+            .await;
+        st.from("b")
+            .resumable_upload("v.mp4", b"abcd".to_vec())
+            .resume_from(&format!("{}{UPLOAD}", server.uri()))
+            .send()
+            .await
+            .unwrap();
+        let reqs = server.received_requests().await.unwrap();
+        let head = content_types(&reqs, "HEAD", UPLOAD);
+        assert!(head.is_empty(), "TUS HEAD sent content-type {head:?}");
+        assert_eq!(
+            content_types(&reqs, "PATCH", UPLOAD),
+            vec!["application/offset+octet-stream"]
+        );
+    }
+
+    /// A user's global `Content-Type` is theirs to set: our defaults no longer
+    /// override it, and a JSON body still sends its own.
+    #[tokio::test]
+    async fn global_content_type_is_not_overridden_by_storage_defaults() {
+        let server = catch_all().await;
+        let mut globals = HeaderMap::new();
+        globals.insert("content-type", "text/x-user".parse().unwrap());
+        let shared =
+            HttpClient::with_options(reqwest::Client::new(), globals, None, Default::default());
+        let st = StorageClient::with_http_client(&server.uri(), "k", shared).unwrap();
+        let _ = st.list_buckets().await;
+        let _ = st.create_bucket("b", BucketOptions::default()).await;
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(
+            content_types(&reqs, "GET", "/storage/v1/bucket"),
+            vec!["text/x-user"]
+        );
+        assert_eq!(
+            content_types(&reqs, "POST", "/storage/v1/bucket"),
+            vec!["application/json"]
+        );
     }
 }

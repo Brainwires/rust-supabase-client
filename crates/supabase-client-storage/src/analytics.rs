@@ -27,12 +27,13 @@ use url::Url;
 
 use crate::client::StorageClient;
 use crate::error::{StorageApiErrorResponse, StorageError};
-use crate::path::bucket_segment;
+use crate::path::{bucket_segment, STRIPPED_BY_URL};
 use crate::types::SortOrder;
 
 /// An analytics bucket.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnalyticBucket {
+    /// Bucket name.
     pub name: String,
     /// Always `"ANALYTICS"`.
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
@@ -40,8 +41,10 @@ pub struct AnalyticBucket {
     /// Table format, e.g. `"iceberg"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
+    /// Creation timestamp (ISO 8601), when returned by the server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+    /// Last-update timestamp (ISO 8601), when returned by the server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
 }
@@ -49,35 +52,44 @@ pub struct AnalyticBucket {
 /// Options for [`StorageAnalyticsClient::list_buckets`].
 #[derive(Debug, Clone, Default)]
 pub struct ListAnalyticsBucketsOptions {
+    /// Maximum number of buckets to return.
     pub limit: Option<u32>,
+    /// Number of buckets to skip.
     pub offset: Option<u32>,
     /// `"name"`, `"created_at"` or `"updated_at"`.
     pub sort_column: Option<String>,
+    /// Sort direction.
     pub sort_order: Option<SortOrder>,
+    /// Only return buckets whose name matches this search text.
     pub search: Option<String>,
 }
 
 impl ListAnalyticsBucketsOptions {
+    /// Create empty options (server defaults for everything).
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Set the maximum number of buckets to return.
     pub fn limit(mut self, limit: u32) -> Self {
         self.limit = Some(limit);
         self
     }
 
+    /// Set the number of buckets to skip.
     pub fn offset(mut self, offset: u32) -> Self {
         self.offset = Some(offset);
         self
     }
 
+    /// Sort by `column` (`"name"`, `"created_at"` or `"updated_at"`) in the given order.
     pub fn sort_by(mut self, column: &str, order: SortOrder) -> Self {
         self.sort_column = Some(column.to_string());
         self.sort_order = Some(order);
         self
     }
 
+    /// Filter buckets by name search text.
     pub fn search(mut self, search: &str) -> Self {
         self.search = Some(search.to_string());
         self
@@ -192,20 +204,24 @@ pub struct ListNamespacesOptions {
 }
 
 impl ListNamespacesOptions {
+    /// Create empty options (list every top-level namespace, server page size).
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// List only children of this namespace, given as its levels.
     pub fn parent(mut self, parent: &[&str]) -> Self {
         self.parent = Some(parent.iter().map(|s| s.to_string()).collect());
         self
     }
 
+    /// Continue from a `next_page_token` returned by a previous page.
     pub fn page_token(mut self, token: &str) -> Self {
         self.page_token = Some(token.to_string());
         self
     }
 
+    /// Set the maximum number of results per page.
     pub fn page_size(mut self, size: u32) -> Self {
         self.page_size = Some(size);
         self
@@ -218,6 +234,7 @@ pub struct ListNamespacesResponse {
     /// Each namespace as its list of levels, e.g. `["analytics", "events"]`.
     #[serde(default)]
     pub namespaces: Vec<Vec<String>>,
+    /// Token to pass as `page_token` to fetch the next page, or `None` on the last page.
     #[serde(
         default,
         rename = "next-page-token",
@@ -229,7 +246,9 @@ pub struct ListNamespacesResponse {
 /// A namespace and its properties.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NamespaceMetadata {
+    /// The namespace as its list of levels.
     pub namespace: Vec<String>,
+    /// Namespace properties (key/value strings).
     #[serde(default)]
     pub properties: HashMap<String, String>,
 }
@@ -237,8 +256,10 @@ pub struct NamespaceMetadata {
 /// Response of [`AnalyticsCatalog::update_namespace_properties`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UpdateNamespacePropertiesResponse {
+    /// Property keys that were added or changed.
     #[serde(default)]
     pub updated: Vec<String>,
+    /// Property keys that were removed.
     #[serde(default)]
     pub removed: Vec<String>,
     /// Keys asked to be removed that did not exist.
@@ -249,20 +270,25 @@ pub struct UpdateNamespacePropertiesResponse {
 /// Options for [`AnalyticsCatalog::list_tables`].
 #[derive(Debug, Clone, Default)]
 pub struct ListTablesOptions {
+    /// Continuation token from a previous page.
     pub page_token: Option<String>,
+    /// Maximum number of results per page.
     pub page_size: Option<u32>,
 }
 
 impl ListTablesOptions {
+    /// Create empty options (server page size, first page).
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Continue from a `next_page_token` returned by a previous page.
     pub fn page_token(mut self, token: &str) -> Self {
         self.page_token = Some(token.to_string());
         self
     }
 
+    /// Set the maximum number of results per page.
     pub fn page_size(mut self, size: u32) -> Self {
         self.page_size = Some(size);
         self
@@ -272,15 +298,19 @@ impl ListTablesOptions {
 /// A table's namespace and name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableIdentifier {
+    /// Namespace levels containing the table.
     pub namespace: Vec<String>,
+    /// Table name.
     pub name: String,
 }
 
 /// Response of [`AnalyticsCatalog::list_tables`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ListTablesResponse {
+    /// Tables in the requested namespace.
     #[serde(default)]
     pub identifiers: Vec<TableIdentifier>,
+    /// Token to pass as `page_token` to fetch the next page, or `None` on the last page.
     #[serde(
         default,
         rename = "next-page-token",
@@ -295,21 +325,29 @@ pub struct ListTablesResponse {
 /// e.g. `{"type": "struct", "schema-id": 0, "fields": [...]}`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CreateTableRequest {
+    /// Table name.
     pub name: String,
+    /// Iceberg table schema as JSON.
     pub schema: Value,
+    /// Base location for the table's data; the server chooses one when omitted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
+    /// Iceberg partition spec as JSON (`partition-spec`).
     #[serde(rename = "partition-spec", skip_serializing_if = "Option::is_none")]
     pub partition_spec: Option<Value>,
+    /// Iceberg sort order as JSON (`write-order`).
     #[serde(rename = "write-order", skip_serializing_if = "Option::is_none")]
     pub write_order: Option<Value>,
+    /// When `true`, stage the table creation without committing it (`stage-create`).
     #[serde(rename = "stage-create", skip_serializing_if = "Option::is_none")]
     pub stage_create: Option<bool>,
+    /// Table properties (key/value strings).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub properties: Option<HashMap<String, String>>,
 }
 
 impl CreateTableRequest {
+    /// Create a request for table `name` with the given Iceberg `schema`.
     pub fn new(name: &str, schema: Value) -> Self {
         Self {
             name: name.to_string(),
@@ -322,26 +360,31 @@ impl CreateTableRequest {
         }
     }
 
+    /// Set the table's base location.
     pub fn location(mut self, location: &str) -> Self {
         self.location = Some(location.to_string());
         self
     }
 
+    /// Set the Iceberg partition spec.
     pub fn partition_spec(mut self, spec: Value) -> Self {
         self.partition_spec = Some(spec);
         self
     }
 
+    /// Set the Iceberg write (sort) order.
     pub fn write_order(mut self, order: Value) -> Self {
         self.write_order = Some(order);
         self
     }
 
+    /// Set whether the table creation is staged rather than committed.
     pub fn stage_create(mut self, stage: bool) -> Self {
         self.stage_create = Some(stage);
         self
     }
 
+    /// Set the table properties.
     pub fn properties(mut self, properties: HashMap<String, String>) -> Self {
         self.properties = Some(properties);
         self
@@ -351,6 +394,7 @@ impl CreateTableRequest {
 /// A loaded or created table (Iceberg `LoadTableResult`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoadTableResult {
+    /// Location of the current metadata file (`metadata-location`).
     #[serde(
         default,
         rename = "metadata-location",
@@ -362,6 +406,7 @@ pub struct LoadTableResult {
     /// Table-specific configuration, e.g. storage endpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<HashMap<String, String>>,
+    /// Vended storage credentials for the table (`storage-credentials`), as JSON.
     #[serde(
         default,
         rename = "storage-credentials",
@@ -373,12 +418,14 @@ pub struct LoadTableResult {
 /// Response of [`AnalyticsCatalog::commit_table`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommitTableResponse {
+    /// Location of the committed metadata file (`metadata-location`).
     #[serde(
         default,
         rename = "metadata-location",
         skip_serializing_if = "Option::is_none"
     )]
     pub metadata_location: Option<String>,
+    /// Updated Iceberg table metadata.
     pub metadata: Value,
 }
 
@@ -644,11 +691,12 @@ impl AnalyticsCatalog {
     }
 }
 
-/// One name (namespace level or table name): non-empty and not `.`/`..`.
+/// One name (namespace level or table name): non-empty, not `.`/`..`, and
+/// without a tab or newline (which URL parsing would silently strip).
 fn name_segment<'a>(what: &str, name: &'a str) -> Result<&'a str, StorageError> {
-    if name.is_empty() || name == "." || name == ".." {
+    if name.is_empty() || name == "." || name == ".." || name.contains(STRIPPED_BY_URL) {
         return Err(StorageError::InvalidPath(format!(
-            "invalid {} {:?}: must be non-empty and not \".\" or \"..\"",
+            "invalid {} {:?}: must be non-empty and not \".\" or \"..\", without tabs or newlines",
             what, name
         )));
     }
@@ -699,6 +747,31 @@ mod tests {
     use super::*;
     use wiremock::matchers::{body_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// URL parsing strips tabs and newlines, so a name containing one would
+    /// silently address another namespace or table: reject it instead, like
+    /// bucket ids and object paths (see `path.rs`).
+    #[test]
+    fn names_with_tabs_or_newlines_are_rejected() {
+        for bad in ["a\tb", "a\nb", "a\rb", "\n", "tab\t"] {
+            assert!(
+                matches!(
+                    name_segment("table name", bad),
+                    Err(StorageError::InvalidPath(_))
+                ),
+                "{bad:?}"
+            );
+            assert!(
+                matches!(
+                    namespace_segment(&["ok", bad]),
+                    Err(StorageError::InvalidPath(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(name_segment("table name", "orders").unwrap(), "orders");
+        assert_eq!(namespace_segment(&["a", "b"]).unwrap(), "a\u{1f}b");
+    }
 
     #[tokio::test]
     async fn analytics_bucket_crud() {
@@ -1007,5 +1080,198 @@ mod tests {
             cat.load_table(&["sales"], "..").await.unwrap_err(),
             StorageError::InvalidPath(_)
         ));
+    }
+
+    /// `(status, content type, body, message, code, status_code)`.
+    type ErrorCase = (
+        u16,
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        Option<&'static str>,
+    );
+
+    /// Catalog errors: the Iceberg `{"error": {...}}` shape, the storage
+    /// shape, and non-JSON bodies.
+    #[tokio::test]
+    async fn catalog_error_bodies() {
+        let cases: &[ErrorCase] = &[
+            // Iceberg error, numeric code.
+            (
+                404,
+                "application/json",
+                r#"{"error":{"message":"Namespace does not exist","type":"NoSuchNamespaceException","code":404}}"#,
+                "Namespace does not exist",
+                Some("NoSuchNamespaceException"),
+                Some("404"),
+            ),
+            // Iceberg error, string code.
+            (
+                409,
+                "application/json",
+                r#"{"error":{"message":"Table exists","type":"AlreadyExistsException","code":"409"}}"#,
+                "Table exists",
+                Some("AlreadyExistsException"),
+                Some("409"),
+            ),
+            // Iceberg error without a message.
+            (
+                500,
+                "application/json",
+                r#"{"error":{"type":"ServiceFailureException"}}"#,
+                "HTTP 500",
+                Some("ServiceFailureException"),
+                None,
+            ),
+            // Storage-style error (`error` is a string).
+            (
+                403,
+                "application/json",
+                r#"{"statusCode":"403","error":"Unauthorized","message":"service_role required"}"#,
+                "service_role required",
+                Some("Unauthorized"),
+                Some("403"),
+            ),
+            // Storage-style error with `code` and a numeric `statusCode`.
+            (
+                400,
+                "application/json",
+                r#"{"statusCode":400,"code":"InvalidRequest","error":"Bad Request","message":"bad"}"#,
+                "bad",
+                Some("InvalidRequest"),
+                Some("400"),
+            ),
+            // Non-JSON and empty bodies.
+            (
+                502,
+                "text/html",
+                "<html><body>Bad Gateway</body></html>",
+                "HTTP 502",
+                None,
+                None,
+            ),
+            (503, "text/plain", "", "HTTP 503", None, None),
+        ];
+        let server = MockServer::start().await;
+        let base = "/storage/v1/iceberg/v1/lake/namespaces";
+        for (i, (status, ct, body, ..)) in cases.iter().enumerate() {
+            let template =
+                ResponseTemplate::new(*status).set_body_raw(body.as_bytes().to_vec(), ct);
+            Mock::given(method("GET"))
+                .and(path(format!("{base}/ns{i}")))
+                .respond_with(template.clone())
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("DELETE"))
+                .and(path(format!("{base}/ns{i}/tables/t")))
+                .and(query_param("purgeRequested", "false"))
+                .respond_with(template)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let cat = StorageClient::new(&server.uri(), "k")
+            .unwrap()
+            .analytics()
+            .from("lake");
+        for (i, case) in cases.iter().enumerate() {
+            let ns = format!("ns{i}");
+            let (want_status, _, body, want_message, want_code, want_sc) = *case;
+            // `send` (JSON) and `send_empty` share the mapping.
+            for err in [
+                cat.load_namespace_metadata(&[&ns]).await.unwrap_err(),
+                cat.drop_table(&[&ns], "t", false).await.unwrap_err(),
+            ] {
+                match err {
+                    StorageError::Api {
+                        status,
+                        message,
+                        code,
+                        status_code,
+                    } => {
+                        assert_eq!(status, want_status, "{body}");
+                        assert_eq!(message, want_message, "{body}");
+                        assert_eq!(code.as_deref(), want_code, "{body}");
+                        assert_eq!(status_code.as_deref(), want_sc, "{body}");
+                    }
+                    other => panic!("{body}: expected Api error, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    /// `HEAD` existence checks: 404 is `false`, other errors carry only the
+    /// status (a HEAD response has no body).
+    #[tokio::test]
+    async fn exists_error_statuses() {
+        let server = MockServer::start().await;
+        let base = "/storage/v1/iceberg/v1/lake/namespaces";
+        for status in [401u16, 403, 500, 503] {
+            Mock::given(method("HEAD"))
+                .and(path(format!("{base}/s{status}")))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let cat = StorageClient::new(&server.uri(), "k")
+            .unwrap()
+            .analytics()
+            .from("lake");
+        for status in [401u16, 403, 500, 503] {
+            let err = cat
+                .namespace_exists(&[&format!("s{status}")])
+                .await
+                .unwrap_err();
+            assert_eq!(err.status(), Some(status));
+            assert_eq!(err.code(), None);
+            assert_eq!(
+                err.to_string(),
+                format!("Storage API error ({status}): HTTP {status}")
+            );
+        }
+    }
+
+    /// Analytics bucket endpoints use the storage error shape.
+    #[tokio::test]
+    async fn analytics_bucket_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/iceberg/bucket"))
+            .and(body_json(json!({"name": "lake"})))
+            .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+                "statusCode": "409", "error": "Duplicate", "message": "The resource already exists"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/storage/v1/iceberg/bucket"))
+            .respond_with(ResponseTemplate::new(500).set_body_raw(b"oops".to_vec(), "text/plain"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/storage/v1/iceberg/bucket/lake"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+                "statusCode": 404, "code": "NoSuchBucket", "error": "not_found", "message": "Bucket not found"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let a = StorageClient::new(&server.uri(), "k").unwrap().analytics();
+        let err = a.create_bucket("lake").await.unwrap_err();
+        assert_eq!(err.status(), Some(409));
+        assert_eq!(err.code(), Some("Duplicate"));
+        let err = a.list_buckets(None).await.unwrap_err();
+        assert_eq!(err.status(), Some(500));
+        assert_eq!(err.code(), None);
+        assert_eq!(err.to_string(), "Storage API error (500): HTTP 500");
+        let err = a.delete_bucket("lake").await.unwrap_err();
+        assert_eq!(err.status(), Some(404));
+        assert_eq!(err.code(), Some("NoSuchBucket"));
+        assert!(err.to_string().contains("Bucket not found"));
     }
 }

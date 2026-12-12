@@ -1,0 +1,5 @@
+error: Table can only be derived for structs with named fields
+ --> tests/ui/fail/unit_struct.rs:4:8
+  |
+4 | struct Marker;
+  |        ^^^^^^

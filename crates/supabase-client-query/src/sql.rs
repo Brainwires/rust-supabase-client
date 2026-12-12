@@ -5,30 +5,47 @@ use uuid::Uuid;
 /// Type-erased SQL parameter for dynamic query building.
 #[derive(Debug, Clone)]
 pub enum SqlParam {
+    /// SQL `NULL` (JSON `null` over PostgREST).
     Null,
+    /// A `boolean`.
     Bool(bool),
+    /// A `smallint` (`i16`).
     I16(i16),
+    /// An `integer` (`i32`).
     I32(i32),
+    /// A `bigint` (`i64`).
     I64(i64),
+    /// A `real` (`f32`).
     F32(f32),
+    /// A `double precision` (`f64`).
     F64(f64),
+    /// A `text` / `varchar` string.
     Text(String),
+    /// A `uuid`.
     Uuid(Uuid),
     /// `timestamp` (without time zone).
     Timestamp(PrimitiveDateTime),
     /// `timestamptz`. Sent to PostgREST in UTC (`+00:00`).
     TimestampTz(OffsetDateTime),
+    /// A `date`.
     Date(Date),
+    /// A `time` (without time zone).
     Time(Time),
+    /// A `json` / `jsonb` value.
     Json(JsonValue),
+    /// A `bytea` value.
     ByteArray(Vec<u8>),
+    /// A `text[]` array.
     TextArray(Vec<String>),
+    /// An `integer[]` array.
     I32Array(Vec<i32>),
+    /// A `bigint[]` array.
     I64Array(Vec<i64>),
 }
 
 /// Trait for converting Rust types into `SqlParam`.
 pub trait IntoSqlParam {
+    /// Convert `self` into a type-erased [`SqlParam`].
     fn into_sql_param(self) -> SqlParam;
 }
 
@@ -398,6 +415,7 @@ pub enum PatternQuantifier {
 }
 
 impl PatternQuantifier {
+    /// The SQL keyword (`ALL` / `ANY`).
     pub fn as_sql(&self) -> &'static str {
         match self {
             Self::All => "ALL",
@@ -432,15 +450,21 @@ impl PatternOperator {
     }
 }
 
+/// Value tested by the `IS` filter (`is.null`, `is.true`, ...).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IsValue {
+    /// `IS NULL`.
     Null,
+    /// `IS NOT NULL`.
     NotNull,
+    /// `IS TRUE`.
     True,
+    /// `IS FALSE`.
     False,
 }
 
 impl IsValue {
+    /// The SQL predicate (`IS NULL`, `IS NOT NULL`, `IS TRUE`, `IS FALSE`).
     pub fn as_sql(&self) -> &'static str {
         match self {
             Self::Null => "IS NULL",
@@ -451,10 +475,14 @@ impl IsValue {
     }
 }
 
+/// Text-search flavour, selecting the tsquery parser (postgrest-js `type`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextSearchType {
+    /// `plainto_tsquery` (PostgREST `plfts`): plain text, terms are AND-ed.
     Plain,
+    /// `phraseto_tsquery` (PostgREST `phfts`): terms must appear as a phrase.
     Phrase,
+    /// `websearch_to_tsquery` (PostgREST `wfts`): web-search-style syntax (quotes, `or`, `-`).
     Websearch,
     /// `to_tsquery` (PostgREST `fts`, the postgrest-js default): the query
     /// uses tsquery syntax (`'fat' & 'rat'`).
@@ -462,6 +490,7 @@ pub enum TextSearchType {
 }
 
 impl TextSearchType {
+    /// The PostgreSQL function that parses the query for this search type.
     pub fn function_name(&self) -> &'static str {
         match self {
             Self::Tsquery => "to_tsquery",
@@ -514,13 +543,17 @@ pub struct OrderClause {
     pub nulls: Option<NullsPosition>,
 }
 
+/// Sort direction of an `ORDER BY` clause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrderDirection {
+    /// Ascending order (`ASC`).
     Ascending,
+    /// Descending order (`DESC`).
     Descending,
 }
 
 impl OrderDirection {
+    /// The SQL keyword (`ASC` / `DESC`).
     pub fn as_sql(&self) -> &'static str {
         match self {
             Self::Ascending => "ASC",
@@ -529,13 +562,17 @@ impl OrderDirection {
     }
 }
 
+/// Placement of `NULL` values in an `ORDER BY` clause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NullsPosition {
+    /// `NULLS FIRST`.
     First,
+    /// `NULLS LAST`.
     Last,
 }
 
 impl NullsPosition {
+    /// The SQL clause (`NULLS FIRST` / `NULLS LAST`).
     pub fn as_sql(&self) -> &'static str {
         match self {
             Self::First => "NULLS FIRST",
@@ -651,6 +688,7 @@ pub struct ExplainOptions {
     pub buffers: bool,
     /// Include WAL record generation (`WAL`, requires `analyze`).
     pub wal: bool,
+    /// Output format of the plan (default [`ExplainFormat::Json`]).
     pub format: ExplainFormat,
 }
 
@@ -689,9 +727,13 @@ impl ExplainOptions {
 /// Output format for EXPLAIN.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExplainFormat {
+    /// Plain text plan (`FORMAT TEXT`).
     Text,
+    /// JSON plan (`FORMAT JSON`), the default.
     Json,
+    /// XML plan (`FORMAT XML`).
     Xml,
+    /// YAML plan (`FORMAT YAML`).
     Yaml,
 }
 
@@ -706,6 +748,7 @@ impl ExplainFormat {
         }
     }
 
+    /// The SQL `FORMAT` keyword (`TEXT`, `JSON`, `XML`, `YAML`).
     pub fn as_sql(&self) -> &'static str {
         match self {
             Self::Text => "TEXT",
@@ -799,8 +842,23 @@ impl SqlParts {
     /// Get the fully-qualified table name, using schema_override if set.
     pub fn qualified_table(&self) -> String {
         let schema = self.schema_override.as_deref().unwrap_or(&self.schema);
-        format!("\"{}\".\"{}\"", schema, self.table)
+        format!("{}.{}", quote_ident(schema), quote_ident(&self.table))
     }
+}
+
+/// Whether an identifier contains a character sequence that is never part of
+/// a legitimate table / column / schema name: a double quote (closes a quoted
+/// identifier), `;`, an SQL comment opener or closer (`--`, `/*`, `*/`), a
+/// backslash, or any control character (NUL, CR, LF, tab, DEL, C1 controls).
+///
+/// Spaces, unicode letters and PostgREST JSON-path arrows (`data->>key`)
+/// remain allowed.
+fn has_prohibited_ident_chars(name: &str) -> bool {
+    name.chars()
+        .any(|c| c == '"' || c == ';' || c == '\\' || c.is_control())
+        || name.contains("--")
+        || name.contains("/*")
+        || name.contains("*/")
 }
 
 /// Validate that a column name is safe (no SQL injection).
@@ -811,7 +869,7 @@ pub fn validate_column_name(name: &str) -> Result<(), supabase_client_core::Supa
             "Column name cannot be empty",
         ));
     }
-    if name.contains('"') || name.contains(';') || name.contains("--") {
+    if has_prohibited_ident_chars(name) {
         return Err(supabase_client_core::SupabaseError::query_builder(format!(
             "Invalid column name: {name:?} (contains prohibited characters)"
         )));
@@ -872,7 +930,7 @@ pub fn validate_identifier(
             "{kind} name cannot be empty"
         )));
     }
-    if name.contains('"') || name.contains(';') || name.contains("--") {
+    if has_prohibited_ident_chars(name) {
         return Err(supabase_client_core::SupabaseError::query_builder(format!(
             "Invalid {kind} name: {name:?} (contains prohibited characters)"
         )));
@@ -1252,6 +1310,125 @@ mod tests {
         assert!(validate_identifier("bad--name", "table").is_err());
     }
 
+    /// Characters that can end a quoted identifier, start a comment, or
+    /// smuggle a control code into the SQL / URL text.
+    const HOSTILE_IDENT_PIECES: &[&str] = &[
+        "\0", "\n", "\r", "\t", "\x0b", "\x0c", "\x1b", "\x7f", "\u{85}", "/*", "*/", "\\",
+    ];
+
+    #[test]
+    fn test_validators_reject_control_chars_comments_and_backslash() {
+        for piece in HOSTILE_IDENT_PIECES {
+            let name = format!("col{piece}x");
+            assert!(
+                validate_column_name(&name).is_err(),
+                "column {name:?} accepted"
+            );
+            assert!(
+                validate_identifier(&name, "Table").is_err(),
+                "identifier {name:?} accepted"
+            );
+            // Leading / trailing positions too.
+            assert!(validate_column_name(piece).is_err(), "{piece:?} accepted");
+            assert!(validate_identifier(&format!("{piece}t"), "Table").is_err());
+            assert!(validate_identifier(&format!("t{piece}"), "Table").is_err());
+        }
+    }
+
+    #[test]
+    fn test_validators_still_accept_legitimate_names() {
+        for name in [
+            "id",
+            "user_id",
+            "CamelCase",
+            "_private",
+            "col$1",
+            "1st_place",
+            "first name",
+            "données",
+            "名前",
+            "data->>key",
+            "data->nested->leaf",
+            "price-usd",
+            "a/b",
+            "a*b",
+        ] {
+            assert!(
+                validate_column_name(name).is_ok(),
+                "column {name:?} rejected"
+            );
+            assert!(
+                validate_identifier(name, "Table").is_ok(),
+                "identifier {name:?} rejected"
+            );
+        }
+    }
+
+    // ---- quote_ident / is_plain_identifier / validate_text_search_config ----
+
+    #[test]
+    fn test_quote_ident_doubles_embedded_quotes() {
+        assert_eq!(quote_ident("users"), "\"users\"");
+        assert_eq!(quote_ident("a\"b"), "\"a\"\"b\"");
+        assert_eq!(quote_ident("\""), "\"\"\"\"");
+        assert_eq!(quote_ident("\"\""), "\"\"\"\"\"\"");
+        assert_eq!(quote_ident(""), "\"\"");
+        assert_eq!(quote_ident("名前"), "\"名前\"");
+        // The result always has balanced quotes: stripping the outer pair and
+        // undoing the doubling gives back the input.
+        for s in ["x\"); DROP TABLE t; --", "\"\"\"", "a\"\"b"] {
+            let q = quote_ident(s);
+            let inner = &q[1..q.len() - 1];
+            assert_eq!(inner.replace("\"\"", "\""), s);
+            assert_eq!(inner.matches('"').count() % 2, 0);
+        }
+    }
+
+    #[test]
+    fn test_is_plain_identifier() {
+        assert!(is_plain_identifier("a"));
+        assert!(is_plain_identifier("_"));
+        assert!(is_plain_identifier("_a1"));
+        assert!(is_plain_identifier("col$1"));
+        assert!(is_plain_identifier("Upper_Case"));
+        assert!(!is_plain_identifier(""));
+        assert!(!is_plain_identifier("1col"));
+        assert!(!is_plain_identifier("$col"));
+        assert!(!is_plain_identifier("données"));
+        assert!(!is_plain_identifier("名前"));
+        assert!(!is_plain_identifier("a b"));
+        assert!(!is_plain_identifier("a-b"));
+        assert!(!is_plain_identifier("a.b"));
+        assert!(!is_plain_identifier("a\"b"));
+        assert!(!is_plain_identifier("a\0"));
+    }
+
+    #[test]
+    fn test_validate_text_search_config() {
+        assert!(validate_text_search_config("english").is_ok());
+        assert!(validate_text_search_config("pg_catalog.english").is_ok());
+        assert!(validate_text_search_config("my_cfg$2").is_ok());
+        for bad in [
+            "",
+            ".",
+            "english.",
+            ".english",
+            "a..b",
+            "a.b.c",
+            "pg_catalog.english.extra",
+            "1english",
+            "eng lish",
+            "english'",
+            "english\0",
+            "français",
+        ] {
+            assert!(
+                validate_text_search_config(bad).is_err(),
+                "config {bad:?} accepted"
+            );
+        }
+    }
+
     // ---- SqlParts ----
 
     #[test]
@@ -1318,6 +1495,23 @@ mod tests {
         let mut parts = SqlParts::new(SqlOperation::Select, "public", "users");
         parts.schema_override = Some("custom_schema".to_string());
         assert_eq!(parts.qualified_table(), "\"custom_schema\".\"users\"");
+    }
+
+    #[test]
+    fn test_sql_parts_qualified_table_quotes_identifiers() {
+        // Unicode / spaces are passed through unchanged inside the quotes.
+        let parts = SqlParts::new(SqlOperation::Select, "my schema", "données");
+        assert_eq!(parts.qualified_table(), "\"my schema\".\"données\"");
+        // Defence in depth: build_sql() rejects a quote in the name before
+        // this is reached, but qualified_table() alone must still not let a
+        // quote close the identifier.
+        let parts = SqlParts::new(SqlOperation::Select, "public", "t\" ; DROP TABLE x; --");
+        assert_eq!(
+            parts.qualified_table(),
+            "\"public\".\"t\"\" ; DROP TABLE x; --\""
+        );
+        #[cfg(feature = "direct-sql")]
+        assert!(parts.build_sql().is_err());
     }
 
     // ---- ExplainOptions ----

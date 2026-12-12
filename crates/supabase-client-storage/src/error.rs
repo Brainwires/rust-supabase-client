@@ -3,8 +3,10 @@ use serde::Deserialize;
 /// Error response format from the Supabase Storage API.
 #[derive(Debug, Clone, Deserialize)]
 pub struct StorageApiErrorResponse {
+    /// Short error name or code reported by the server (e.g. `"Duplicate"`, `"not_found"`).
     #[serde(default)]
     pub error: Option<String>,
+    /// Human-readable error message.
     #[serde(default)]
     pub message: Option<String>,
     /// Machine-readable error code (e.g. `"NoSuchKey"`, `"NoSuchBucket"`).
@@ -61,9 +63,13 @@ pub enum StorageError {
     /// when the body was a JSON error object.
     #[error("Storage API error ({status}): {message}")]
     Api {
+        /// HTTP status code of the response.
         status: u16,
+        /// Error message from the server body, or the raw body text when it is not JSON.
         message: String,
+        /// Server's machine-readable error code, when present.
         code: Option<String>,
+        /// Server's `statusCode` field (sent as text, e.g. `"409"`), when present.
         status_code: Option<String>,
     },
 
@@ -90,7 +96,10 @@ pub enum StorageError {
 
     /// The response body is larger than the configured download limit.
     #[error("Response body exceeds the {limit} byte limit")]
-    ResponseTooLarge { limit: u64 },
+    ResponseTooLarge {
+        /// The configured limit, in bytes.
+        limit: u64,
+    },
 }
 
 impl StorageError {

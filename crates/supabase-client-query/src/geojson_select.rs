@@ -67,7 +67,12 @@ impl GeoJsonSelectBuilder {
 
                 // Standard auth headers
                 use crate::postgrest_execute::{apply_auth_headers, header_value};
-                apply_auth_headers(&mut headers, api_key, access_token.as_deref())?;
+                apply_auth_headers(
+                    &mut headers,
+                    http.default_headers(),
+                    api_key,
+                    access_token.as_deref(),
+                )?;
 
                 // Schema profile
                 if let Some(ref so) = self.parts.schema_override {

@@ -1,0 +1,82 @@
+name: Mutation testing
+
+# Nightly cargo-mutants run over the crates whose logic is most covered by
+# offline tests: PostgREST query building, the auth client, and the realtime
+# wire protocol. Informational only: missed mutants (and timeouts) never fail
+# the workflow; read the `mutants-*` artifacts (mutants.out/missed.txt,
+# caught.txt, timeout.txt, unviable.txt, outcomes.json) instead.
+
+on:
+  schedule:
+    - cron: "17 3 * * *" # daily 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # No `-D warnings` here (unlike ci.yml): a mutant that leaves an unused
+  # variable must still build and be tested, not be counted as unviable.
+
+# Third-party actions are pinned by commit SHA (comment = the release it
+# resolves to), with the same pins as ci.yml.
+
+jobs:
+  mutants:
+    name: cargo-mutants (${{ matrix.name }})
+    # runners-first: nightly informational job, GitHub-hosted only (not in ci.yml's runner picker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: query
+            # Unit tests plus the offline wiremock / regression suites
+            # (rest_integration needs a live Supabase stack).
+            args: >-
+              -p supabase-client-query --all-features
+              -- --lib --test wiremock_tests --test security_regressions
+          - name: auth
+            args: >-
+              -p supabase-client-auth --all-features
+              -- --lib --test hardening
+          - name: realtime-protocol
+            args: >-
+              -p supabase-client-realtime --all-features
+              --file crates/supabase-client-realtime/src/protocol.rs
+              -- --lib --test protocol_regressions --test hardening
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: mutants-${{ matrix.name }}
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: cargo-mutants
+      - name: cargo mutants
+        # Exit codes 2 (missed mutants) and 3 (timeouts) are expected
+        # findings, not failures; continue-on-error keeps the run green
+        # whatever the outcome, and the artifact below has the details.
+        continue-on-error: true
+        run: >-
+          cargo mutants
+          --jobs 2
+          --timeout 300
+          --build-timeout 900
+          --output mutants-out/${{ matrix.name }}
+          ${{ matrix.args }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: mutants-${{ matrix.name }}
+          path: mutants-out/${{ matrix.name }}/mutants.out
+          if-no-files-found: warn

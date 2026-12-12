@@ -1194,6 +1194,21 @@ mod tests {
     use super::*;
     use crate::sql::*;
 
+    /// The decoded `(name, value)` pairs of a URL's query string, in order.
+    fn query_pairs(url: &str) -> Vec<(String, String)> {
+        reqwest::Url::parse(url)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect()
+    }
+
+    fn pairs(p: &[(&str, &str)]) -> Vec<(String, String)> {
+        p.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
     fn make_params(values: Vec<SqlParam>) -> ParamStore {
         let mut store = ParamStore::new();
         for v in values {
@@ -1256,8 +1271,10 @@ mod tests {
         });
         let params = make_params(vec![SqlParam::I32(1), SqlParam::I64(100000)]);
         let (url, _) = build_postgrest_select("http://localhost:64321", &parts, &params).unwrap();
-        assert!(url.contains("country_id=eq.1"));
-        assert!(url.contains("population=gt.100000"));
+        assert_eq!(
+            query_pairs(&url),
+            pairs(&[("country_id", "eq.1"), ("population", "gt.100000")])
+        );
     }
 
     #[test]
@@ -1283,7 +1300,10 @@ mod tests {
         });
         let params = ParamStore::new();
         let (url, _) = build_postgrest_select("http://localhost:64321", &parts, &params).unwrap();
-        assert!(url.contains("order=name.desc.nullslast"));
+        assert_eq!(
+            query_pairs(&url),
+            pairs(&[("order", "name.desc.nullslast")])
+        );
     }
 
     #[test]
@@ -1293,8 +1313,8 @@ mod tests {
         let params = ParamStore::new();
         let (url, headers) =
             build_postgrest_select("http://localhost:64321", &parts, &params).unwrap();
-        assert!(url.contains("limit=10"));
-        assert!(headers.contains_key("Range"));
+        assert_eq!(query_pairs(&url), pairs(&[("limit", "10")]));
+        assert_eq!(headers.get("Range").unwrap(), "0-9");
     }
 
     #[test]
@@ -1305,8 +1325,10 @@ mod tests {
         let params = ParamStore::new();
         let (url, headers) =
             build_postgrest_select("http://localhost:64321", &parts, &params).unwrap();
-        assert!(url.contains("limit=10"));
-        assert!(url.contains("offset=5"));
+        assert_eq!(
+            query_pairs(&url),
+            pairs(&[("limit", "10"), ("offset", "5")])
+        );
         assert_eq!(headers.get("Range").unwrap(), "5-14");
     }
 
@@ -2769,5 +2791,164 @@ mod tests {
         assert!(url.ends_with(&expected), "{url}");
         // `+` must not reach the URL raw (it would decode as a space).
         assert!(!url.contains('+'), "{url}");
+    }
+}
+
+/// Property tests: whatever a filter value contains, the built URL decodes
+/// back to exactly one query parameter per filter carrying the original value.
+#[cfg(test)]
+mod encoding_proptests {
+    use super::build_postgrest_select;
+    use crate::filter::Filterable;
+    use crate::sql::TextSearchType;
+    use crate::{QueryBackend, QueryBuilder};
+    use proptest::prelude::*;
+    use std::sync::Arc;
+
+    fn qb() -> QueryBuilder {
+        QueryBuilder::new(
+            QueryBackend::Rest {
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
+                base_url: Arc::from("http://localhost"),
+                api_key: Arc::from("key"),
+                access_token: None,
+                schema: "public".to_string(),
+            },
+            "public".into(),
+            "t".into(),
+        )
+    }
+
+    fn query_pairs(url: &str) -> Vec<(String, String)> {
+        reqwest::Url::parse(url)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect()
+    }
+
+    /// PostgREST list quoting, written independently of the implementation:
+    /// quote when empty or containing list syntax, backslash-escape `"` / `\`.
+    fn list_quote(v: &str) -> String {
+        if !v.is_empty() && !v.contains([',', '.', ':', '(', ')', '"', '\\']) {
+            return v.to_string();
+        }
+        array_quote(v)
+    }
+
+    fn array_quote(v: &str) -> String {
+        let mut out = String::from("\"");
+        for c in v.chars() {
+            if c == '"' || c == '\\' {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out.push('"');
+        out
+    }
+
+    /// Strings biased towards URL / PostgREST syntax characters, mixed with
+    /// arbitrary unicode.
+    fn hostile() -> impl Strategy<Value = String> {
+        let chars = prop::sample::select(vec![
+            '&', '=', '#', '+', '%', ',', '(', ')', '"', '\\', '\r', '\n', '\0', ' ', '.', ':',
+            '*', '{', '}', '?', '/', ';', 'a', 'Z', '0', 'é', '漢', '🦀', '\u{7f}',
+        ]);
+        prop_oneof![
+            prop::collection::vec(chars, 0..24).prop_map(String::from_iter),
+            any::<String>(),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn filter_values_round_trip_through_the_url(
+            a in hostile(),
+            b in hostile(),
+            c in hostile(),
+            d in hostile(),
+            e in hostile(),
+        ) {
+            let s = qb()
+                .select("id")
+                .eq("name", a.as_str())
+                .neq("n", b.as_str())
+                .like("title", c.as_str())
+                .in_("tag", vec![a.as_str(), d.as_str()])
+                .contains("tags", vec![e.clone()])
+                .text_search("body", e.as_str(), TextSearchType::Websearch, Some("english"))
+                .or_filter(|f| f.eq("x", b.as_str()).ilike("y", d.as_str()));
+            let (url, _) = build_postgrest_select("http://localhost", &s.parts, &s.params)
+                .expect("valid query");
+
+            let expected: Vec<(String, String)> = vec![
+                ("select".into(), "id".into()),
+                ("name".into(), format!("eq.{a}")),
+                ("n".into(), format!("neq.{b}")),
+                ("title".into(), format!("like.{c}")),
+                ("tag".into(), format!("in.({},{})", list_quote(&a), list_quote(&d))),
+                ("tags".into(), format!("cs.{{{}}}", array_quote(&e))),
+                ("body".into(), format!("wfts(english).{e}")),
+                (
+                    "or".into(),
+                    format!("(x.eq.{},y.ilike.{})", list_quote(&b), list_quote(&d)),
+                ),
+            ];
+            prop_assert_eq!(query_pairs(&url), expected, "url: {}", url);
+            // Nothing the decoder could misread: no raw separators or spaces.
+            let query = url.split_once('?').unwrap().1;
+            prop_assert!(!query.contains(['#', '+', ' ', '\n', '\r', '"', '\\']));
+        }
+
+        #[test]
+        fn or_raw_text_stays_in_one_parameter(raw in hostile()) {
+            let s = qb().select("id").or_raw(&raw);
+            match build_postgrest_select("http://localhost", &s.parts, &s.params) {
+                // Empty / unbalanced input is rejected before any URL is built.
+                Err(_) => {}
+                Ok((url, _)) => {
+                    let got = query_pairs(&url);
+                    prop_assert_eq!(got.len(), 2, "url: {}", url);
+                    prop_assert_eq!(&got[1], &("or".to_string(), format!("({raw})")));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn or_raw_cannot_inject_query_parameters() {
+        let s = qb().select("id").or_raw("x&select=*");
+        let (url, _) = build_postgrest_select("http://localhost", &s.parts, &s.params).unwrap();
+        assert_eq!(
+            query_pairs(&url),
+            vec![
+                ("select".to_string(), "id".to_string()),
+                ("or".to_string(), "(x&select=*)".to_string()),
+            ]
+        );
+
+        // A value that tries to close the `or=(` group: either rejected, or
+        // kept inside the single `or` parameter.
+        let s = qb().select("id").or_raw("a=eq.1),b.eq.(2");
+        match build_postgrest_select("http://localhost", &s.parts, &s.params) {
+            Err(e) => assert!(e.contains("unbalanced"), "{e}"),
+            Ok((url, _)) => assert_eq!(
+                query_pairs(&url),
+                vec![
+                    ("select".to_string(), "id".to_string()),
+                    ("or".to_string(), "(a=eq.1),b.eq.(2)".to_string()),
+                ]
+            ),
+        }
+
+        let s = qb().select("id").or_raw("a.eq.1,b.eq.2&limit=1#frag");
+        let (url, _) = build_postgrest_select("http://localhost", &s.parts, &s.params).unwrap();
+        let got = query_pairs(&url);
+        assert_eq!(got.len(), 2, "{url}");
+        assert_eq!(got[1], ("or".into(), "(a.eq.1,b.eq.2&limit=1#frag)".into()));
+        assert!(!got.iter().any(|(k, _)| k == "limit"));
     }
 }

@@ -24,6 +24,7 @@ pub struct QueryBuilder {
 }
 
 impl QueryBuilder {
+    /// Create a builder for `table` in `schema` on the given backend.
     pub fn new(backend: QueryBackend, schema: String, table: String) -> Self {
         Self {
             backend,
@@ -35,6 +36,9 @@ impl QueryBuilder {
     /// Run this query as a signed-in user: send `Authorization: Bearer
     /// <access_token>` (with `apikey: <api key>`) so PostgREST applies row
     /// level security for that user instead of the `anon` role.
+    ///
+    /// A global `Authorization` header set with `ClientBuilder::header`
+    /// takes precedence over the access token, as in supabase-js.
     ///
     /// Ignored by the direct-SQL backend.
     pub fn access_token(mut self, access_token: &str) -> Self {
@@ -175,6 +179,7 @@ pub struct TypedQueryBuilder<T: Table> {
 }
 
 impl<T: Table> TypedQueryBuilder<T> {
+    /// Create a typed builder for the table `T` in `schema` on the given backend.
     pub fn new(backend: QueryBackend, schema: String) -> Self {
         Self {
             backend,

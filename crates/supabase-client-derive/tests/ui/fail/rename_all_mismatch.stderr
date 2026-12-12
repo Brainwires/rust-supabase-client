@@ -1,0 +1,5 @@
+error: #[table(rename_all = "camelCase")] does not match #[serde(rename_all = "snake_case")]; rows are deserialized by column name, so both must use the same rule
+ --> tests/ui/fail/rename_all_mismatch.rs:4:22
+  |
+4 | #[table(rename_all = "camelCase")]
+  |                      ^^^^^^^^^^^

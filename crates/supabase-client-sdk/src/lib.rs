@@ -76,6 +76,7 @@
 //! or the PKCE flow with `client.auth_with_options(...)`.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
+#![warn(missing_docs)]
 
 #[cfg(all(feature = "direct-sql", target_arch = "wasm32"))]
 compile_error!(
@@ -368,6 +369,7 @@ pub mod prelude {
         // Resend
         ResendParams,
         ResendType,
+        ResetPasswordOptions,
         Session,
         SessionStore,
         SignInAnonymouslyParams,
@@ -382,9 +384,11 @@ pub mod prelude {
         SsoSignInResponse,
         SupabaseClientAuthExt,
         UpdateOAuthClientParams,
+        UpdateUserOptions,
         UpdateUserParams,
         User,
         VerifiedClaims,
+        VerifyOtpOptions,
         VerifyOtpParams,
         // Web3 auth
         Web3Chain,
@@ -401,6 +405,7 @@ pub mod prelude {
     #[cfg(feature = "storage")]
     pub use supabase_client_storage::{
         Bucket,
+        BucketLifecycleConfiguration,
         BucketOptions,
         CopyObjectMetadata,
         CopyOptions,
@@ -409,7 +414,11 @@ pub mod prelude {
         FileObject,
         FileOptions,
         ImageFormat,
+        LifecycleFilter,
+        LifecycleRule,
+        LifecycleRuleStatus,
         MoveOptions,
+        NoncurrentVersionExpiration,
         PurgeCacheOptions,
         ResizeMode,
         SearchOptions,
@@ -450,4 +459,181 @@ pub mod prelude {
         MutationResult, OrderByDirection, PageInfo, QueryBuilder as GqlQueryBuilder,
         SupabaseClientGraphqlExt,
     };
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A real `reqwest::Error` for a request that timed out.
+    async fn timeout_error() -> reqwest::Error {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
+            .mount(&server)
+            .await;
+        let e = reqwest::Client::builder()
+            .timeout(Duration::from_millis(50))
+            .build()
+            .unwrap()
+            .get(server.uri())
+            .send()
+            .await
+            .unwrap_err();
+        assert!(e.is_timeout(), "{e}");
+        e
+    }
+
+    #[test]
+    fn query_variant_passes_status_and_code_through() {
+        let e = Error::from(SupabaseError::postgrest(
+            409,
+            "duplicate key",
+            Some("23505".into()),
+        ));
+        assert_eq!(e.status(), Some(409));
+        assert_eq!(e.code(), Some("23505"));
+        assert!(!e.is_timeout());
+        assert_eq!(
+            e.to_string(),
+            SupabaseError::postgrest(409, "duplicate key", Some("23505".into())).to_string()
+        );
+
+        for inner in [
+            SupabaseError::NoRows,
+            SupabaseError::MultipleRows(2),
+            SupabaseError::query_builder("bad"),
+            SupabaseError::serialization("bad"),
+            SupabaseError::config("bad"),
+            SupabaseError::http("bad"),
+        ] {
+            let e = Error::from(inner);
+            assert_eq!(e.status(), None, "{e}");
+            assert_eq!(e.code(), None, "{e}");
+            assert!(!e.is_timeout(), "{e}");
+        }
+    }
+
+    #[test]
+    fn config_variant_has_no_status_or_code() {
+        let e = Error::config("SUPABASE_URL not set");
+        assert!(matches!(e, Error::Config(ref m) if m == "SUPABASE_URL not set"));
+        assert_eq!(e.status(), None);
+        assert_eq!(e.code(), None);
+        assert!(!e.is_timeout());
+        assert_eq!(e.to_string(), "Configuration error: SUPABASE_URL not set");
+    }
+
+    #[test]
+    fn from_serde_json_error_is_a_query_serialization_error() {
+        let json_err = serde_json::from_str::<u32>("nope").unwrap_err();
+        let msg = json_err.to_string();
+        let e = Error::from(json_err);
+        assert!(
+            matches!(e, Error::Query(SupabaseError::Serialization(ref m)) if *m == msg),
+            "{e:?}"
+        );
+        assert_eq!(e.status(), None);
+        assert_eq!(e.code(), None);
+        assert!(!e.is_timeout());
+    }
+
+    #[tokio::test]
+    async fn query_timeout_is_detected() {
+        let e = Error::from(SupabaseError::from(timeout_error().await));
+        assert!(e.is_timeout(), "{e}");
+        assert_eq!(e.status(), None);
+    }
+
+    #[cfg(feature = "auth")]
+    #[tokio::test]
+    async fn auth_variant() {
+        use supabase_client_auth::{AuthError, AuthErrorCode};
+        let e = Error::from(AuthError::Api {
+            status: 400,
+            message: "Invalid login credentials".into(),
+            error_code: Some(AuthErrorCode::InvalidCredentials),
+        });
+        assert_eq!(e.status(), Some(400));
+        assert_eq!(e.code(), Some("invalid_credentials"));
+        assert!(!e.is_timeout());
+
+        let e = Error::from(AuthError::NoSession);
+        assert_eq!((e.status(), e.code(), e.is_timeout()), (None, None, false));
+
+        let e = Error::from(AuthError::Http(timeout_error().await));
+        assert!(e.is_timeout(), "{e}");
+        assert_eq!(e.status(), None);
+    }
+
+    #[cfg(feature = "storage")]
+    #[tokio::test]
+    async fn storage_variant() {
+        use supabase_client_storage::StorageError;
+        let e = Error::from(StorageError::Api {
+            status: 404,
+            message: "Object not found".into(),
+            code: Some("NoSuchKey".into()),
+            status_code: Some("404".into()),
+        });
+        assert_eq!(e.status(), Some(404));
+        assert_eq!(e.code(), Some("NoSuchKey"));
+        assert!(!e.is_timeout());
+
+        let e = Error::from(StorageError::InvalidPath("..".into()));
+        assert_eq!((e.status(), e.code(), e.is_timeout()), (None, None, false));
+
+        let e = Error::from(StorageError::Http(timeout_error().await));
+        assert!(e.is_timeout(), "{e}");
+    }
+
+    #[cfg(feature = "functions")]
+    #[tokio::test]
+    async fn functions_variant() {
+        use supabase_client_functions::FunctionsError;
+        let e = Error::from(FunctionsError::InvalidFunctionName("a/b".into()));
+        assert_eq!((e.status(), e.code(), e.is_timeout()), (None, None, false));
+
+        let e = Error::from(FunctionsError::Http(timeout_error().await));
+        assert!(e.is_timeout(), "{e}");
+        assert_eq!(e.status(), None);
+        // Functions errors carry no machine-readable code.
+        assert_eq!(e.code(), None);
+    }
+
+    #[cfg(feature = "graphql")]
+    #[tokio::test]
+    async fn graphql_variant() {
+        use supabase_client_graphql::GraphqlError;
+        let e = Error::from(GraphqlError::HttpError {
+            status: 502,
+            message: "Bad Gateway".into(),
+        });
+        assert_eq!(e.status(), Some(502));
+        assert_eq!(e.code(), None);
+        assert!(!e.is_timeout());
+
+        let e = Error::from(GraphqlError::InvalidInput("x".into()));
+        assert_eq!((e.status(), e.code(), e.is_timeout()), (None, None, false));
+
+        let e = Error::from(GraphqlError::Http(timeout_error().await));
+        assert!(e.is_timeout(), "{e}");
+    }
+
+    #[cfg(feature = "realtime")]
+    #[tokio::test]
+    async fn realtime_variant() {
+        use supabase_client_realtime::RealtimeError;
+        let e = Error::from(RealtimeError::ConnectionClosed);
+        assert_eq!((e.status(), e.code(), e.is_timeout()), (None, None, false));
+        // A realtime subscribe timeout is not an HTTP timeout.
+        let e = Error::from(RealtimeError::SubscribeTimeout(Duration::from_secs(1)));
+        assert!(!e.is_timeout());
+
+        let e = Error::from(RealtimeError::Http(timeout_error().await));
+        assert!(e.is_timeout(), "{e}");
+        assert_eq!(e.status(), None);
+    }
 }

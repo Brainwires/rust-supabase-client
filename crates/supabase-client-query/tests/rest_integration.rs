@@ -689,3 +689,87 @@ async fn rest_rpc_rollback() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get_as::<i64>("add_numbers").unwrap(), 30);
 }
+
+// ============================================================
+// 0.4.1: GLOBAL AUTHORIZATION HEADER REACHES POSTGREST
+// ============================================================
+//
+// `request_role()` (supabase/migrations/20261212000000_request_role.sql)
+// returns the database role PostgREST switched to, i.e. the `role` claim of
+// the JWT that arrived in the Authorization header.
+
+const ANON_KEY: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6ImFub24iLCJleHAiOjE5ODM4MTI5OTZ9.CRXP1A7WOeoJeXxjNni43kdQwgnWNReilDMblYTn_I0";
+
+fn anon_key() -> String {
+    std::env::var("SUPABASE_ANON_KEY").unwrap_or_else(|_| ANON_KEY.to_string())
+}
+
+async fn request_role(client: &SupabaseClient) -> String {
+    let resp = client
+        .rpc("request_role", json!({}))
+        .unwrap()
+        .execute()
+        .await;
+    assert!(resp.is_ok(), "request_role RPC failed: {:?}", resp.error);
+    let rows = resp.into_result().unwrap();
+    rows[0].get_as::<String>("request_role").unwrap()
+}
+
+#[tokio::test]
+#[serial]
+async fn rest_api_key_fallback_role() {
+    // Baseline: without a global Authorization the API key is the bearer.
+    let anon = SupabaseClient::builder(supabase_url(), anon_key())
+        .build()
+        .unwrap();
+    assert_eq!(request_role(&anon).await, "anon");
+    let service = SupabaseClient::builder(supabase_url(), api_key())
+        .build()
+        .unwrap();
+    assert_eq!(request_role(&service).await, "service_role");
+}
+
+#[tokio::test]
+#[serial]
+async fn rest_global_authorization_wins_over_api_key() {
+    // Client key is anon, global Authorization carries the service_role JWT:
+    // PostgREST must see service_role (the header was not replaced by the
+    // `Bearer <api key>` fallback).
+    let client = SupabaseClient::builder(supabase_url(), anon_key())
+        .header("Authorization", format!("Bearer {}", api_key()))
+        .build()
+        .unwrap();
+    assert_eq!(request_role(&client).await, "service_role");
+
+    // And the other way round.
+    let client = SupabaseClient::builder(supabase_url(), api_key())
+        .header("Authorization", format!("Bearer {}", anon_key()))
+        .build()
+        .unwrap();
+    assert_eq!(request_role(&client).await, "anon");
+}
+
+#[tokio::test]
+#[serial]
+async fn rest_invalid_global_authorization_is_rejected() {
+    // A bogus global Authorization reaches PostgREST and is rejected there,
+    // for table queries as well as RPC.
+    let client = SupabaseClient::builder(supabase_url(), api_key())
+        .header("Authorization", "Bearer not-a-valid-jwt")
+        .build()
+        .unwrap();
+    let resp = client.from("cities").select("*").execute().await;
+    assert!(
+        !resp.is_ok(),
+        "select with an invalid global Authorization must fail"
+    );
+    let resp = client
+        .rpc("request_role", json!({}))
+        .unwrap()
+        .execute()
+        .await;
+    assert!(
+        !resp.is_ok(),
+        "rpc with an invalid global Authorization must fail"
+    );
+}

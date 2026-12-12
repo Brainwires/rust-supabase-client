@@ -10,11 +10,16 @@ use serde_json::Value;
 /// A Phoenix Channels protocol message (v1.0.0).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PhoenixMessage {
+    /// Event name (e.g. `phx_join`, `phx_reply`, `broadcast`, `heartbeat`).
     pub event: String,
+    /// Channel topic (e.g. `realtime:room-1`, or `phoenix` for heartbeats).
     pub topic: String,
+    /// Event payload.
     pub payload: Value,
+    /// Message reference used to match replies to requests.
     #[serde(rename = "ref")]
     pub msg_ref: Option<String>,
+    /// Reference of the join that opened the channel.
     pub join_ref: Option<String>,
 }
 
@@ -23,10 +28,15 @@ pub struct PhoenixMessage {
 /// The lifecycle state of a channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelState {
+    /// Not joined to the topic.
     Closed,
+    /// A `phx_join` is in flight.
     Joining,
+    /// Joined and receiving messages.
     Joined,
+    /// A `phx_leave` is in flight.
     Leaving,
+    /// The join failed or the channel errored; it may be retried.
     Errored,
 }
 
@@ -48,9 +58,13 @@ impl fmt::Display for ChannelState {
 /// Matches JS: SUBSCRIBED, TIMED_OUT, CLOSED, CHANNEL_ERROR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubscriptionStatus {
+    /// The channel joined successfully.
     Subscribed,
+    /// The join was not answered in time.
     TimedOut,
+    /// The channel was closed.
     Closed,
+    /// The channel errored.
     ChannelError,
 }
 
@@ -70,12 +84,16 @@ impl fmt::Display for SubscriptionStatus {
 /// Which Postgres change events to listen for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PostgresChangesEvent {
+    /// All events (`*`).
     #[serde(rename = "*")]
     All,
+    /// Row inserts.
     #[serde(rename = "INSERT")]
     Insert,
+    /// Row updates.
     #[serde(rename = "UPDATE")]
     Update,
+    /// Row deletes.
     #[serde(rename = "DELETE")]
     Delete,
 }
@@ -94,10 +112,14 @@ impl fmt::Display for PostgresChangesEvent {
 /// Filter for postgres_changes subscriptions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PostgresChangesFilter {
+    /// Event to listen for: `*`, `INSERT`, `UPDATE` or `DELETE`.
     pub event: String,
+    /// Postgres schema to watch.
     pub schema: String,
+    /// Table to watch; `None` watches the whole schema.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub table: Option<String>,
+    /// Optional row-level filter (e.g. `id=eq.1`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
 }
@@ -139,18 +161,26 @@ impl PostgresChangesFilter {
 /// Payload delivered for a postgres_changes event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PostgresChangePayload {
+    /// Schema of the changed table.
     pub schema: String,
+    /// Name of the changed table.
     pub table: String,
+    /// Change type: `INSERT`, `UPDATE` or `DELETE`.
     #[serde(rename = "type")]
     pub change_type: String,
+    /// Commit timestamp of the transaction, as sent by the server.
     #[serde(default)]
     pub commit_timestamp: Option<String>,
+    /// Column names and types of the table.
     #[serde(default)]
     pub columns: Vec<ColumnInfo>,
+    /// The new row (inserts and updates).
     #[serde(default)]
     pub record: Option<Value>,
+    /// The previous row (updates and deletes; depends on replica identity).
     #[serde(default)]
     pub old_record: Option<Value>,
+    /// Errors reported by the server for this change, if any.
     #[serde(default)]
     pub errors: Option<Value>,
 }
@@ -158,7 +188,9 @@ pub struct PostgresChangePayload {
 /// Column metadata from a postgres_changes payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ColumnInfo {
+    /// Column name.
     pub name: String,
+    /// Postgres type name of the column.
     #[serde(rename = "type")]
     pub column_type: String,
 }
@@ -171,10 +203,13 @@ pub type PresenceState = HashMap<String, Vec<PresenceMeta>>;
 /// Metadata associated with a single presence entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PresenceMeta {
+    /// Phoenix-assigned reference for this presence entry.
     #[serde(default)]
     pub phx_ref: Option<String>,
+    /// Reference of the entry this one replaced, set on updates.
     #[serde(default)]
     pub phx_ref_prev: Option<String>,
+    /// User-tracked presence data.
     #[serde(flatten)]
     pub data: Value,
 }
@@ -182,13 +217,16 @@ pub struct PresenceMeta {
 /// A presence diff message from the server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PresenceDiff {
+    /// Entries that joined, by presence key.
     pub joins: HashMap<String, PresenceEntry>,
+    /// Entries that left, by presence key.
     pub leaves: HashMap<String, PresenceEntry>,
 }
 
 /// A single presence entry containing its metas.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PresenceEntry {
+    /// The metas for this presence key.
     pub metas: Vec<PresenceMeta>,
 }
 
@@ -197,7 +235,9 @@ pub struct PresenceEntry {
 /// The payload sent with `phx_join` to configure channel features.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JoinPayload {
+    /// Channel feature configuration.
     pub config: JoinConfig,
+    /// Access token (JWT) used to authorize the join.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
 }
@@ -205,8 +245,11 @@ pub struct JoinPayload {
 /// Channel configuration sent during join.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JoinConfig {
+    /// Broadcast settings.
     pub broadcast: BroadcastConfig,
+    /// Presence settings.
     pub presence: PresenceConfig,
+    /// Postgres changes subscriptions.
     pub postgres_changes: Vec<PostgresChangesFilter>,
     /// Private channel: Realtime authorizes the join with RLS policies on
     /// `realtime.messages` instead of allowing every client.
@@ -217,7 +260,9 @@ pub struct JoinConfig {
 /// Broadcast feature configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BroadcastConfig {
+    /// Ask the server to acknowledge each broadcast.
     pub ack: bool,
+    /// Receive broadcasts this client sent itself.
     #[serde(rename = "self")]
     pub self_send: bool,
 }
@@ -225,6 +270,7 @@ pub struct BroadcastConfig {
 /// Presence feature configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PresenceConfig {
+    /// Presence key identifying this client.
     pub key: String,
     /// Whether the server should track presence for this channel. Set when a
     /// presence callback is registered or `ChannelBuilder::presence_enabled`
@@ -263,6 +309,7 @@ pub struct RealtimeConfig {
 }
 
 impl RealtimeConfig {
+    /// Create a configuration for the given project URL and API key, with defaults for all other options.
     pub fn new(url: impl Into<String>, api_key: impl Into<String>) -> Self {
         Self {
             url: url.into(),
@@ -332,7 +379,10 @@ impl fmt::Debug for RedactedHeaders<'_> {
 ///
 /// The same backoff schedule is used for reconnecting the WebSocket and for
 /// rejoining a single channel after a `phx_error` or a join timeout
-/// (realtime-js `reconnectAfterMs`).
+/// (realtime-js `reconnectAfterMs`). Channel rejoins retry indefinitely with
+/// this backoff until the channel is joined or unsubscribed (realtime-js
+/// `rejoinTimer`); [`max_attempts`](Self::max_attempts) only bounds socket
+/// reconnects.
 #[derive(Debug, Clone)]
 pub struct ReconnectConfig {
     /// Backoff intervals to try in order.
@@ -394,5 +444,229 @@ mod tests {
         assert!(!debug.contains("secret-api-key"), "{}", debug);
         assert!(!debug.contains("secret-jwt"), "{}", debug);
         assert!(debug.contains("http://localhost:54321"), "{}", debug);
+    }
+
+    #[test]
+    fn display_matches_the_wire_and_js_names() {
+        let states = [
+            (ChannelState::Closed, "closed"),
+            (ChannelState::Joining, "joining"),
+            (ChannelState::Joined, "joined"),
+            (ChannelState::Leaving, "leaving"),
+            (ChannelState::Errored, "errored"),
+        ];
+        for (state, name) in states {
+            assert_eq!(state.to_string(), name);
+        }
+        let statuses = [
+            (SubscriptionStatus::Subscribed, "SUBSCRIBED"),
+            (SubscriptionStatus::TimedOut, "TIMED_OUT"),
+            (SubscriptionStatus::Closed, "CLOSED"),
+            (SubscriptionStatus::ChannelError, "CHANNEL_ERROR"),
+        ];
+        for (status, name) in statuses {
+            assert_eq!(status.to_string(), name);
+        }
+        let events = [
+            (PostgresChangesEvent::All, "*"),
+            (PostgresChangesEvent::Insert, "INSERT"),
+            (PostgresChangesEvent::Update, "UPDATE"),
+            (PostgresChangesEvent::Delete, "DELETE"),
+        ];
+        for (event, name) in events {
+            assert_eq!(event.to_string(), name);
+            // Display and the serde names agree, both ways.
+            assert_eq!(serde_json::to_value(event).unwrap(), Value::from(name));
+            let back: PostgresChangesEvent = serde_json::from_value(Value::from(name)).unwrap();
+            assert_eq!(back, event);
+        }
+        assert!(serde_json::from_value::<PostgresChangesEvent>(Value::from("insert")).is_err());
+    }
+
+    #[test]
+    fn postgres_changes_filter_builders_and_serialization() {
+        let table = PostgresChangesFilter::new("public", "messages");
+        assert_eq!(table.event, "*");
+        assert_eq!(table.table.as_deref(), Some("messages"));
+        assert_eq!(table.filter, None);
+        // Absent table / filter are omitted from the join config.
+        assert_eq!(
+            serde_json::to_value(&table).unwrap(),
+            serde_json::json!({"event": "*", "schema": "public", "table": "messages"})
+        );
+
+        let filtered = PostgresChangesFilter::new("public", "messages")
+            .event(PostgresChangesEvent::Update)
+            .with_filter("id=eq.1");
+        assert_eq!(
+            serde_json::to_value(&filtered).unwrap(),
+            serde_json::json!({
+                "event": "UPDATE", "schema": "public", "table": "messages", "filter": "id=eq.1"
+            })
+        );
+
+        let schema =
+            PostgresChangesFilter::schema_only("audit").event(PostgresChangesEvent::Delete);
+        assert_eq!(
+            serde_json::to_value(&schema).unwrap(),
+            serde_json::json!({"event": "DELETE", "schema": "audit"})
+        );
+        let back: PostgresChangesFilter =
+            serde_json::from_value(serde_json::json!({"event": "*", "schema": "audit"})).unwrap();
+        assert_eq!(back.table, None);
+        assert_eq!(back.filter, None);
+    }
+
+    #[test]
+    fn realtime_config_builders() {
+        let config = RealtimeConfig::new("http://localhost:54321", "key");
+        assert_eq!(config.heartbeat_interval, Duration::from_secs(25));
+        assert_eq!(config.subscribe_timeout, Duration::from_secs(10));
+        assert_eq!(config.connect_timeout, Duration::from_secs(10));
+        assert_eq!(config.send_timeout, Duration::from_secs(10));
+        assert!(config.headers.is_empty());
+
+        let reconnect = ReconnectConfig {
+            intervals: vec![Duration::from_millis(5)],
+            fallback: Duration::from_millis(7),
+            max_attempts: None,
+        }
+        .with_max_attempts(Some(3));
+        let config = config
+            .with_connect_timeout(Duration::from_millis(100))
+            .with_send_timeout(Duration::from_millis(200))
+            .with_reconnect(reconnect);
+        assert_eq!(config.connect_timeout, Duration::from_millis(100));
+        assert_eq!(config.send_timeout, Duration::from_millis(200));
+        assert_eq!(config.reconnect.max_attempts, Some(3));
+        assert_eq!(config.reconnect.delay_for(0), Duration::from_millis(5));
+        assert_eq!(config.reconnect.delay_for(1), Duration::from_millis(7));
+        assert_eq!(
+            config
+                .reconnect
+                .clone()
+                .with_max_attempts(None)
+                .max_attempts,
+            None
+        );
+
+        // No intervals at all: every attempt uses the fallback.
+        let only_fallback = ReconnectConfig {
+            intervals: vec![],
+            fallback: Duration::from_millis(9),
+            max_attempts: None,
+        };
+        assert_eq!(only_fallback.delay_for(0), Duration::from_millis(9));
+    }
+
+    #[test]
+    fn join_payload_wire_format() {
+        let payload = JoinPayload {
+            config: JoinConfig {
+                broadcast: BroadcastConfig {
+                    ack: true,
+                    self_send: false,
+                },
+                presence: PresenceConfig {
+                    key: "user-1".into(),
+                    enabled: true,
+                },
+                postgres_changes: vec![PostgresChangesFilter::new("public", "a")],
+                private: true,
+            },
+            access_token: None,
+        };
+        // `self_send` is `self` on the wire; no access_token key when None.
+        assert_eq!(
+            serde_json::to_value(&payload).unwrap(),
+            serde_json::json!({"config": {
+                "broadcast": {"ack": true, "self": false},
+                "presence": {"key": "user-1", "enabled": true},
+                "postgres_changes": [{"event": "*", "schema": "public", "table": "a"}],
+                "private": true,
+            }})
+        );
+        let with_token = JoinPayload {
+            access_token: Some("jwt".into()),
+            ..payload
+        };
+        assert_eq!(
+            serde_json::to_value(&with_token).unwrap()["access_token"],
+            "jwt"
+        );
+
+        // `private` and `presence.enabled` default to false when absent.
+        let decoded: JoinPayload = serde_json::from_value(serde_json::json!({"config": {
+            "broadcast": {"ack": false, "self": true},
+            "presence": {"key": ""},
+            "postgres_changes": [],
+        }}))
+        .unwrap();
+        assert!(!decoded.config.private);
+        assert!(!decoded.config.presence.enabled);
+        assert!(decoded.config.broadcast.self_send);
+        assert_eq!(decoded.access_token, None);
+    }
+
+    #[test]
+    fn presence_and_change_payload_serde() {
+        // Unknown meta fields are kept in `data` (flatten), refs are split out.
+        let meta: PresenceMeta = serde_json::from_value(
+            serde_json::json!({"phx_ref": "r1", "phx_ref_prev": "r0", "status": "online"}),
+        )
+        .unwrap();
+        assert_eq!(meta.phx_ref.as_deref(), Some("r1"));
+        assert_eq!(meta.phx_ref_prev.as_deref(), Some("r0"));
+        assert_eq!(meta.data, serde_json::json!({"status": "online"}));
+        let bare: PresenceMeta = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(bare.phx_ref, None);
+
+        let diff: PresenceDiff = serde_json::from_value(serde_json::json!({
+            "joins": {"u1": {"metas": [{"phx_ref": "a"}]}},
+            "leaves": {},
+        }))
+        .unwrap();
+        assert_eq!(diff.joins["u1"].metas.len(), 1);
+        assert!(diff.leaves.is_empty());
+
+        // Optional change fields default when the server omits them.
+        let change: PostgresChangePayload = serde_json::from_value(serde_json::json!({
+            "schema": "public", "table": "a", "type": "DELETE",
+        }))
+        .unwrap();
+        assert_eq!(change.change_type, "DELETE");
+        assert!(change.columns.is_empty());
+        assert_eq!(change.record, None);
+        assert_eq!(change.commit_timestamp, None);
+        let column: ColumnInfo =
+            serde_json::from_value(serde_json::json!({"name": "id", "type": "int8"})).unwrap();
+        assert_eq!(column.column_type, "int8");
+    }
+
+    #[test]
+    fn phoenix_message_ref_field_names() {
+        let msg = PhoenixMessage {
+            event: "phx_join".into(),
+            topic: "realtime:room".into(),
+            payload: serde_json::json!({}),
+            msg_ref: Some("2".into()),
+            join_ref: Some("1".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&msg).unwrap(),
+            serde_json::json!({
+                "event": "phx_join", "topic": "realtime:room", "payload": {},
+                "ref": "2", "join_ref": "1",
+            })
+        );
+        // Server frames carry `"ref": null` and may omit join_ref.
+        let decoded: PhoenixMessage = serde_json::from_str(
+            r#"{"event":"broadcast","topic":"realtime:room","payload":{},"ref":null}"#,
+        )
+        .unwrap();
+        assert_eq!(decoded.msg_ref, None);
+        assert_eq!(decoded.join_ref, None);
+        // Missing required fields are a decode error, not a panic.
+        assert!(serde_json::from_str::<PhoenixMessage>(r#"{"event":"x"}"#).is_err());
     }
 }

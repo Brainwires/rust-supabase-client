@@ -1060,3 +1060,158 @@ mod tests {
         assert!(parts.build_sql().is_err());
     }
 }
+
+/// Property tests: user-supplied values only ever reach the SQL as `$n`
+/// placeholders bound through the parameter list, never as SQL text.
+#[cfg(test)]
+mod value_binding_proptests {
+    use crate::filter::Filterable;
+    use crate::sql::{ParamStore, SqlParam, SqlParts, TextSearchType};
+    use crate::{QueryBackend, QueryBuilder};
+    use proptest::prelude::*;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use supabase_client_core::Row;
+
+    fn qb() -> QueryBuilder {
+        QueryBuilder::new(
+            QueryBackend::Rest {
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
+                base_url: Arc::from("http://localhost"),
+                api_key: Arc::from("key"),
+                access_token: None,
+                schema: "public".to_string(),
+            },
+            "public".into(),
+            "t".into(),
+        )
+    }
+
+    /// Every `$n` in `sql` (`n` = the digits after `$`).
+    fn placeholders(sql: &str) -> Vec<usize> {
+        let bytes = sql.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'$' {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end > start {
+                    out.push(sql[start..end].parse().unwrap());
+                }
+                i = end.max(start);
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// Placeholders are exactly `$1..=$n` for the `n` bound params, and the
+    /// bound text params are exactly `values` (in order).
+    fn assert_bound(
+        sql: &str,
+        params: &ParamStore,
+        values: &[String],
+    ) -> Result<(), TestCaseError> {
+        let used: BTreeSet<usize> = placeholders(sql).into_iter().collect();
+        let expected: BTreeSet<usize> = (1..=params.params().len()).collect();
+        prop_assert_eq!(&used, &expected, "placeholders in {}", sql);
+        prop_assert_eq!(params.params().len(), values.len());
+        for (p, v) in params.params().iter().zip(values) {
+            match p {
+                SqlParam::Text(t) => prop_assert_eq!(t, v),
+                SqlParam::Json(serde_json::Value::String(t)) => prop_assert_eq!(t, v),
+                other => prop_assert!(false, "unexpected param {:?}", other),
+            }
+        }
+        Ok(())
+    }
+
+    /// Build the SQL for the same query shape twice, once with the user
+    /// values and once with inert ones: the SQL text must be identical.
+    fn sql_of(parts: &SqlParts) -> String {
+        parts.build_sql().expect("valid query")
+    }
+
+    fn select_sql(a: &str, b: &str, c: &str, d: &str, e: &str) -> (String, ParamStore) {
+        let s = qb()
+            .select("*")
+            .eq("name", a)
+            .like("title", b)
+            .in_("tag", vec![c, d])
+            .contains("tags", vec![e.to_string()])
+            .text_search("body", e, TextSearchType::Websearch, Some("english"))
+            .or_filter(|f| f.eq("x", a).ilike("y", b));
+        (sql_of(&s.parts), s.params)
+    }
+
+    fn row(name: &str, note: &str) -> Row {
+        let mut r = Row::new();
+        r.set("name", serde_json::json!(name));
+        r.set("note", serde_json::json!(note));
+        r
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn filter_values_are_only_placeholders(
+            a in any::<String>(),
+            b in any::<String>(),
+            c in any::<String>(),
+            d in any::<String>(),
+            e in any::<String>(),
+        ) {
+            let (sql, params) = select_sql(&a, &b, &c, &d, &e);
+            let (baseline, _) = select_sql("v", "v", "v", "v", "v");
+            prop_assert_eq!(&sql, &baseline);
+            let tagged = format!("USERVAL{a}");
+            prop_assert!(!sql.contains(&tagged));
+
+            let used: BTreeSet<usize> = placeholders(&sql).into_iter().collect();
+            // eq, like, in(2), contains, text_search, or(eq, ilike) = 8
+            prop_assert_eq!(params.params().len(), 8);
+            prop_assert_eq!(used, (1..=8).collect::<BTreeSet<_>>());
+            prop_assert!(matches!(params.get(0), Some(SqlParam::Text(t)) if *t == a));
+            prop_assert!(matches!(params.get(2), Some(SqlParam::Text(t)) if *t == c));
+            prop_assert!(matches!(params.get(4), Some(SqlParam::TextArray(v)) if v == &vec![e.clone()]));
+        }
+
+        #[test]
+        fn insert_and_update_values_are_only_placeholders(
+            name in any::<String>(),
+            note in any::<String>(),
+            id in any::<String>(),
+        ) {
+            let ins = qb().insert(row(&name, &note));
+            let ins_sql = sql_of(&ins.parts);
+            prop_assert_eq!(&ins_sql, &sql_of(&qb().insert(row("v", "v")).parts));
+            assert_bound(&ins_sql, &ins.params, &[name.clone(), note.clone()])?;
+
+            let many = qb().insert_many(vec![row(&name, &note), row(&note, &id)]);
+            let many_sql = sql_of(&many.parts);
+            prop_assert_eq!(
+                &many_sql,
+                &sql_of(&qb().insert_many(vec![row("v", "v"), row("v", "v")]).parts)
+            );
+            assert_bound(
+                &many_sql,
+                &many.params,
+                &[name.clone(), note.clone(), note.clone(), id.clone()],
+            )?;
+
+            let upd = qb().update(row(&name, &note)).eq("id", id.as_str());
+            let upd_sql = sql_of(&upd.parts);
+            prop_assert_eq!(
+                &upd_sql,
+                &sql_of(&qb().update(row("v", "v")).eq("id", "v").parts)
+            );
+            assert_bound(&upd_sql, &upd.params, &[name, note, id])?;
+        }
+    }
+}

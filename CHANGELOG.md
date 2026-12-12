@@ -7,6 +7,147 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-12
+
+### Security
+
+- Storage: a bucket id or object path with a tab, CR or LF inside a dot
+  segment (e.g. `".\t."`) resolved to `..` after URL parsing and sent the
+  request, with the API key, outside the bucket prefix. Such ids and paths
+  are now rejected with `StorageError::InvalidPath`, analytics namespace and
+  table names reject them too, and URL building strips them before the
+  dot-segment check.
+- Query: table, schema, column, function, parameter and constraint names
+  containing control characters (NUL, CR, LF, tab, DEL, C1), SQL comment
+  markers (`/*`, `*/`) or a backslash are rejected (previously only `"`,
+  `;` and `--`). The direct-SQL `qualified_table()` now quotes both parts.
+- Core: global `apikey`, `Authorization`, `Proxy-Authorization` and
+  `Cookie` headers set with `ClientBuilder::header` / `global_headers` are
+  marked sensitive, so they no longer print in `Debug` output of
+  `ClientBuilder`, `SupabaseClient` and `HttpClient`, and an invalid value
+  is no longer echoed in the `build()` error.
+
+### Added
+
+- Auth: `reset_password_for_email_with_options` (`ResetPasswordOptions {
+  redirect_to, captcha_token }`), `verify_otp_with_options`
+  (`VerifyOtpOptions { redirect_to, captcha_token }`) and
+  `update_user_with_options` (`UpdateUserOptions { email_redirect_to }`),
+  matching the auth-js options. Captcha tokens are sent as
+  `gotrue_meta_security.captcha_token`.
+- Storage: bucket lifecycle configuration (`get_bucket_lifecycle`,
+  `update_bucket_lifecycle`, `delete_bucket_lifecycle`) with
+  `BucketLifecycleConfiguration`, `LifecycleRule`, `LifecycleRuleStatus`,
+  `LifecycleFilter` and `NoncurrentVersionExpiration`, matching storage-js.
+  A bucket without a policy fails with
+  `StorageError::code() == Some("NoSuchLifecycleConfiguration")`.
+- Storage: `ResumableUpload::content_encoding` sends `contentEncoding` in
+  the TUS `Upload-Metadata`.
+- Functions: `FunctionsClient::with_region` sets a client-wide default
+  region; a per-call `InvokeOptions::region` wins and `FunctionRegion::Any`
+  sends none.
+- Realtime: `RealtimeChannel::http_send` always broadcasts over
+  `POST /realtime/v1/api/broadcast`, even while joined, and
+  `RealtimeClient::broadcast` sends a one-shot public broadcast without a
+  channel or WebSocket.
+- SDK prelude: the new auth option and storage lifecycle types.
+
+### Fixed
+
+- Auth: `update_user` with a new `email` in the PKCE flow sends
+  `code_challenge` and stores the verifier, so the confirmation link can be
+  completed with `exchange_code_for_session`; a failed request discards it.
+- Auth: admin `list_users` fills `next_page`, `last_page` and `total` from
+  GoTrue's `Link` and `X-Total-Count` response headers (malformed values are
+  ignored; body fields remain the fallback), instead of always `None`.
+- Auth: `sign_in_with_sso` in the PKCE flow sends `code_challenge` /
+  `code_challenge_method` and stores the verifier, so the SSO callback can
+  be completed with `exchange_code_for_session`; a failed request discards
+  it. A caller-supplied `code_challenge` is sent unchanged.
+- Auth: `link_identity` returns `AuthError::Serialization` when the
+  response has no `url`, instead of `Ok` with an empty URL.
+- Auth: `get_claims` calls arriving while the JWKS is being fetched now
+  wait for that fetch and verify locally, instead of falling back to
+  `GET /user`.
+- Auth: `refresh_session` with a refresh token this client already rotated
+  now returns the current session instead of re-sending the spent token,
+  which GoTrue's reuse detection could treat as token theft and revoke the
+  session.
+- GraphQL: responses with `"errors": null` are treated as having no
+  errors instead of failing to decode.
+- Realtime: `remove_channel` / `remove_all_channels` on an `Errored`
+  channel (after `phx_error` or a timed-out join) skipped `unsubscribe`, so
+  no `phx_leave` was sent and the status callback never got `Closed`. They
+  now have `unsubscribe` semantics in every state, like realtime-js
+  `removeChannel`; `remove_all_channels` removes every channel even if one
+  leave fails to send and returns the first error.
+- Realtime: HTTP broadcasts (`RealtimeClient::broadcast`,
+  `RealtimeChannel::http_send` and the `send_broadcast` fallback of a
+  channel that is not joined) are bounded by `RealtimeConfig::send_timeout`
+  as documented (the SDK sets it from `SupabaseClient::timeout()`), instead
+  of the subscribe / channel timeout.
+- Realtime: an access token changed with `set_auth` (or a session refresh)
+  while a `phx_join` was waiting for its reply never reached that channel:
+  the channel ended `Joined` with the old token and the new one was already
+  recorded as synced. The current token is now pushed as an `access_token`
+  frame as soon as such a join completes.
+- Storage: resumable (TUS) uploads failed against storage-api with 400
+  because every request carried a default `Content-Type: application/json`;
+  the header is now sent only with JSON bodies.
+
+### Changed
+
+- A global `Authorization` header (for third-party auth such as Clerk,
+  Auth0 or Firebase) now reaches PostgREST (queries, RPC, CSV, GeoJSON),
+  Storage and Edge Functions instead of being replaced, and wins over both
+  the API-key fallback and a signed-in user's token, as in supabase-js
+  `fetchWithAuth`. A global `apikey` likewise replaces the client key there.
+  `StorageClient::set_auth`, `FunctionsClient::set_auth` and
+  `InvokeOptions::authorization` still win.
+- Retries now match supabase-js postgrest-js: 1 s base delay capped at
+  30 s (was 500 ms / 10 s), `OPTIONS` is retried along with `GET`/`HEAD`,
+  network errors while sending (refused or reset connections, DNS
+  failures) are retried but timeouts (including the connect timeout) are
+  not, and each retry carries `X-Retry-Count`. Kept on purpose: equal
+  jitter and a `Retry-After` capped at `max_delay`.
+- Realtime: a timed-out first subscribe now keeps the channel and retries
+  with backoff, reporting `TimedOut` through the status callback
+  (realtime-js parity); `subscribe()` returns the channel instead of
+  `SubscribeTimeout`.
+
+### Tests and CI
+
+- New tests across all crates, including:
+  - property tests: SQL values never reach SQL text, filter values
+    round-trip through the URL, storage paths never escape the bucket, the
+    Phoenix frame codec round-trips and the realtime reader never panics
+  - a JWT attack matrix (`alg: none`, algorithm confusion, key-type
+    mismatch, broken JWKS, concurrent refetch)
+  - success paths for the full auth admin API
+  - realtime presence, subscribe timeout, reconnect schedule and
+    `postgres_changes` routing
+  - TUS conflict and cross-origin cases
+  - derive compile-fail tests
+- Fixed sleeps in the auth and realtime tests were replaced with
+  event-driven waits.
+- CI runs the new `offline` and `derive_ui` suites, enforces a 90%
+  line-coverage floor, and runs cargo-mutants nightly on query, auth and
+  the realtime protocol.
+- New offline `hardening` suites for auth (wiremock, exact request shapes
+  for every public flow) and realtime (mock Phoenix server: routing,
+  presence, auth pushes, lifecycle, malformed frames, HTTP broadcast); the
+  nightly mutation run uses them.
+- New live tests for the 0.4.1 features (bucket lifecycle, TUS
+  `contentEncoding`, HTTP broadcast, functions region, auth options, global
+  `Authorization` precedence in PostgREST).
+- The live test stack starts on Supabase CLI 3.x again (`[inbucket]` is now
+  `[local_smtp]`).
+
+### Documentation
+
+- Every public item in every crate is documented; `#![warn(missing_docs)]`
+  is on in all library crates.
+
 ## [0.4.0] - 2026-12-11
 
 ### Breaking changes

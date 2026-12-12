@@ -149,6 +149,39 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    /// The single request the mock received, checked for the auth headers,
+    /// the exact `Prefer` header, the exact query string and the JSON body.
+    async fn check_request(
+        server: &MockServer,
+        prefer: &str,
+        query: Option<&str>,
+        body: Option<JsonValue>,
+    ) {
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        let r = &reqs[0];
+        let values = |name: &str| -> Vec<String> {
+            r.headers
+                .get_all(name)
+                .iter()
+                .map(|v| v.to_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(values("apikey"), ["test-key"]);
+        assert_eq!(values("authorization"), ["Bearer test-key"]);
+        assert_eq!(values("prefer"), [prefer]);
+        assert_eq!(r.url.query(), query);
+        match body {
+            Some(expected) => {
+                assert_eq!(
+                    serde_json::from_slice::<JsonValue>(&r.body).unwrap(),
+                    expected
+                )
+            }
+            None => assert!(r.body.is_empty()),
+        }
+    }
+
     fn make_upsert_builder() -> UpsertBuilder<JsonValue> {
         let mut parts = SqlParts::new(SqlOperation::Upsert, "public", "users");
         let mut params = ParamStore::new();
@@ -275,6 +308,13 @@ mod tests {
         };
 
         let resp = builder.execute().await;
+        check_request(
+            &mock_server,
+            "resolution=merge-duplicates,return=representation",
+            Some("on_conflict=id"),
+            Some(serde_json::json!({"id": 1, "name": "Alice"})),
+        )
+        .await;
         assert!(resp.is_ok());
         assert_eq!(resp.data.len(), 1);
         assert_eq!(resp.data[0]["name"], "Alice");
@@ -315,6 +355,13 @@ mod tests {
         };
 
         let resp = builder.execute().await;
+        check_request(
+            &mock_server,
+            "resolution=merge-duplicates,return=minimal",
+            Some("on_conflict=id"),
+            Some(serde_json::json!({"id": 1, "name": "Alice"})),
+        )
+        .await;
         assert!(resp.is_err());
         match resp.error.as_ref().unwrap() {
             supabase_client_core::SupabaseError::PostgRest {
@@ -361,6 +408,13 @@ mod tests {
         };
 
         let resp = builder.execute().await;
+        check_request(
+            &mock_server,
+            "resolution=merge-duplicates,return=minimal",
+            Some("on_conflict=id"),
+            Some(serde_json::json!({"id": 1, "name": "Alice"})),
+        )
+        .await;
         assert!(resp.is_ok());
         assert!(resp.data.is_empty());
     }
