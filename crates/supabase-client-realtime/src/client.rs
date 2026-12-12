@@ -18,8 +18,8 @@ use crate::presence;
 use crate::protocol::{self, match_server_bindings, reply_error_reason, reply_status, RefCounter};
 use crate::transport::{self, WsMessage, WsRead, WsSink};
 use crate::types::{
-    BroadcastConfig, ChannelState, PhoenixMessage, PostgresChangePayload, PostgresChangesEvent,
-    PresenceDiff, RealtimeConfig, SubscriptionStatus,
+    BroadcastConfig, ChannelState, PhoenixMessage, PostgresChangePayload, PresenceDiff,
+    RealtimeConfig, SubscriptionStatus,
 };
 
 // ── ClientSender ──────────────────────────────────────────────────────────────
@@ -1556,22 +1556,8 @@ async fn handle_postgres_changes(inner: &RealtimeClientInner, msg: PhoenixMessag
         return;
     };
 
-    // Parse the payload — the actual data is nested under the message
-    let data = &msg.payload;
-
-    // Extract ids from the payload to match with filter_index
-    let ids_val = data.get("ids").and_then(|v| v.as_array());
-
-    // Parse the postgres change payload from the "data" field
-    let change_data = match data.get("data") {
-        Some(d) => d,
-        None => {
-            // Sometimes the payload IS the data directly
-            data
-        }
-    };
-
-    let payload: PostgresChangePayload = match serde_json::from_value(change_data.clone()) {
+    // The change is nested under `data` (or is the payload itself).
+    let payload: PostgresChangePayload = match protocol::decode_postgres_change(&msg.payload) {
         Ok(p) => p,
         Err(e) => {
             warn!(error = %e, "Failed to parse postgres change payload");
@@ -1585,20 +1571,9 @@ async fn handle_postgres_changes(inner: &RealtimeClientInner, msg: PhoenixMessag
     // the event type alone decisive (realtime-js semantics).
     let matched_indices: Option<Vec<usize>> = {
         let id_map = channel.inner.pg_change_id_map.read().await;
-        if id_map.is_empty() {
-            None
-        } else {
-            Some(
-                ids_val
-                    .map(|ids| {
-                        ids.iter()
-                            .filter_map(|id| id.as_u64())
-                            .filter_map(|server_id| id_map.get(&server_id).copied())
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            )
-        }
+        protocol::postgres_change_indices(&msg.payload, id_map.is_empty(), |server_id| {
+            id_map.get(&server_id).copied()
+        })
     };
 
     // Dispatch to matching bindings
@@ -1616,12 +1591,7 @@ async fn handle_postgres_changes(inner: &RealtimeClientInner, msg: PhoenixMessag
                 .is_none_or(|matched| matched.contains(filter_index));
 
             // Check event type matches
-            let event_matches = match event {
-                PostgresChangesEvent::All => true,
-                PostgresChangesEvent::Insert => payload.change_type == "INSERT",
-                PostgresChangesEvent::Update => payload.change_type == "UPDATE",
-                PostgresChangesEvent::Delete => payload.change_type == "DELETE",
-            };
+            let event_matches = protocol::postgres_event_matches(*event, &payload.change_type);
 
             if matches_id && event_matches {
                 guarded(channel.topic(), "postgres_changes", || {
@@ -1637,12 +1607,7 @@ async fn handle_broadcast(inner: &RealtimeClientInner, msg: PhoenixMessage) {
         return;
     };
 
-    let event = msg
-        .payload
-        .get("event")
-        .and_then(|e| e.as_str())
-        .unwrap_or("");
-    let payload = msg.payload.get("payload").cloned().unwrap_or(json!({}));
+    let (event, payload) = protocol::broadcast_parts(&msg.payload);
 
     let bindings = channel.inner.registry.bindings.read().await;
     for binding in bindings.iter() {
@@ -1651,7 +1616,7 @@ async fn handle_broadcast(inner: &RealtimeClientInner, msg: PhoenixMessage) {
             callback,
         } = binding
         {
-            if bind_event == "*" || bind_event.eq_ignore_ascii_case(event) {
+            if protocol::broadcast_event_matches(bind_event, event) {
                 guarded(channel.topic(), "broadcast", || callback(payload.clone()));
             }
         }
@@ -1809,14 +1774,7 @@ async fn handle_system(inner: &RealtimeClientInner, msg: PhoenixMessage) {
         return;
     };
 
-    let status = msg.payload.get("status").and_then(|s| s.as_str());
-    if status == Some("error") {
-        let message = msg
-            .payload
-            .get("message")
-            .and_then(|m| m.as_str())
-            .map(str::to_owned)
-            .unwrap_or_else(|| msg.payload.to_string());
+    if let Some(message) = protocol::system_error_message(&msg.payload) {
         notify_status(
             &channel,
             SubscriptionStatus::ChannelError,
@@ -2121,7 +2079,8 @@ mod reader_fuzz {
     use crate::channel::ChannelInner;
     use crate::protocol::tests::arb_json;
     use crate::types::{
-        JoinConfig, JoinPayload, PostgresChangesFilter, PresenceConfig, PresenceState,
+        JoinConfig, JoinPayload, PostgresChangesEvent, PostgresChangesFilter, PresenceConfig,
+        PresenceState,
     };
 
     /// A client with one joined channel `realtime:room` that has every kind

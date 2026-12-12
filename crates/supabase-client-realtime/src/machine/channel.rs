@@ -26,7 +26,9 @@ use crate::error::RealtimeError;
 use crate::protocol::{
     self, join_reply_bindings, match_server_bindings, reply_error_reason, reply_status,
 };
-use crate::types::{ChannelState, JoinConfig, JoinPayload, SubscriptionStatus};
+use crate::types::{
+    ChannelState, JoinConfig, JoinPayload, PresenceDiff, PresenceState, SubscriptionStatus,
+};
 
 /// One registered channel.
 #[derive(Debug)]
@@ -38,7 +40,7 @@ pub(crate) struct ChannelSm {
     /// Join configuration (its `access_token` is only the initial value of
     /// [`Self::token`]).
     pub(crate) join: JoinSpec,
-    /// Bindings, in `BindingId` order (routing uses them in phase 3).
+    /// Bindings, in `BindingId` order (routing dispatches to them).
     pub(crate) bindings: Vec<BindingSpec>,
     /// Join (and ack) timeout.
     pub(crate) timeout: Duration,
@@ -67,6 +69,17 @@ pub(crate) struct ChannelSm {
     /// Server-assigned `postgres_changes` ids → `filter_index`, from the
     /// last `ok` join reply.
     pub(crate) pg_id_map: BTreeMap<u64, usize>,
+    /// Presence state of the channel (the old `presence_state`). Kept
+    /// across rejoins, as before: the next `presence_state` is diffed
+    /// against it.
+    pub(crate) presence: PresenceState,
+    /// `join_ref` of the join whose `presence_state` was applied last (the
+    /// old `presence_join_ref`). While it differs from [`Self::join_ref`]
+    /// (or is `None`), diffs go to [`Self::pending_diffs`].
+    pub(crate) presence_join_ref: Option<u64>,
+    /// Diffs that arrived before the current join's `presence_state`, in
+    /// arrival order (realtime-js `pendingDiffs`).
+    pub(crate) pending_diffs: Vec<PresenceDiff>,
 }
 
 impl ChannelSm {
@@ -164,6 +177,9 @@ impl Machine {
                 rejoin_timer: None,
                 subscribe_op: Some(op),
                 pg_id_map: BTreeMap::new(),
+                presence: PresenceState::new(),
+                presence_join_ref: None,
+                pending_diffs: Vec::new(),
             },
         );
         self.topics.insert(topic.clone(), id);
@@ -275,8 +291,8 @@ impl Machine {
         self.complete(op, Ok(OpOk::Unit));
     }
 
-    /// `Track`: a presence `track` frame on a `Joined` channel (presence
-    /// state itself is routed in phase 3).
+    /// `Track`: a presence `track` frame on a `Joined` channel (the
+    /// presence state itself comes back through `route.rs`).
     pub(super) fn cmd_track(&mut self, now: Now, op: OpId, id: ChannelId, payload: Value) {
         let _ = now;
         self.send_on_joined(op, id, |topic, join_ref, refs| {
@@ -866,7 +882,12 @@ impl Machine {
     }
 
     /// Queue a status callback.
-    fn status(&mut self, id: ChannelId, status: SubscriptionStatus, error: Option<RealtimeError>) {
+    pub(super) fn status(
+        &mut self,
+        id: ChannelId,
+        status: SubscriptionStatus,
+        error: Option<RealtimeError>,
+    ) {
         self.emit(Output::Status {
             channel: id,
             status,

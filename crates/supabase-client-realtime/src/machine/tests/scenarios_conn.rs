@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::harness::{ms, secs, Harness};
+use super::harness::{ms, secs, spec, Harness, JOIN_TIMEOUT};
 use crate::error::RealtimeError;
 use crate::machine::conn::{ConnectKind, Heartbeat};
-use crate::machine::{ChannelId, Command, ConnState, LostReason, OpId, OpOk, Pending, TimerKind};
-use crate::types::ReconnectConfig;
+use crate::machine::{ChannelId, Command, ConnState, LostReason, OpId, OpOk};
+use crate::types::{BroadcastConfig, ReconnectConfig, SubscriptionStatus};
 
 /// The default reconnect schedule: intervals then the fallback.
 const DEFAULT_SCHEDULE: [Duration; 6] = [secs(1), secs(2), secs(5), secs(10), secs(10), secs(10)];
@@ -642,43 +642,56 @@ fn frames_while_not_open_are_dropped() {
 
 // ── Pending replies ───────────────────────────────────────────────────────────
 
-/// White-box: a pending ack (phase 3 inserts them) fails with
-/// `ConnectionClosed` when the connection is lost or closed, and its
+/// A pending ack (an acknowledged broadcast on a joined channel) fails
+/// with `ConnectionClosed` when the connection is lost or closed, and its
 /// deadline goes with it.
 #[test]
 fn pending_replies_fail_on_lost_and_on_disconnect() {
-    fn insert_pending_ack(h: &mut Harness, reference: u64, op: OpId) {
-        let timer = h
-            .machine
-            .timers
-            .arm(h.now + secs(10), TimerKind::AckTimeout { reference });
-        h.machine.pending.insert(
-            reference,
-            Pending::Ack {
-                op,
-                channel: ChannelId(1),
-                timer,
-            },
-        );
-        h.machine.check_invariants().unwrap();
+    /// Join `realtime:room` with `broadcast.ack` on.
+    fn ack_channel(h: &mut Harness) -> ChannelId {
+        let mut join = spec();
+        join.broadcast = BroadcastConfig {
+            ack: true,
+            self_send: false,
+        };
+        let op = h.subscribe_with("realtime:room", join, vec![], JOIN_TIMEOUT);
+        let frame = h.expect_join("realtime:room");
+        let id = h.channel_id("realtime:room").expect("registered");
+        h.reply_ok(&frame, json!({}));
+        h.expect_status(id, SubscriptionStatus::Subscribed);
+        assert_eq!(h.expect_subscribed(op), id);
+        h.expect_nothing();
+        id
+    }
+    /// Send an acknowledged broadcast; returns its op and ref.
+    fn broadcast(h: &mut Harness, channel: ChannelId) -> (OpId, String) {
+        let op = h.command(|op| Command::Broadcast {
+            op,
+            channel,
+            event: "e".to_string(),
+            payload: json!({}),
+        });
+        let frame = h.expect_sent("broadcast", "realtime:room");
+        h.expect_nothing();
+        (op, frame.msg_ref.expect("broadcast ref"))
     }
 
     // Lost connection: every pending ack completes, in ref order.
     let mut h = Harness::with_defaults();
     h.connect_ok();
-    let (a, b) = (h.alloc_op(), h.alloc_op());
-    insert_pending_ack(&mut h, 7, a);
-    insert_pending_ack(&mut h, 3, b);
+    let room = ack_channel(&mut h);
+    let (a, _) = broadcast(&mut h, room);
+    let (b, _) = broadcast(&mut h, room);
     assert_eq!(h.machine.pending().len(), 2);
     h.drop_connection(LostReason::Eof);
     h.expect_snapshot_connected(false);
     h.expect_close_socket();
     assert!(matches!(
-        h.expect_complete_err(b),
+        h.expect_complete_err(a),
         RealtimeError::ConnectionClosed
     ));
     assert!(matches!(
-        h.expect_complete_err(a),
+        h.expect_complete_err(b),
         RealtimeError::ConnectionClosed
     ));
     h.expect_nothing();
@@ -686,14 +699,16 @@ fn pending_replies_fail_on_lost_and_on_disconnect() {
     assert_eq!(h.machine.timers().len(), 1, "only the backoff remains");
     h.assert_all_ops_completed_once();
 
-    // Disconnect: same, before the disconnect itself completes.
+    // Disconnect: same, after the channel is closed and before the
+    // disconnect itself completes.
     let mut h = Harness::with_defaults();
     h.connect_ok();
-    let a = h.alloc_op();
-    insert_pending_ack(&mut h, 5, a);
+    let room = ack_channel(&mut h);
+    let (a, _) = broadcast(&mut h, room);
     let op = h.disconnect();
     h.expect_snapshot_connected(false);
     h.expect_close_socket();
+    h.expect_status(room, SubscriptionStatus::Closed);
     assert!(matches!(
         h.expect_complete_err(a),
         RealtimeError::ConnectionClosed
@@ -708,19 +723,21 @@ fn pending_replies_fail_on_lost_and_on_disconnect() {
     // lenient spelling or another ref does not.
     let mut h = Harness::with_defaults();
     h.connect_ok();
-    let a = h.alloc_op();
-    insert_pending_ack(&mut h, 5, a);
-    h.server_reply_ok("realtime:room", "05", json!({}));
-    h.server_reply_ok("realtime:room", "+5", json!({}));
-    h.server_reply_ok("realtime:room", "6", json!({}));
+    let room = ack_channel(&mut h);
+    let (a, reference) = broadcast(&mut h, room);
+    let n: u64 = reference.parse().unwrap();
+    h.server_reply_ok("realtime:room", &format!("0{n}"), json!({}));
+    h.server_reply_ok("realtime:room", &format!("+{n}"), json!({}));
+    h.server_reply_ok("realtime:room", &(n + 1).to_string(), json!({}));
     h.server_reply_ok("realtime:room", "", json!({}));
     h.expect_nothing();
     assert_eq!(h.machine.pending().len(), 1);
-    h.server_reply_ok("realtime:room", "5", json!({}));
-    assert_eq!(h.completions_of(a), 1, "phase 3 completes it for real");
-    h.log.clear();
+    h.server_reply_ok("realtime:room", &reference, json!({}));
+    assert_eq!(h.expect_complete_ok(a), OpOk::Unit);
+    h.expect_nothing();
     assert!(h.machine.pending().is_empty());
     assert_eq!(h.machine.timers().len(), 1, "only the heartbeat remains");
+    h.assert_all_ops_completed_once();
 }
 
 // ── Session token ─────────────────────────────────────────────────────────────
@@ -809,23 +826,23 @@ fn every_op_completes_exactly_once_across_a_mixed_sequence() {
     assert_eq!(h.machine.poll_timeout(), None);
 }
 
+/// Every command is implemented: a `Broadcast` for a channel the machine
+/// does not know completes once with the HTTP fallback marker and touches
+/// nothing else.
 #[test]
-fn later_phase_commands_complete_once_with_not_yet_implemented() {
+fn broadcast_on_an_unknown_channel_completes_once_with_use_http() {
     let mut h = Harness::with_defaults();
     h.connect_ok();
-    // Broadcast (phase 3) is the only command left unimplemented.
     let op = h.command(|op| Command::Broadcast {
         op,
         channel: ChannelId(1),
         event: "e".to_string(),
         payload: json!({}),
     });
-    match h.expect_complete_err(op) {
-        RealtimeError::Internal(reason) => assert_eq!(reason, "not yet implemented"),
-        other => panic!("{op:?}: {other:?}"),
-    }
+    assert_eq!(h.expect_complete_ok(op), OpOk::UseHttp);
     h.expect_nothing();
     assert!(h.machine.is_open(), "the connection is untouched");
+    assert!(h.machine.pending().is_empty());
     h.assert_all_ops_completed_once();
 }
 

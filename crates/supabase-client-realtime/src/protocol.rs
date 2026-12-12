@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::{json, Value};
 use tracing::warn;
 
-use crate::types::{JoinPayload, PhoenixMessage, PostgresChangesFilter};
+use crate::types::{
+    JoinPayload, PhoenixMessage, PostgresChangePayload, PostgresChangesEvent, PostgresChangesFilter,
+};
 
 /// Atomic counter for generating unique message reference IDs.
 pub(crate) struct RefCounter {
@@ -244,6 +246,85 @@ pub(crate) fn match_server_bindings(
         }
     }
     Ok(id_map)
+}
+
+// ── Incoming events ───────────────────────────────────────────────────────────
+//
+// Pure readers of server-pushed frames, shared by the client and the
+// sans-IO machine so both route exactly alike.
+
+/// Event name and inner payload of an incoming `broadcast` frame. A missing
+/// (or non-string) event is `""`; a missing inner payload is `{}`.
+pub(crate) fn broadcast_parts(payload: &Value) -> (&str, Value) {
+    let event = payload.get("event").and_then(|e| e.as_str()).unwrap_or("");
+    let inner = payload.get("payload").cloned().unwrap_or(json!({}));
+    (event, inner)
+}
+
+/// Whether a broadcast binding for `binding` receives `event`: `"*"`
+/// matches every event, anything else matches case-insensitively.
+pub(crate) fn broadcast_event_matches(binding: &str, event: &str) -> bool {
+    binding == "*" || binding.eq_ignore_ascii_case(event)
+}
+
+/// Decode the change of a `postgres_changes` frame: from its `data` field,
+/// or from the payload itself when there is no `data` wrapper.
+pub(crate) fn decode_postgres_change(
+    payload: &Value,
+) -> Result<PostgresChangePayload, serde_json::Error> {
+    let change_data = payload.get("data").unwrap_or(payload);
+    serde_json::from_value(change_data.clone())
+}
+
+/// The filter indices a `postgres_changes` frame is for. `None` when the
+/// join reply listed no server ids (`map_is_empty`): the event type alone
+/// then decides. Otherwise the indices of the numeric `ids` the frame
+/// carries that `lookup` knows (none when it carries no `ids` array), as
+/// realtime-js does.
+pub(crate) fn postgres_change_indices(
+    payload: &Value,
+    map_is_empty: bool,
+    lookup: impl Fn(u64) -> Option<usize>,
+) -> Option<Vec<usize>> {
+    if map_is_empty {
+        return None;
+    }
+    let ids = payload.get("ids").and_then(|v| v.as_array());
+    Some(
+        ids.map(|ids| {
+            ids.iter()
+                .filter_map(|id| id.as_u64())
+                .filter_map(&lookup)
+                .collect()
+        })
+        .unwrap_or_default(),
+    )
+}
+
+/// Whether a `postgres_changes` binding for `event` receives a change of
+/// `change_type` (`INSERT` / `UPDATE` / `DELETE`, compared exactly).
+pub(crate) fn postgres_event_matches(event: PostgresChangesEvent, change_type: &str) -> bool {
+    match event {
+        PostgresChangesEvent::All => true,
+        PostgresChangesEvent::Insert => change_type == "INSERT",
+        PostgresChangesEvent::Update => change_type == "UPDATE",
+        PostgresChangesEvent::Delete => change_type == "DELETE",
+    }
+}
+
+/// The error a `system` frame reports, if its `status` is `"error"`: its
+/// `message`, otherwise the whole payload as JSON text.
+pub(crate) fn system_error_message(payload: &Value) -> Option<String> {
+    if payload.get("status").and_then(|s| s.as_str()) != Some("error") {
+        return None;
+    }
+    Some(
+        payload
+            .get("message")
+            .and_then(|m| m.as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| payload.to_string()),
+    )
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

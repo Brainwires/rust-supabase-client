@@ -176,3 +176,4 @@ Cargo features unify across the dependency graph and must be purely additive.
 4. **Redundant first token push.** The first heartbeat sync after a session slot is observed re-pushes the
    token that every channel already joined with (the old `synced_token` starts empty). Seed the synced
    token when joins go out. This changes observable frames, so update the hardening test that pins it.
+5. Consider dropping data frames (broadcast/postgres_changes/system) whose join_ref belongs to a previous join — currently delivered for old-client and realtime-js parity.

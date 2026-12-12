@@ -224,6 +224,9 @@ struct Oracle {
     registered: BTreeMap<ChannelId, ChannelState>,
     /// Every `phx_join` sent per topic, in order.
     joins: BTreeMap<String, Vec<PhoenixMessage>>,
+    /// The step is a `system` frame: it may report `ChannelError` without
+    /// a state change (routing, phase 3).
+    system_frame: bool,
 }
 
 impl Oracle {
@@ -346,6 +349,13 @@ fn check(
                 );
                 *known.unwrap() = state;
             }
+            Output::Snapshot(SnapshotDelta::Presence { channel, .. }) => {
+                prop_assert!(
+                    oracle.registered.contains_key(&channel),
+                    "presence snapshot for unregistered {:?}",
+                    channel
+                );
+            }
             Output::Snapshot(SnapshotDelta::ChannelUnregistered { channel }) => {
                 prop_assert!(
                     oracle.registered.remove(&channel).is_some(),
@@ -413,7 +423,8 @@ fn check(
                     SubscriptionStatus::ChannelError => {
                         prop_assert!(error.is_some());
                         prop_assert!(
-                            gone || oracle.registered.get(&channel) == Some(&ChannelState::Errored),
+                            gone || oracle.system_frame
+                                || oracle.registered.get(&channel) == Some(&ChannelState::Errored),
                             "ChannelError while {:?}",
                             oracle.registered.get(&channel)
                         );
@@ -429,7 +440,19 @@ fn check(
                 }
                 statuses.push((channel, status));
             }
-            Output::Dispatch { .. } => prop_assert!(false, "dispatch before phase 3"),
+            Output::Dispatch {
+                channel, binding, ..
+            } => {
+                // Routing itself is checked by `proptest_route`; here only
+                // that it targets a live binding.
+                let sm = h.machine.channel(channel);
+                prop_assert!(sm.is_some(), "dispatch to unregistered {:?}", channel);
+                prop_assert!(
+                    (binding.0 as usize) < sm.unwrap().bindings.len(),
+                    "dispatch to unknown binding {:?}",
+                    binding
+                );
+            }
         }
     }
     prop_assert_eq!(
@@ -515,7 +538,10 @@ fn run(config: RealtimeConfig, steps: Vec<Step>) -> Result<(), TestCaseError> {
                     .unwrap_or_else(|| "1".to_string());
                 h.ack_heartbeat(&reference);
             }
-            Step::Garbage(msg) => h.frame(msg),
+            Step::Garbage(msg) => {
+                oracle.system_frame = msg.event == "system";
+                h.frame(msg);
+            }
             Step::Observe(token) => h.observe_token(token.as_deref()),
             Step::Advance(by) => {
                 let target = h.now + ms(by);
@@ -672,6 +698,7 @@ fn run(config: RealtimeConfig, steps: Vec<Step>) -> Result<(), TestCaseError> {
             }
         }
         check(&mut h, &mut oracle, &snapshot, expect, &config)?;
+        oracle.system_frame = false;
     }
 
     // Flush: a final Disconnect completes whatever is still pending, then

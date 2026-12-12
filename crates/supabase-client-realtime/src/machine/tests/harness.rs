@@ -3,7 +3,7 @@
 //! advances, checks the machine's invariants after every step and tracks
 //! that every operation completes exactly once.
 //!
-//! Channel snapshot deltas (`SnapshotDelta::Channel*`) are bookkeeping for
+//! Channel snapshot deltas (`SnapshotDelta::Channel*`, `Presence`) are bookkeeping for
 //! the driver's sync getters; the `expect_*` assertions skip over them and
 //! collect them in [`Harness::channel_snapshots`], so scenarios assert on
 //! frames, statuses and completions. `log` itself keeps the raw order.
@@ -22,8 +22,8 @@ use serde_json::{json, Value};
 
 use crate::error::RealtimeError;
 use crate::machine::{
-    BindingSpec, ChannelId, Command, JoinSpec, LostReason, Machine, Now, OpId, OpOk, Output,
-    SnapshotDelta,
+    BindingSpec, ChannelId, Command, DispatchEvent, JoinSpec, LostReason, Machine, Now, OpId, OpOk,
+    Output, SnapshotDelta,
 };
 use crate::types::{
     BroadcastConfig, ChannelState, PhoenixMessage, PresenceConfig, RealtimeConfig,
@@ -630,7 +630,7 @@ impl Harness {
     pub fn expect_subscribed(&mut self, op: OpId) -> ChannelId {
         match self.expect_complete_ok(op) {
             OpOk::Subscribed(id) => id,
-            OpOk::Unit => panic!("{op:?} completed with Unit, expected Subscribed"),
+            other => panic!("{op:?} completed with {other:?}, expected Subscribed"),
         }
     }
 
@@ -685,6 +685,40 @@ impl Harness {
         match self.pop(&what) {
             Output::Snapshot(SnapshotDelta::Connected(got)) if got == connected => {}
             other => self.unexpected(&what, &other),
+        }
+    }
+
+    /// The next output is a dispatch to binding `binding` of `channel`;
+    /// returns its event.
+    pub fn expect_dispatch(&mut self, channel: ChannelId, binding: u32) -> DispatchEvent {
+        let what = format!("Dispatch({channel:?}, binding {binding})");
+        match self.pop(&what) {
+            Output::Dispatch {
+                channel: got,
+                binding: got_binding,
+                event,
+            } if got == channel && got_binding.0 == binding => event,
+            other => self.unexpected(&what, &other),
+        }
+    }
+
+    /// Take the dispatches at the front of the log (channel and presence
+    /// snapshots skipped), as `(channel, binding, event)`.
+    pub fn take_dispatches(&mut self) -> Vec<(ChannelId, u32, DispatchEvent)> {
+        let mut taken = Vec::new();
+        loop {
+            self.skip_channel_snapshots();
+            if !matches!(self.log.front(), Some(Output::Dispatch { .. })) {
+                return taken;
+            }
+            if let Some(Output::Dispatch {
+                channel,
+                binding,
+                event,
+            }) = self.log.pop_front()
+            {
+                taken.push((channel, binding.0, event));
+            }
         }
     }
 

@@ -13,8 +13,9 @@
 //! Phase 1 implements the connection lifecycle: connect / disconnect,
 //! heartbeat, reconnect backoff, refs, the pending-reply table and the
 //! session-token observation. Phase 2 adds the channel lifecycle (join,
-//! rejoin, leave, errors, close, token sync; see `channel.rs`). Routing
-//! (phase 3) is marked `// phase 3` where its hooks already exist.
+//! rejoin, leave, errors, close, token sync; see `channel.rs`). Phase 3
+//! adds the routing of server-pushed frames (broadcast, postgres_changes,
+//! presence, system) and acknowledged broadcasts (see `route.rs`).
 
 // Nothing outside this module uses the machine until phase 4 wires the
 // drivers onto it; until then every item here is unused by the crate.
@@ -22,6 +23,7 @@
 
 mod channel;
 mod conn;
+mod route;
 mod timers;
 
 #[cfg(test)]
@@ -159,7 +161,9 @@ pub(crate) enum Command {
         /// Channel to leave.
         channel: ChannelId,
     },
-    /// Send a broadcast; acknowledged per the channel's `JoinSpec`. // phase 3
+    /// Send a broadcast; acknowledged per the channel's `JoinSpec`. Completes
+    /// with [`OpOk::UseHttp`] when the channel cannot push (not `Joined`, or
+    /// the connection is not Open): the handle then sends it over HTTP.
     Broadcast {
         /// Pending result.
         op: OpId,
@@ -170,7 +174,7 @@ pub(crate) enum Command {
         /// Broadcast payload.
         payload: Value,
     },
-    /// Track presence. // phase 3
+    /// Track presence.
     Track {
         /// Pending result.
         op: OpId,
@@ -179,7 +183,7 @@ pub(crate) enum Command {
         /// Presence payload.
         payload: Value,
     },
-    /// Untrack presence. // phase 3
+    /// Untrack presence.
     Untrack {
         /// Pending result.
         op: OpId,
@@ -230,6 +234,12 @@ pub(crate) enum OpOk {
     Unit,
     /// `Subscribe` registered this channel.
     Subscribed(ChannelId),
+    /// `Broadcast` could not go over the WebSocket (the channel is not
+    /// `Joined`, or the connection is not Open). Not an outcome for the
+    /// caller: the handle turns it into the HTTP fallback
+    /// (`send_broadcast_http`), as the old `RealtimeChannel::send_broadcast`
+    /// did. The machine never does HTTP itself.
+    UseHttp,
 }
 
 /// An event for one binding's callback, run by the driver.
@@ -253,7 +263,9 @@ pub(crate) enum DispatchEvent {
 /// getters (`is_connected()`, `state()`, `presence_state()`). It is emitted
 /// before any `Complete` that depends on it, so a getter called right after
 /// an awaited operation sees the new state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Not `PartialEq`: the presence state holds `PresenceMeta`, which is not.
+#[derive(Debug, Clone)]
 pub(crate) enum SnapshotDelta {
     /// The connection became usable (entering Open) or stopped being usable
     /// (leaving Open, for any reason).
@@ -277,7 +289,14 @@ pub(crate) enum SnapshotDelta {
         /// The channel.
         channel: ChannelId,
     },
-    // phase 3: Presence { channel, state }
+    /// A channel's presence state changed (a `presence_state`, or a diff
+    /// applied live). Emitted before the presence dispatches it causes.
+    Presence {
+        /// The channel.
+        channel: ChannelId,
+        /// Its full presence state.
+        state: PresenceState,
+    },
 }
 
 /// What the driver must do next, in causal order.
@@ -301,7 +320,7 @@ pub(crate) enum Output {
         /// Its outcome.
         result: Result<OpOk, RealtimeError>,
     },
-    /// Run one binding's callback. // phase 3
+    /// Run one binding's callback.
     Dispatch {
         /// Channel the binding belongs to.
         channel: ChannelId,
@@ -336,7 +355,10 @@ pub(crate) enum Pending {
         /// Its timeout deadline.
         timer: TimerId,
     },
-    /// An acknowledged broadcast. // phase 3
+    /// An acknowledged broadcast. It outlives its channel: an ack still
+    /// pending when the channel is unsubscribed (or closed by the server)
+    /// resolves by its reply, its deadline or a lost connection, as in the
+    /// old client.
     Ack {
         /// Caller waiting for the ack.
         op: OpId,
@@ -344,6 +366,8 @@ pub(crate) enum Pending {
         channel: ChannelId,
         /// Its timeout deadline.
         timer: TimerId,
+        /// The channel timeout it was armed with (reported in `AckTimeout`).
+        timeout: Duration,
     },
 }
 
@@ -479,8 +503,12 @@ impl Machine {
                 payload,
             } => self.cmd_track(now, op, channel, payload),
             Command::Untrack { op, channel } => self.cmd_untrack(now, op, channel),
-            // phase 3
-            Command::Broadcast { op, .. } => self.not_yet_implemented(op),
+            Command::Broadcast {
+                op,
+                channel,
+                event,
+                payload,
+            } => self.cmd_broadcast(now, op, channel, event, payload),
         }
     }
 
@@ -513,8 +541,11 @@ impl Machine {
             "phx_reply" => self.on_reply(now, msg),
             "phx_close" => self.on_phx_close(&msg),
             "phx_error" => self.on_phx_error(now, &msg),
-            // phase 3: postgres_changes, broadcast, presence_state,
-            // presence_diff, system
+            "postgres_changes" => self.on_postgres_changes(&msg),
+            "broadcast" => self.on_broadcast(&msg),
+            "presence_state" => self.on_presence_state(msg),
+            "presence_diff" => self.on_presence_diff(msg),
+            "system" => self.on_system(&msg),
             other => trace!(event = other, "Unhandled event type"),
         }
     }
@@ -532,10 +563,7 @@ impl Machine {
                     self.on_join_timeout(now, id, channel, reference)
                 }
                 TimerKind::Rejoin { channel } => self.on_rejoin_deadline(now, id, channel),
-                // phase 3
-                TimerKind::AckTimeout { .. } => {
-                    debug!(?kind, "Timer kind not yet implemented");
-                }
+                TimerKind::AckTimeout { reference } => self.on_ack_timeout(id, reference),
             }
         }
     }
@@ -653,14 +681,6 @@ impl Machine {
         self.emit(Output::Complete { op, result });
     }
 
-    /// Placeholder completion for commands of later phases.
-    fn not_yet_implemented(&mut self, op: OpId) {
-        self.complete(
-            op,
-            Err(RealtimeError::Internal("not yet implemented".to_string())),
-        );
-    }
-
     /// Route a `phx_reply`: heartbeat acks by ref on the `phoenix` topic,
     /// everything else through the pending table.
     fn on_reply(&mut self, now: Now, msg: PhoenixMessage) {
@@ -679,8 +699,7 @@ impl Machine {
         self.timers.cancel(pending.timer());
         match pending {
             Pending::Join { channel, .. } => self.on_join_reply(now, channel, reference, &msg),
-            // phase 3: ack reply (ok → Complete(Ok), error → ServerError)
-            Pending::Ack { op, .. } => self.not_yet_implemented(op),
+            Pending::Ack { op, .. } => self.on_ack_reply(op, reference, &msg),
         }
     }
 
@@ -806,8 +825,37 @@ impl Machine {
             }
         }
         for (reference, entry) in &self.pending {
-            if self.timers.deadline_of(entry.timer()).is_none() {
-                return Err(format!("pending ref {reference} without an armed timer"));
+            let kind = self.timers.kind_of(entry.timer());
+            match entry {
+                Pending::Join { channel, .. } => {
+                    let expected = TimerKind::JoinTimeout {
+                        channel: *channel,
+                        reference: *reference,
+                    };
+                    if kind != Some(&expected) {
+                        return Err(format!(
+                            "pending join {reference} holds timer {kind:?}, not {expected:?}"
+                        ));
+                    }
+                }
+                Pending::Ack { channel, .. } => {
+                    let expected = TimerKind::AckTimeout {
+                        reference: *reference,
+                    };
+                    if kind != Some(&expected) {
+                        return Err(format!(
+                            "pending ack {reference} holds timer {kind:?}, not {expected:?}"
+                        ));
+                    }
+                    // Sent on a channel the machine registered: one it
+                    // allocated, and still registered unless it was
+                    // unsubscribed / closed while the ack was in flight.
+                    if channel.0 == 0 || channel.0 >= self.next_channel_id {
+                        return Err(format!(
+                            "pending ack {reference} on {channel:?}, which the machine never registered"
+                        ));
+                    }
+                }
             }
         }
 
