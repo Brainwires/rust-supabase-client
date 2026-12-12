@@ -17,6 +17,7 @@ Auth (GoTrue) client for supabase-client.
 - **Admin API**: list/create/update/delete users, MFA factor management
 - **OAuth Server**: consent management, grant listing/revocation, client CRUD
 - **OAuth Client-Side Flow**: PKCE, token exchange/refresh/revoke, OIDC discovery, JWKS
+- **`ManagedOAuthGrant`** for third-party OAuth clients: single-flight refresh against `/oauth/token`, persist-before-use of the rotated tokens (callback or `SessionStore`), terminal errors revoke the grant; the stateless `oauth_token_refresh` refuses a refresh token the client already rotated
 
 ## Usage
 
@@ -40,6 +41,19 @@ let current: Option<Session> = auth.get_session().await?;
 
 // Verified claims of the current session's access token
 let claims = auth.get_claims(None).await?.claims;
+```
+
+## Third-party OAuth clients
+
+```rust
+use supabase_client_auth::{ManagedOAuthGrant, OAuthTokens};
+
+let grant = ManagedOAuthGrant::builder_for(&auth, "client-id")
+    .client_secret("client-secret") // client_secret_basic by default; .client_auth(..) to change
+    .tokens(saved_tokens) // e.g. from `ManagedOAuthGrant::from_code_exchange`
+    .persist(|tokens: OAuthTokens| async move { save(&tokens).await }) // before use
+    .build()?;
+let token = grant.access_token().await?; // refreshed single-flight within 60 s of expiry
 ```
 
 ## Cargo features

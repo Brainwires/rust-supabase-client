@@ -51,6 +51,7 @@ pub mod client;
 /// Error types and GoTrue error codes.
 pub mod error;
 pub mod jwt;
+pub mod oauth_grant;
 /// Request parameter types for the auth endpoints.
 pub mod params;
 pub mod store;
@@ -72,6 +73,10 @@ pub use admin::AdminClient;
 pub use client::{AuthClient, AuthClientOptions};
 pub use error::{AuthError, AuthErrorCode, GoTrueErrorResponse, WeakPassword};
 pub use jwt::{JwtHeader, VerifiedClaims, JWT_LEEWAY_SECS};
+pub use oauth_grant::{
+    ManagedOAuthGrant, ManagedOAuthGrantBuilder, OAuthGrantEvent, OAuthGrantSubscription,
+    OAuthTokens, TokenPersister, DEFAULT_GRANT_REFRESH_MARGIN,
+};
 pub use params::*;
 #[cfg(all(feature = "file-store", not(target_arch = "wasm32")))]
 #[cfg_attr(docsrs, doc(cfg(feature = "file-store")))]

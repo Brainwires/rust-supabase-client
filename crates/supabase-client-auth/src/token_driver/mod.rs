@@ -1,6 +1,5 @@
 //! The I/O driver of the [`TokenMachine`]: what runs the session subsystem
-//! of an `AuthClient` (and, in phase 3 of `docs/design/auth-sans-io-plan.md`,
-//! a managed `OAuthGrant`) on the pure machine.
+//! of an `AuthClient`, and a `ManagedOAuthGrant`, on the pure machine.
 //!
 //! The machine lives in a `std::sync::Mutex` ([`TokenDriver`]) that every
 //! handle of the client shares. A caller's operation (`get_session`,
@@ -32,7 +31,7 @@
 //!
 //! What the I/O *is* (the refresh endpoint, the store, the event channel,
 //! the token slot) is the [`TokenIo`] implementation of the client, so the
-//! same driver serves sessions now and grants later.
+//! same driver serves sessions and grants.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::{pending, poll_fn, Future};
@@ -83,7 +82,7 @@ const MAX_SLEEP: Duration = Duration::from_secs(3600);
 /// The I/O behind a [`TokenMachine`]: how its holder refreshes, loads,
 /// persists and notifies. `AuthClientInner` implements it for sessions
 /// (GoTrue `/token`, the `SessionStore`, the broadcast channel, the token
-/// slot); `OAuthGrant` will for grants.
+/// slot); `ManagedOAuthGrant` for grants (`/oauth/token`, its persister).
 ///
 /// Every method is called by the driver task with no lock held; the futures
 /// returned must be `'static` (they are polled after the call returns).
@@ -229,6 +228,12 @@ impl TokenDriver {
     #[cfg(test)]
     pub(crate) fn with_machine_mut<R>(&self, f: impl FnOnce(&mut TokenMachine) -> R) -> R {
         f(&mut self.lock().machine)
+    }
+
+    /// Install the initial tokens of a new machine (see
+    /// `TokenMachine::seed`). Needs no runtime: nothing is queued.
+    pub(crate) fn seed(&self, set: TokenSet) {
+        self.lock().machine.seed(now(), set);
     }
 
     /// Stop the task (the client's `Drop`): nothing it had in flight is

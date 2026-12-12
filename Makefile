@@ -93,7 +93,7 @@ clean-wasm:
 # Offline integration tests: wiremock / in-process servers, no Supabase stack.
 OFFLINE_TESTS = --test session_token --test security_regressions \
 	--test wiremock_tests --test protocol_regressions --test derive_table \
-	--test offline --test derive_ui --test hardening
+	--test offline --test derive_ui --test hardening --test oauth_grant
 
 # Everything the offline CI jobs check (fmt, clippy, clippy wasm32, tests, docs).
 ci-offline: fmt-check clippy clippy-wasm test-offline docs

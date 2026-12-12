@@ -1,5 +1,5 @@
 //! Sans-IO core of the session subsystem: the token lifecycle of an
-//! `AuthClient` session (and, later, of a managed `OAuthGrant`) as a plain,
+//! `AuthClient` session and of a `ManagedOAuthGrant` as a plain,
 //! single-owner state machine (see `docs/design/auth-sans-io-plan.md` and
 //! `auth-sans-io-types.md`).
 //!
@@ -29,9 +29,8 @@
 //! runs it for `AuthClient`.
 //!
 //! The grant half (`TokenKind::OAuthGrant`: `AccessToken`, `Invalidate`,
-//! the persist-before-visible refresh, `Revoked`) is complete and tested
-//! but has no driver yet; phase 3 of the plan (`OAuthGrant`) adds it. Its
-//! entry points carry `#[allow(dead_code)]` until then.
+//! the persist-before-visible refresh, `Revoked`) runs the public
+//! `ManagedOAuthGrant` (`crate::oauth_grant`) on the same driver.
 
 mod auto;
 mod refresh;
@@ -137,7 +136,6 @@ impl MachineConfig {
     }
 
     /// A managed OAuth grant refreshing within `refresh_margin` of expiry.
-    #[allow(dead_code)] // phase 3: `OAuthGrant`
     pub(crate) fn oauth_grant(refresh_margin: Duration) -> Self {
         Self {
             kind: TokenKind::OAuthGrant,
@@ -330,7 +328,6 @@ pub(crate) enum Command {
     },
     /// `OAuthGrant::invalidate()`: the next `AccessToken` / `GetSession`
     /// refreshes even if the tokens look fresh (a 401 was seen).
-    #[allow(dead_code)] // phase 3: `OAuthGrant`
     Invalidate {
         /// Pending result; `OpOk::Unit`.
         op: OpId,
@@ -340,7 +337,6 @@ pub(crate) enum Command {
     /// failure the stored token is returned while it has not expired (and
     /// was not invalidated). After a terminal failure every call fails with
     /// `AuthError::GrantRevoked` until new tokens are stored.
-    #[allow(dead_code)] // phase 3: `OAuthGrant`
     AccessToken {
         /// Pending result; `OpOk::AccessToken`.
         op: OpId,
@@ -397,14 +393,28 @@ pub(crate) enum RefreshError {
     Terminal(AuthError),
     /// Network, 5xx, timeout, ...: the tokens are kept and retried later.
     Transient(AuthError),
+    /// Grants: the server rejected the *client's* authentication
+    /// (`invalid_credentials`, `invalid_client`, a 401 from `/oauth/token`):
+    /// the refresh token may be fine, but retrying with the same client
+    /// credentials cannot help. The tokens are kept (not revoked); the op
+    /// (and every caller queued on that request) fails with
+    /// `AuthError::OAuthClientAuthFailed`, and no request is sent again
+    /// (not by auto-refresh, not by queued callers) until new tokens are
+    /// stored, `Invalidate`, or a new `AccessToken` call.
+    ClientAuth(AuthError),
 }
 
 impl RefreshError {
     /// The error itself.
     pub(crate) fn into_inner(self) -> AuthError {
         match self {
-            Self::Terminal(err) | Self::Transient(err) => err,
+            Self::Terminal(err) | Self::Transient(err) | Self::ClientAuth(err) => err,
         }
+    }
+
+    /// Whether this is [`RefreshError::ClientAuth`].
+    pub(crate) fn is_client_auth(&self) -> bool {
+        matches!(self, Self::ClientAuth(_))
     }
 
     /// Whether this is [`RefreshError::Terminal`].
@@ -427,7 +437,6 @@ pub(crate) enum OpOk {
     /// Whether `Clear` dropped anything.
     Cleared(bool),
     /// A fresh access token (`AccessToken`).
-    #[allow(dead_code)] // phase 3: `OAuthGrant`
     AccessToken(String),
 }
 
@@ -437,7 +446,6 @@ pub(crate) enum RevokedReason {
     /// `Clear` on a grant (`OAuthGrant::revoke()` / explicit clear).
     Explicit,
     /// The refresh was rejected for good.
-    #[allow(dead_code)] // phase 3: `OAuthGrant`'s `TokenIo` reads it
     Terminal(AuthError),
 }
 
@@ -464,6 +472,16 @@ impl RevokedInfo {
         }
     }
 
+    /// The error of a client-authentication failure
+    /// ([`RefreshError::ClientAuth`]).
+    pub(crate) fn to_client_auth_error(&self) -> AuthError {
+        AuthError::OAuthClientAuthFailed {
+            status: self.status,
+            message: self.message.clone(),
+            error_code: self.error_code.clone(),
+        }
+    }
+
     /// The error every later call fails with.
     pub(crate) fn to_error(&self) -> AuthError {
         AuthError::GrantRevoked {
@@ -482,10 +500,8 @@ pub(crate) enum Change {
     /// a `Session` is large and an event is moved once).
     Session(Box<AuthStateChange>),
     /// A grant's tokens were stored or refreshed (the new set).
-    #[allow(dead_code)] // phase 3: `OAuthGrant`'s `TokenIo` reads it
     GrantRefreshed(Box<TokenSet>),
     /// A grant was revoked: by a terminal refresh error, or explicitly.
-    #[allow(dead_code)] // phase 3: `OAuthGrant`'s `TokenIo` reads it
     GrantRevoked(RevokedReason),
 }
 
@@ -594,6 +610,11 @@ pub(crate) struct TokenMachine {
     held: Option<Held>,
     /// `Invalidate` was called and no new tokens have been committed since.
     invalidated: bool,
+    /// Grants: the last refresh of the stored chain failed client
+    /// authentication ([`RefreshError::ClientAuth`]). While set, nothing
+    /// sends a refresh (auto-refresh skips, queued callers fail at once);
+    /// cleared by a commit, `Invalidate` and a new `AccessToken`.
+    client_auth_failed: Option<RevokedInfo>,
     /// Grants: the terminal error the chain was revoked by; `Some` only
     /// while no tokens are stored.
     revoked: Option<RevokedInfo>,
@@ -628,6 +649,7 @@ impl fmt::Debug for TokenMachine {
             .field("queue", &self.queue)
             .field("held", &self.held.is_some())
             .field("invalidated", &self.invalidated)
+            .field("client_auth_failed", &self.client_auth_failed)
             .field("revoked", &self.revoked)
             .field("auto", &self.auto)
             .field("outputs", &self.outputs.len())
@@ -649,6 +671,7 @@ impl TokenMachine {
             queue: VecDeque::new(),
             held: None,
             invalidated: false,
+            client_auth_failed: None,
             revoked: None,
             auto: AutoRefresh::default(),
             outputs: VecDeque::new(),
@@ -758,8 +781,8 @@ impl TokenMachine {
     // ── White-box views for the tests ─────────────────────────────────────
     // (the driver reads the machine only through its outputs)
 
-    /// The current tokens.
-    #[cfg(test)]
+    /// The current tokens (`OAuthGrant`'s refresh reads the stored scope /
+    /// id_token to carry them over a refresh response that omits them).
     pub(crate) fn tokens(&self) -> Option<&TokenSet> {
         self.tokens.as_ref()
     }
@@ -810,6 +833,19 @@ impl TokenMachine {
     #[cfg(test)]
     pub(crate) fn revoked(&self) -> Option<&RevokedInfo> {
         self.revoked.as_ref()
+    }
+
+    /// Grants: whether the last refresh failed client authentication and
+    /// nothing (a store, `Invalidate`, `AccessToken`) has reset it.
+    #[cfg(test)]
+    pub(crate) fn client_auth_failed(&self) -> bool {
+        self.client_auth_failed.is_some()
+    }
+
+    /// Grants: whether a terminal refresh error revoked the chain (and no
+    /// new tokens were stored since).
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.revoked.is_some()
     }
 
     /// The auto-refresh state.
@@ -884,6 +920,7 @@ impl TokenMachine {
             }
             Command::Invalidate { op } => {
                 self.invalidated = true;
+                self.client_auth_failed = None;
                 self.complete(op, Ok(OpOk::Unit));
             }
             Command::AccessToken { op } => self.cmd_access_token(now, op),
@@ -926,6 +963,8 @@ impl TokenMachine {
 
     /// `OAuthGrant::access_token()`.
     fn cmd_access_token(&mut self, now: Now, op: OpId) {
+        // An explicit call retries after a client-authentication failure.
+        self.client_auth_failed = None;
         let Some(set) = &self.tokens else {
             let err = self.no_tokens_error();
             self.complete(op, Err(err));
@@ -999,6 +1038,9 @@ impl TokenMachine {
             if self.revoked.is_some() {
                 return Err("revoked session machine".to_string());
             }
+        }
+        if self.kind != TokenKind::OAuthGrant && self.client_auth_failed.is_some() {
+            return Err("client-auth failure on a session machine".to_string());
         }
         if self.revoked.is_some() && self.tokens.is_some() {
             return Err("revoked with tokens stored".to_string());

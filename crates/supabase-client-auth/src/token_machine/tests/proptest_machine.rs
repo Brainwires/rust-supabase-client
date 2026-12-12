@@ -88,6 +88,9 @@ enum Answer {
     Transient,
     /// One of the terminal codes.
     Terminal(u8),
+    /// A client-authentication rejection (`invalid_credentials`): its own
+    /// outcome for grants, transient for sessions.
+    ClientAuth,
     /// For an attempt that is not in flight.
     Stale,
 }
@@ -188,6 +191,7 @@ fn arb_answer() -> impl Strategy<Value = Answer> {
         4 => arb_expiry().prop_map(Answer::Ok),
         2 => Just(Answer::Transient),
         2 => (0u8..TERMINAL_CODES.len() as u8).prop_map(Answer::Terminal),
+        1 => Just(Answer::ClientAuth),
         1 => Just(Answer::Stale),
     ]
 }
@@ -246,6 +250,7 @@ enum RecAnswer {
     Ok(TokenSet),
     Transient,
     Terminal(&'static str),
+    ClientAuth,
 }
 
 impl RecAnswer {
@@ -256,6 +261,14 @@ impl RecAnswer {
             RecAnswer::Terminal(code) => Err(classify_refresh_error(
                 kind,
                 api_error(400, Some(code), &format!("Invalid Refresh Token: {code}")),
+            )),
+            RecAnswer::ClientAuth => Err(classify_refresh_error(
+                kind,
+                api_error(
+                    400,
+                    Some("invalid_credentials"),
+                    "invalid client credentials",
+                ),
             )),
         }
     }
@@ -361,6 +374,7 @@ struct Snapshot {
     held: bool,
     revoked: bool,
     invalidated: bool,
+    client_auth_failed: bool,
     auto_running: bool,
     deadline: Option<Now>,
 }
@@ -381,6 +395,7 @@ fn snapshot(h: &Harness) -> Snapshot {
         held: h.m.held().is_some(),
         revoked: h.m.revoked().is_some(),
         invalidated: h.m.is_invalidated(),
+        client_auth_failed: h.m.client_auth_failed(),
         auto_running: h.m.is_auto_refresh_running(),
         deadline: h.m.poll_timeout(),
     }
@@ -474,8 +489,32 @@ impl Run {
     fn feed(&mut self, rec: Rec) -> Result<(), TestCaseError> {
         let before = self.h.log.len();
         let now = self.h.now;
+        let paused = self.h.m.client_auth_failed();
+        let chain = self.h.m.tokens().map(|t| t.refresh_token.clone());
         let r = rec.clone();
         self.h.step(move |m, now| apply(m, now, &r));
+        // After a client-authentication rejection of the stored chain no
+        // refresh of it is sent (not by auto-refresh, a queued caller, a
+        // storage load or any other read) while the pause lasts: until a
+        // store, `Invalidate` or an `AccessToken` (possibly one that waited
+        // for the storage load and runs now) lifts it. `RefreshWith` of
+        // another token is sent as before.
+        if paused
+            && self.h.m.client_auth_failed()
+            && !matches!(
+                rec,
+                Rec::Store(..) | Rec::Invalidate(_) | Rec::AccessToken(_)
+            )
+        {
+            let refreshed = self.h.log.iter().skip(before).any(|o| {
+                matches!(o, Output::Refresh { refresh_token, .. } if Some(refresh_token) == chain.as_ref())
+            });
+            prop_assert!(
+                !refreshed,
+                "the paused chain was refreshed (input {:?})",
+                rec_name(&rec)
+            );
+        }
         self.trace.push((now, rec));
         for output in self.h.log.iter().skip(before) {
             self.log.push(canon_output(output));
@@ -620,6 +659,7 @@ impl Run {
                 (Some((attempt, token)), answer) => {
                     let rec = match answer {
                         Answer::Transient => RecAnswer::Transient,
+                        Answer::ClientAuth => RecAnswer::ClientAuth,
                         Answer::Terminal(i) => {
                             self.terminal.push(token.clone());
                             self.h.note_terminal(&token);
@@ -835,6 +875,30 @@ impl Run {
             );
         }
         Ok(())
+    }
+}
+
+/// The variant name of a recorded input, for failure messages.
+fn rec_name(rec: &Rec) -> &'static str {
+    match rec {
+        Rec::Store(..) => "Store",
+        Rec::ReplaceUser(..) => "ReplaceUser",
+        Rec::GetSession(_) => "GetSession",
+        Rec::Stored(_) => "Stored",
+        Rec::InitialSession(_) => "InitialSession",
+        Rec::RefreshCurrent(_) => "RefreshCurrent",
+        Rec::RefreshWith(..) => "RefreshWith",
+        Rec::Clear(_) => "Clear",
+        Rec::SignOut(..) => "SignOut",
+        Rec::Initialize(_) => "Initialize",
+        Rec::StartAuto(..) => "StartAuto",
+        Rec::StopAuto(_) => "StopAuto",
+        Rec::Invalidate(_) => "Invalidate",
+        Rec::AccessToken(_) => "AccessToken",
+        Rec::RefreshDone(..) => "RefreshDone",
+        Rec::Loaded(_) => "Loaded",
+        Rec::Persisted(..) => "Persisted",
+        Rec::Timeout => "Timeout",
     }
 }
 

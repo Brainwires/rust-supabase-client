@@ -269,6 +269,7 @@ impl TokenMachine {
             self.persist(set.as_ref());
         }
         self.invalidated = false;
+        self.client_auth_failed = None;
         self.held = None;
         if set.is_some() {
             self.revoked = None;
@@ -459,6 +460,19 @@ impl TokenMachine {
             }
         };
         self.complete(op, Ok(OpOk::Cleared(cleared)));
+    }
+
+    /// Install `set` as the current tokens before the machine has run
+    /// anything (`ManagedOAuthGrant`'s initial tokens): no persist, no event,
+    /// a new chain. The first command then skips the storage load, as after
+    /// any store. Ignored once tokens are stored or a command has run.
+    pub(crate) fn seed(&mut self, now: Now, mut set: TokenSet) {
+        if self.tokens.is_some() || !matches!(self.init, Init::NotLoaded) {
+            return;
+        }
+        fill_expires_at(&mut set, now);
+        self.spent.clear();
+        self.tokens = Some(set);
     }
 
     /// The `Store` command.

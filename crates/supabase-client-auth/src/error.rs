@@ -177,6 +177,43 @@ pub enum AuthError {
         /// GoTrue's error code, if it sent one.
         error_code: Option<AuthErrorCode>,
     },
+
+    /// A [`ManagedOAuthGrant`](crate::ManagedOAuthGrant)'s refresh was
+    /// rejected because of the *client's* authentication (GoTrue's
+    /// `invalid_credentials`, RFC 6749 `invalid_client`, or another 401 from
+    /// `/oauth/token`): a wrong or rotated client secret, a client
+    /// authentication method that does not match the client's registration
+    /// ([`OAuthClientAuth`](crate::OAuthClientAuth)), or a deleted client.
+    /// The grant's tokens are kept (it is not revoked), but nothing retries
+    /// with the same credentials on its own: auto-refresh pauses and callers
+    /// waiting on that request fail with this, until the next
+    /// `access_token()` call, `invalidate()` or `set_tokens()`.
+    ///
+    /// `#[non_exhaustive]`: match it with `AuthError::OAuthClientAuthFailed { .. }`.
+    #[error("OAuth client authentication failed: {message}")]
+    #[non_exhaustive]
+    OAuthClientAuthFailed {
+        /// HTTP status of the rejection.
+        status: Option<u16>,
+        /// The rejection's message.
+        message: String,
+        /// GoTrue's error code, if it sent one.
+        error_code: Option<AuthErrorCode>,
+    },
+
+    /// [`AuthClient::oauth_token_refresh`](crate::AuthClient::oauth_token_refresh)
+    /// was given an OAuth refresh token that this client already rotated
+    /// (a refresh with it succeeded and returned a new refresh token). The
+    /// call fails locally, **without a request**: GoTrue rotates the refresh
+    /// token on every refresh, and re-sending a rotated token outside its
+    /// short reuse interval is rejected (`refresh_token_already_used`) and
+    /// may end the grant's session. Use the refresh token from the last
+    /// successful response, or let a
+    /// [`ManagedOAuthGrant`](crate::ManagedOAuthGrant) track it.
+    #[error(
+        "OAuth refresh token already used: this client rotated it; use the newest refresh token"
+    )]
+    RefreshTokenAlreadyUsed,
 }
 
 impl AuthError {

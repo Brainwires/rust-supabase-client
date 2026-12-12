@@ -360,14 +360,54 @@ fn explicit_clear_revokes_and_access_token_is_no_session() {
 /// `unauthorized_client` for grants.
 #[test]
 fn classify_refresh_error_adds_the_grant_codes() {
-    let invalid_client = || api_error(401, Some("invalid_client"), "client auth failed");
+    // Client authentication: its own outcome for grants, transient for
+    // sessions (which never authenticate a client).
+    let client_auth = [
+        api_error(401, Some("invalid_client"), "client auth failed"),
+        api_error(400, Some("invalid_client"), "client auth failed"),
+        api_error(
+            400,
+            Some("invalid_credentials"),
+            "invalid client credentials",
+        ),
+        api_error(401, None, "HTTP 401"),
+    ];
+    for err in client_auth {
+        let msg = err.to_string();
+        let session = api_error(err.status().unwrap(), None, &msg);
+        assert!(
+            matches!(
+                classify_refresh_error(TokenKind::OAuthGrant, err),
+                RefreshError::ClientAuth(_)
+            ),
+            "{msg}"
+        );
+        assert!(matches!(
+            classify_refresh_error(TokenKind::UserSession, session),
+            RefreshError::Transient(_)
+        ));
+    }
     assert!(matches!(
-        classify_refresh_error(TokenKind::OAuthGrant, invalid_client()),
-        RefreshError::Terminal(_)
+        classify_refresh_error(
+            TokenKind::UserSession,
+            api_error(400, Some("invalid_credentials"), "x")
+        ),
+        RefreshError::Transient(_)
     ));
     assert!(matches!(
-        classify_refresh_error(TokenKind::UserSession, invalid_client()),
-        RefreshError::Transient(_)
+        classify_refresh_error(
+            TokenKind::OAuthGrant,
+            api_error(400, Some("unauthorized_client"), "x")
+        ),
+        RefreshError::Terminal(_)
+    ));
+    // A token rejection in a 401 stays terminal.
+    assert!(matches!(
+        classify_refresh_error(
+            TokenKind::OAuthGrant,
+            api_error(401, Some("refresh_token_not_found"), "x")
+        ),
+        RefreshError::Terminal(_)
     ));
     for kind in [TokenKind::UserSession, TokenKind::OAuthGrant] {
         assert!(matches!(
@@ -395,4 +435,165 @@ fn classify_refresh_error_adds_the_grant_codes() {
             RefreshError::Transient(_)
         ));
     }
+}
+
+/// `ManagedOAuthGrant`'s initial tokens: `seed` installs them with no
+/// output (no persist, no event); the first command skips the storage load
+/// and works on them, and the refresh chain starts there.
+#[test]
+fn seeded_tokens_skip_the_load_and_are_neither_persisted_nor_emitted() {
+    let mut h = Harness::grants();
+    let mut set = grant("A1", "R1", None);
+    set.expires_in = 30;
+    h.step(|m, now| m.seed(now, set));
+    h.expect_nothing();
+    assert!(h.events.is_empty());
+    // `expires_at` was filled in from `expires_in` (30 s: within the margin).
+    let expires_at = h.m.tokens().unwrap().expires_at;
+    assert_eq!(expires_at, Some(h.now_secs() + 30));
+
+    let op = h.access_token();
+    h.expect_refresh("R1");
+    assert!(!h.load_pending, "a seeded grant does not load from storage");
+    h.refresh_ok(grant("A2", "R2", Some(FAR_FUTURE)));
+    h.expect_persist_some("A2");
+    h.persisted(Ok(()));
+    h.expect_grant_refreshed("A2");
+    assert_eq!(h.expect_access_token(op), "A2");
+    h.expect_nothing();
+    assert!(h.m.is_spent("R1"));
+    h.assert_all_ops_completed_once();
+}
+
+/// `seed` never overrides: once tokens are stored, or once a command has
+/// started the storage load, it is ignored.
+#[test]
+fn seed_is_ignored_after_a_store_or_a_load() {
+    let mut h = Harness::grants();
+    h.grant_store_ok(grant("A1", "R1", Some(FAR_FUTURE)));
+    h.step(|m, now| m.seed(now, grant("X", "Y", Some(FAR_FUTURE))));
+    h.expect_nothing();
+    assert_eq!(h.m.tokens().unwrap().access_token, "A1");
+
+    let mut h = Harness::grants();
+    let op = h.access_token();
+    h.expect_load();
+    h.step(|m, now| m.seed(now, grant("X", "Y", Some(FAR_FUTURE))));
+    h.expect_nothing();
+    assert!(h.m.tokens().is_none());
+    h.loaded_from_storage();
+    assert!(matches!(h.expect_complete_err(op), AuthError::NoSession));
+}
+
+/// `is_revoked` (what `ManagedOAuthGrant::is_revoked` reads) follows the
+/// terminal outcome and clears with the next store.
+#[test]
+fn is_revoked_follows_a_terminal_outcome_until_the_next_store() {
+    let mut h = Harness::grants();
+    h.grant_store_ok(grant("A1", "R1", Some(0)));
+    let op = h.access_token();
+    h.expect_refresh("R1");
+    assert!(!h.m.is_revoked());
+    h.refresh_invalid();
+    h.expect_persist_none();
+    assert!(matches!(
+        h.expect_grant_revoked(),
+        RevokedReason::Terminal(_)
+    ));
+    assert!(matches!(
+        h.expect_complete_err(op),
+        AuthError::GrantRevoked { .. }
+    ));
+    assert!(h.m.is_revoked());
+    h.grant_store_ok(grant("A2", "R2", Some(FAR_FUTURE)));
+    assert!(!h.m.is_revoked());
+}
+
+fn client_auth_error() -> AuthError {
+    api_error(
+        400,
+        Some("invalid_credentials"),
+        "invalid client credentials",
+    )
+}
+
+/// A client-authentication rejection: the caller and every caller queued on
+/// that request fail with `OAuthClientAuthFailed` (no stale fallback, no
+/// second request), the tokens are kept and the grant is not revoked; the
+/// auto-refresh loop then ticks without refreshing; an explicit
+/// `access_token()` retries.
+#[test]
+fn client_auth_failure_fails_the_waiters_and_pauses_auto_refresh() {
+    let mut h = Harness::grants();
+    let soon = h.now_secs() + 30;
+    h.grant_store_ok(grant("A1", "R1", Some(soon)));
+    let start = h.start_auto(fast_refresh());
+    h.expect_unit(start);
+    let first = h.access_token();
+    h.expect_refresh("R1");
+    let second = h.access_token();
+    h.expect_nothing();
+    h.refresh_err(client_auth_error());
+    for op in [first, second] {
+        assert!(matches!(
+            h.expect_complete_err(op),
+            AuthError::OAuthClientAuthFailed {
+                status: Some(400),
+                ..
+            }
+        ));
+    }
+    h.expect_nothing();
+    assert!(h.m.client_auth_failed());
+    assert!(!h.m.is_revoked());
+    assert_eq!(h.m.tokens().unwrap().refresh_token, "R1");
+
+    // Several ticks: no refresh.
+    for _ in 0..5 {
+        h.tick();
+        h.expect_nothing();
+    }
+    assert_eq!(h.refreshes, ["R1"]);
+
+    // An explicit call retries; success clears the pause.
+    let op = h.access_token();
+    h.expect_refresh("R1");
+    h.refresh_ok(grant("A2", "R2", Some(FAR_FUTURE)));
+    h.expect_persist_some("A2");
+    h.persisted(Ok(()));
+    h.expect_grant_refreshed("A2");
+    assert_eq!(h.expect_access_token(op), "A2");
+    assert!(!h.m.client_auth_failed());
+    h.assert_all_ops_completed_once();
+}
+
+/// `invalidate()` and a store also lift the pause; a stale `access_token`
+/// arriving after the failure is the explicit retry.
+#[test]
+fn invalidate_and_store_lift_the_client_auth_pause() {
+    let mut h = Harness::grants();
+    h.grant_store_ok(grant("A1", "R1", Some(0)));
+    let op = h.access_token();
+    h.expect_refresh("R1");
+    h.refresh_err(client_auth_error());
+    assert!(matches!(
+        h.expect_complete_err(op),
+        AuthError::OAuthClientAuthFailed { .. }
+    ));
+    let inv = h.invalidate();
+    h.expect_unit(inv);
+    assert!(!h.m.client_auth_failed());
+
+    let op = h.access_token();
+    h.expect_refresh("R1");
+    h.refresh_err(client_auth_error());
+    assert!(h
+        .expect_complete_err(op)
+        .to_string()
+        .contains("client authentication"));
+    assert!(h.m.client_auth_failed());
+    h.grant_store_ok(grant("A3", "R3", Some(FAR_FUTURE)));
+    assert!(!h.m.client_auth_failed());
+    let op = h.access_token();
+    assert_eq!(h.expect_access_token(op), "A3");
 }

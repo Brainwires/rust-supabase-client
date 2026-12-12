@@ -188,11 +188,15 @@ impl TokenMachine {
     /// One iteration of `auto_refresh_loop` after its sleep (the task is
     /// already `Refreshing`; it goes back to sleep unless a refresh starts).
     pub(crate) fn auto_tick(&mut self, now: Now) {
+        // A grant whose client authentication failed is not retried in the
+        // background: the same credentials would fail again.
+        let paused = self.client_auth_failed.is_some();
         let Some(task) = self.auto.task.as_mut() else {
             return;
         };
         let backoff = task.config.max_retries.max(1);
-        let Some(set) = &self.tokens else {
+        let tokens = if paused { None } else { self.tokens.as_ref() };
+        let Some(set) = tokens else {
             task.failures = 0;
             task.phase = Phase::Sleeping {
                 until: deadline(now, task.config.check_interval),
@@ -242,6 +246,9 @@ impl TokenMachine {
             Outcome::Tokens(_) | Outcome::NoSession => task.failures = 0,
             // Already cleared by the refresh (if unchanged): nothing to retry.
             Outcome::Failed { terminal: true, .. } => task.failures = 0,
+            // Client authentication failed: the loop pauses (see
+            // `auto_tick`) instead of backing off.
+            Outcome::ClientAuth(_) => task.failures = 0,
             // Transient (network, 5xx, a failed persist): the refresh token
             // may still be valid, so keep the tokens and try again later.
             Outcome::Failed {

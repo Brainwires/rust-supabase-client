@@ -463,8 +463,9 @@ let new_tokens = auth.oauth_token_refresh(
     Some("client-secret"),
 ).await?;
 
-// 5. Revoke a token
-auth.oauth_revoke_token(&tokens.access_token, Some("access_token")).await?;
+// 5. Revoke access: the signed-in *user* revokes their grant for this client
+//    (Supabase Auth has no RFC 7009 /oauth/revoke endpoint)
+auth.oauth_revoke_grant(&session.access_token, "client-id").await?;
 
 // ── Discovery & Verification ─────────────────────────────
 
@@ -483,6 +484,48 @@ for key in &jwks.keys {
 let userinfo = auth.oauth_get_userinfo(&tokens.access_token).await?;
 println!("Subject: {}", userinfo["sub"]);
 ```
+
+### Third-party OAuth clients (managed grant)
+
+An app that is an OAuth client of a Supabase project holds a refresh token per user grant, and GoTrue rotates it on every refresh: two concurrent refreshes, a rotated token lost in a crash, or a stale token sent again end the grant. `ManagedOAuthGrant` handles that: `access_token()` returns a token valid for at least the refresh margin (60 s by default), refreshing single-flight however many tasks ask; new tokens are persisted (your callback, or a `SessionStore`) **before** they are used; a refresh token the server rejects for good (`refresh_token_already_used`, `refresh_token_not_found`, `invalid_grant`, `invalid_client`, ...) moves the grant to revoked, and every call then fails with `AuthError::GrantRevoked` without a request until `set_tokens()`.
+
+```rust
+use std::time::Duration;
+use supabase_client_sdk::prelude::*;
+
+let auth = client.auth()?;
+let params = OAuthTokenExchangeParams::new(&code, "https://myapp.com/callback", "client-id")
+    .client_secret("client-secret")
+    .pkce_verifier(&pkce.verifier);
+
+let grant = ManagedOAuthGrant::from_code_exchange(&auth, params)
+    .await?
+    // Awaited before new tokens are handed out; a failure fails that call
+    // and the tokens are saved again on the next one.
+    .persist(|tokens: OAuthTokens| async move { db.save_tokens(&tokens).await })
+    .refresh_margin(Duration::from_secs(60))
+    .auto_refresh(false) // default: refresh on demand only
+    .build()?;
+
+let token = grant.access_token().await?;   // fresh; refreshed if needed
+grant.invalidate();                        // after a 401: next call refreshes
+
+let mut changes = grant.on_change();       // TokenRefreshed(tokens) / Revoked { reason }
+
+// Next start: resume from what you saved.
+let grant = ManagedOAuthGrant::builder_for(&auth, "client-id")
+    .client_secret("client-secret")
+    .tokens(saved_tokens)
+    .build()?;
+```
+
+The client authenticates with `OAuthClientAuth::Basic` (`client_secret_basic`, GoTrue's default registration) when a secret is set and `OAuthClientAuth::None` without one; set `.client_auth(OAuthClientAuth::Post)` for a client registered with `client_secret_post` (`CreateOAuthClientParams::token_endpoint_auth_method`, `OAuthClient::client_auth()`). A rejected client authentication (`invalid_credentials`, `invalid_client`, a 401) fails with `AuthError::OAuthClientAuthFailed`: the grant keeps its tokens and is not revoked, but nothing retries on its own (auto-refresh pauses) until the next `access_token()`, `invalidate()` or `set_tokens()`.
+
+GoTrue's OAuth server has no token revocation endpoint for clients, so there is no `grant.revoke()`: the user ends a grant with `auth.oauth_revoke_grant(user_access_token, client_id)`, and the grant then becomes revoked on its next refresh.
+
+The stateless functions keep sending the credentials in the form body; use `oauth_token_refresh_with_client_auth(.., OAuthClientAuth::Basic)` and `OAuthTokenExchangeParams::client_auth(..)` for a `client_secret_basic` client.
+
+The stateless `auth.oauth_token_refresh(..)` also refuses, with `AuthError::RefreshTokenAlreadyUsed` and without a request, a refresh token that the same client already rotated (stricter than GoTrue's short reuse window on purpose: the caller already has the newer tokens).
 
 ### Realtime (WebSocket)
 

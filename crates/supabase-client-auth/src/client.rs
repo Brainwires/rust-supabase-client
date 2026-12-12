@@ -12,6 +12,7 @@ use url::Url;
 use crate::admin::AdminClient;
 use crate::error::{AuthError, AuthErrorCode, GoTrueErrorResponse};
 use crate::jwt::{self, VerifiedClaims};
+use crate::oauth_grant::{token_request, OAuthSpentGuard};
 use crate::params::{
     MfaChallengeParams, MfaEnrollParams, MfaVerifyParams, OAuthAuthorizeUrlParams,
     OAuthTokenExchangeParams, ResendParams, ResetPasswordOptions, SignInAnonymouslyParams,
@@ -87,6 +88,9 @@ pub(crate) struct AuthClientInner {
     storage: Arc<dyn SessionStore>,
     storage_key: String,
     flow_type: FlowType,
+    /// OAuth refresh tokens `oauth_token_refresh` (and the grants built
+    /// from this client) rotated: re-sending one fails locally.
+    oauth_spent: Arc<OAuthSpentGuard>,
     #[cfg(feature = "jwt-verify")]
     jwks: std::sync::Mutex<JwksState>,
     /// Single-flight lock for JWKS fetches: held only by the caller doing the
@@ -170,7 +174,7 @@ impl TokenIo for AuthClientInner {
             Change::Session(change) => {
                 let _ = self.event_tx.send(*change);
             }
-            // A session machine never produces these (phase 3's `OAuthGrant`
+            // A session machine never produces these (`ManagedOAuthGrant`
             // has its own `TokenIo`).
             Change::GrantRefreshed(_) | Change::GrantRevoked(_) => {
                 tracing::debug!("grant change on a session client; dropped");
@@ -411,6 +415,7 @@ impl AuthClient {
                     .unwrap_or_else(|| Arc::new(MemoryStore::new())),
                 storage_key,
                 flow_type: options.flow_type,
+                oauth_spent: Arc::new(OAuthSpentGuard::default()),
                 #[cfg(feature = "jwt-verify")]
                 jwks: std::sync::Mutex::new(JwksState::default()),
                 #[cfg(feature = "jwt-verify")]
@@ -1866,11 +1871,41 @@ impl AuthClient {
     ///
     /// POST to `/oauth/token` with `grant_type=authorization_code`.
     /// Uses `application/x-www-form-urlencoded` as per OAuth 2.1 spec.
+    ///
+    /// The client authenticates as
+    /// [`params.client_auth`](OAuthTokenExchangeParams::client_auth) says;
+    /// without it, `client_id` (and `client_secret`, if set) go in the form
+    /// body, as before.
     pub async fn oauth_token_exchange(
         &self,
         params: OAuthTokenExchangeParams,
     ) -> Result<OAuthTokenResponse, AuthError> {
         let url = self.fixed_url(&["oauth", "token"]);
+        if let Some(method) = params.client_auth {
+            let mut form = vec![
+                ("grant_type", "authorization_code".to_string()),
+                ("code", params.code.clone()),
+                ("redirect_uri", params.redirect_uri.clone()),
+            ];
+            if let Some(verifier) = &params.code_verifier {
+                form.push(("code_verifier", verifier.clone()));
+            }
+            let resp = token_request(
+                &self.inner.http,
+                url,
+                form,
+                &params.client_id,
+                params.client_secret.as_deref(),
+                method,
+            )?
+            .send()
+            .await?;
+            let status = resp.status().as_u16();
+            if status >= 400 {
+                return Err(self.parse_error(status, resp).await);
+            }
+            return Ok(resp.json().await?);
+        }
         let mut form: Vec<(&str, String)> = vec![
             ("grant_type", "authorization_code".to_string()),
             ("code", params.code.clone()),
@@ -1896,34 +1931,102 @@ impl AuthClient {
     /// Refresh an OAuth token.
     ///
     /// POST to `/oauth/token` with `grant_type=refresh_token`.
+    ///
+    /// GoTrue rotates the refresh token on every refresh: use the
+    /// `refresh_token` of the response next time. This client remembers the
+    /// refresh tokens it rotated (the last 64, as SHA-256 digests, shared by
+    /// every clone and by grants built with
+    /// [`ManagedOAuthGrant::builder_for`](crate::ManagedOAuthGrant::builder_for)),
+    /// and passing one of them again fails with
+    /// [`AuthError::RefreshTokenAlreadyUsed`] **without sending a request**.
+    ///
+    /// This is stricter than GoTrue on purpose. The server accepts the
+    /// previous token once more (and any token within its reuse interval,
+    /// 10 s by default) so that a client whose response was lost can retry;
+    /// outside that window a reused token is rejected with
+    /// `refresh_token_already_used` (depending on the GoTrue version, the
+    /// grant's session may also be ended).
+    /// When this client rotated the token, the response was not lost: the
+    /// caller already has the newer tokens, so re-sending the old one is
+    /// always a bug. Concurrent calls with the same token are not
+    /// serialized here; for that (and for persisting the rotated token
+    /// before it is used) use a [`ManagedOAuthGrant`](crate::ManagedOAuthGrant).
+    ///
+    /// `client_id` and `client_secret` (if given) are sent in the form body
+    /// (`client_secret_post`, or `none` without a secret). For a client
+    /// registered with GoTrue's default `client_secret_basic`, use
+    /// [`oauth_token_refresh_with_client_auth`](Self::oauth_token_refresh_with_client_auth).
     pub async fn oauth_token_refresh(
         &self,
         client_id: &str,
         refresh_token: &str,
         client_secret: Option<&str>,
     ) -> Result<OAuthTokenResponse, AuthError> {
+        let method = if client_secret.is_some() {
+            OAuthClientAuth::Post
+        } else {
+            OAuthClientAuth::None
+        };
+        self.oauth_token_refresh_with_client_auth(client_id, refresh_token, client_secret, method)
+            .await
+    }
+
+    /// [`oauth_token_refresh`](Self::oauth_token_refresh) with the client
+    /// authenticated by `client_auth`: [`OAuthClientAuth::Basic`] sends
+    /// `Authorization: Basic` (id and secret form-urlencoded, RFC 6749
+    /// §2.3.1) and neither in the body; [`OAuthClientAuth::Post`] puts both
+    /// in the body; [`OAuthClientAuth::None`] sends only `client_id`. The
+    /// same rotated-token guard applies.
+    pub async fn oauth_token_refresh_with_client_auth(
+        &self,
+        client_id: &str,
+        refresh_token: &str,
+        client_secret: Option<&str>,
+        client_auth: OAuthClientAuth,
+    ) -> Result<OAuthTokenResponse, AuthError> {
+        if self.inner.oauth_spent.is_spent(refresh_token) {
+            return Err(AuthError::RefreshTokenAlreadyUsed);
+        }
         let url = self.fixed_url(&["oauth", "token"]);
-        let mut form: Vec<(&str, String)> = vec![
+        let form = vec![
             ("grant_type", "refresh_token".to_string()),
             ("refresh_token", refresh_token.to_string()),
-            ("client_id", client_id.to_string()),
         ];
-        if let Some(secret) = client_secret {
-            form.push(("client_secret", secret.to_string()));
-        }
-
-        let resp = self.inner.http.post(url).form(&form).send().await?;
+        let resp = token_request(
+            &self.inner.http,
+            url,
+            form,
+            client_id,
+            client_secret,
+            client_auth,
+        )?
+        .send()
+        .await?;
         let status = resp.status().as_u16();
         if status >= 400 {
             return Err(self.parse_error(status, resp).await);
         }
         let token_resp: OAuthTokenResponse = resp.json().await?;
+        self.inner
+            .oauth_spent
+            .record(refresh_token, token_resp.refresh_token.as_deref());
         Ok(token_resp)
     }
 
     /// Revoke an OAuth token.
     ///
     /// POST to `/oauth/revoke`.
+    ///
+    /// Supabase Auth (GoTrue) has no RFC 7009 token revocation endpoint, so this
+    /// request always fails with 404 against Supabase. To end a third-party
+    /// client's access, revoke the user's grant with
+    /// [`oauth_revoke_grant`](Self::oauth_revoke_grant); a
+    /// [`ManagedOAuthGrant`](crate::ManagedOAuthGrant) then reports `Revoked` on
+    /// its next refresh.
+    #[deprecated(
+        since = "0.5.3",
+        note = "Supabase Auth has no /oauth/revoke endpoint; use oauth_revoke_grant. Will be removed in 0.6.0."
+    )]
     pub async fn oauth_revoke_token(
         &self,
         token: &str,
@@ -2426,6 +2529,12 @@ impl AuthClient {
 
     pub(crate) fn http(&self) -> &HttpClient {
         &self.inner.http
+    }
+
+    /// The OAuth spent-refresh-token guard (shared with the grants built
+    /// from this client).
+    pub(crate) fn oauth_spent_guard(&self) -> Arc<OAuthSpentGuard> {
+        self.inner.oauth_spent.clone()
     }
 
     pub(crate) fn api_key(&self) -> &str {

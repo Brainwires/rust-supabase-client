@@ -124,3 +124,5 @@ grant.revoke().await?;                     // optional: POST /oauth/revoke if Go
 - Replace the polling auto-refresh (a `check_interval` tick) with a single deadline at `expires_at − margin`
   (exact, fewer wakeups). This changes timing behaviour, so it goes in a minor release with a config note.
 - Cross-tab/cross-process session sync (supabase-js uses BroadcastChannel / storage events on web).
+- 0.6.0: remove the deprecated `AuthClient::oauth_revoke_token` (GoTrue has no `/oauth/revoke`; deprecated in 0.5.3).
+- `ManagedOAuthGrant` does not wrap a revoke: GoTrue has no RFC 7009 endpoint. Revoking is the user's `oauth_revoke_grant`, after which the grant reports `Revoked` on its next refresh.

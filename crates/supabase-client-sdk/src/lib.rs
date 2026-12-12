@@ -334,6 +334,8 @@ pub mod prelude {
         JwtHeader,
         // Identity linking
         LinkIdentityResponse,
+        // Managed third-party OAuth grants
+        ManagedOAuthGrant,
         // Session persistence
         MemoryStore,
         MfaChallengeParams,
@@ -352,15 +354,18 @@ pub mod prelude {
         OAuthAuthorizeUrlParams,
         // OAuth Server types
         OAuthClient,
+        OAuthClientAuth,
         OAuthClientGrantType,
         OAuthClientListResponse,
         OAuthClientRegistrationType,
         OAuthClientResponseType,
         OAuthClientType,
         OAuthGrant,
+        OAuthGrantEvent,
         OAuthRedirect,
         OAuthTokenExchangeParams,
         OAuthTokenResponse,
+        OAuthTokens,
         OpenIdConfiguration,
         PkceCodeChallenge,
         // OAuth Client-Side Flow types
@@ -383,6 +388,7 @@ pub mod prelude {
         SsoSignInParams,
         SsoSignInResponse,
         SupabaseClientAuthExt,
+        TokenPersister,
         UpdateOAuthClientParams,
         UpdateUserOptions,
         UpdateUserParams,

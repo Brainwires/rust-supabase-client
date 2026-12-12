@@ -243,24 +243,42 @@ pub(crate) enum Outcome {
     /// Grants: the refresh succeeded but its persist failed; the new tokens
     /// are held back and the op fails with the persist error.
     PersistFailed(AuthError),
+    /// Grants: the client's authentication was rejected
+    /// (`AuthError::OAuthClientAuthFailed`); the tokens are kept, the op
+    /// fails at once (no stale fallback).
+    ClientAuth(AuthError),
 }
 
 /// Classify a refresh error the way the old `is_invalid_refresh_token` did
 /// (a 400 / 401 / 403 / 404 whose code or message says the refresh token is
-/// no good), with the grant-specific codes of the plan for `OAuthGrant`
-/// (`invalid_client`, `unauthorized_client`). Everything else is transient.
+/// no good), with the grant-specific rules: `unauthorized_client` is
+/// terminal too, and a rejected client authentication (`invalid_client`,
+/// GoTrue's `invalid_credentials`, or any other 401 from `/oauth/token`) is
+/// [`RefreshError::ClientAuth`]. Everything else is transient.
 pub(crate) fn classify_refresh_error(kind: TokenKind, err: AuthError) -> RefreshError {
-    let terminal = crate::client::is_invalid_refresh_token(&err)
-        || (kind == TokenKind::OAuthGrant
-            && matches!(
-                &err,
-                AuthError::Api { status: 400 | 401 | 403 | 404, error_code: Some(AuthErrorCode::Unknown(code)), .. }
-                    if code == "invalid_client" || code == "unauthorized_client"
-            ));
-    if terminal {
-        RefreshError::Terminal(err)
-    } else {
-        RefreshError::Transient(err)
+    if crate::client::is_invalid_refresh_token(&err) {
+        return RefreshError::Terminal(err);
+    }
+    if kind != TokenKind::OAuthGrant {
+        return RefreshError::Transient(err);
+    }
+    let code = match &err {
+        AuthError::Api {
+            error_code: Some(AuthErrorCode::Unknown(code)),
+            ..
+        } => Some(code.as_str()),
+        AuthError::Api {
+            error_code: Some(AuthErrorCode::InvalidCredentials),
+            ..
+        } => Some("invalid_credentials"),
+        _ => None,
+    };
+    match (err.status(), code) {
+        (Some(400 | 401 | 403 | 404), Some("unauthorized_client")) => RefreshError::Terminal(err),
+        (Some(400 | 401), Some("invalid_client" | "invalid_credentials")) | (Some(401), _) => {
+            RefreshError::ClientAuth(err)
+        }
+        _ => RefreshError::Transient(err),
     }
 }
 
@@ -309,6 +327,14 @@ impl TokenMachine {
         };
         if let Some(outcome) = outcome {
             self.resolve(now, path, outcome);
+            return;
+        }
+        // Grants: after a client-authentication failure nobody re-sends the
+        // request until it is reset (a store, `Invalidate`, a new
+        // `AccessToken`): the callers queued on it fail as it did.
+        if let Some(info) = &self.client_auth_failed {
+            let err = info.to_client_auth_error();
+            self.resolve(now, path, Outcome::ClientAuth(err));
             return;
         }
         // Grants: a successor whose persist failed is persisted again
@@ -423,6 +449,26 @@ impl TokenMachine {
                     self.commit_result(now, flight.holder, set);
                 }
             }
+            Err(err) if err.is_client_auth() => {
+                let info = super::RevokedInfo::of(&err.into_inner());
+                match flight.holder {
+                    Holder::Stored { used, path } => {
+                        // Remembered only while the rejected chain is the
+                        // stored one.
+                        if self
+                            .tokens
+                            .as_ref()
+                            .is_some_and(|s| s.refresh_token == used)
+                        {
+                            self.client_auth_failed = Some(info.clone());
+                        }
+                        self.resolve(now, path, Outcome::ClientAuth(info.to_client_auth_error()));
+                    }
+                    Holder::Unknown { op, .. } => {
+                        self.complete(op, Err(info.to_client_auth_error()))
+                    }
+                }
+            }
             Err(err) => {
                 let terminal = err.is_terminal();
                 let err = err.into_inner();
@@ -510,6 +556,7 @@ impl TokenMachine {
                 let result = match outcome {
                     Outcome::Tokens(set) => Ok(OpOk::Current(Some(set))),
                     Outcome::NoSession => Ok(OpOk::Current(None)),
+                    Outcome::ClientAuth(err) => Err(err),
                     Outcome::Failed { err, .. } | Outcome::PersistFailed(err) => {
                         match &self.tokens {
                             // The stored tokens still work while they have
@@ -528,7 +575,9 @@ impl TokenMachine {
                     Outcome::Tokens(set) => Some(set),
                     Outcome::NoSession => None,
                     // Refresh failed (network, ...): report what is stored.
-                    Outcome::Failed { .. } | Outcome::PersistFailed(_) => self.tokens.clone(),
+                    Outcome::Failed { .. } | Outcome::PersistFailed(_) | Outcome::ClientAuth(_) => {
+                        self.tokens.clone()
+                    }
                 };
                 self.complete(op, Ok(OpOk::Current(result)));
             }
@@ -536,7 +585,9 @@ impl TokenMachine {
                 let result = match outcome {
                     Outcome::Tokens(set) => Ok(OpOk::Tokens(set)),
                     Outcome::NoSession => Err(self.no_tokens_error()),
-                    Outcome::Failed { err, .. } | Outcome::PersistFailed(err) => Err(err),
+                    Outcome::Failed { err, .. }
+                    | Outcome::PersistFailed(err)
+                    | Outcome::ClientAuth(err) => Err(err),
                 };
                 self.complete(op, result);
             }
@@ -555,7 +606,9 @@ impl TokenMachine {
                         }
                         _ => Err(err),
                     },
-                    Outcome::Failed { err, .. } | Outcome::PersistFailed(err) => Err(err),
+                    Outcome::Failed { err, .. }
+                    | Outcome::PersistFailed(err)
+                    | Outcome::ClientAuth(err) => Err(err),
                 };
                 self.complete(op, result);
             }
@@ -568,7 +621,9 @@ impl TokenMachine {
                     } => {
                         info!(error = %err, "stored auth session can no longer be refreshed");
                     }
-                    Outcome::Failed { err, .. } | Outcome::PersistFailed(err) => {
+                    Outcome::Failed { err, .. }
+                    | Outcome::PersistFailed(err)
+                    | Outcome::ClientAuth(err) => {
                         warn!(error = %err, "could not refresh the stored auth session; keeping it for a later retry");
                     }
                 }

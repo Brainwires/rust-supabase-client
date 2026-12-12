@@ -557,6 +557,58 @@ pub enum OAuthClientType {
     Confidential,
 }
 
+/// How an OAuth client authenticates at the token endpoint: its
+/// `token_endpoint_auth_method` (RFC 7591 values). GoTrue checks that the
+/// method a request uses is the one the client was registered with, and
+/// registers confidential clients as `client_secret_basic` unless told
+/// otherwise.
+///
+/// `#[non_exhaustive]`: match with a wildcard arm.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OAuthClientAuth {
+    /// `client_secret_basic`: `Authorization: Basic` with the client id and
+    /// secret, each form-urlencoded first (RFC 6749 §2.3.1); neither is
+    /// sent in the body. The default for confidential clients.
+    #[serde(rename = "client_secret_basic")]
+    Basic,
+    /// `client_secret_post`: `client_id` and `client_secret` in the form
+    /// body.
+    #[serde(rename = "client_secret_post")]
+    Post,
+    /// `none`: a public client; only `client_id` is sent (in the body).
+    #[serde(rename = "none")]
+    None,
+}
+
+impl OAuthClientAuth {
+    /// The RFC 7591 `token_endpoint_auth_method` value.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Basic => "client_secret_basic",
+            Self::Post => "client_secret_post",
+            Self::None => "none",
+        }
+    }
+
+    /// Parse a `token_endpoint_auth_method` value; `None` for a method this
+    /// crate does not know.
+    pub fn from_method(method: &str) -> Option<Self> {
+        match method {
+            "client_secret_basic" => Some(Self::Basic),
+            "client_secret_post" => Some(Self::Post),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for OAuthClientAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// OAuth client registration type.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -606,6 +658,14 @@ pub struct OAuthClient {
     pub created_at: String,
     /// Last update time (RFC 3339).
     pub updated_at: String,
+}
+
+impl OAuthClient {
+    /// [`token_endpoint_auth_method`](Self::token_endpoint_auth_method) as an
+    /// [`OAuthClientAuth`], if it is one this crate knows.
+    pub fn client_auth(&self) -> Option<OAuthClientAuth> {
+        OAuthClientAuth::from_method(&self.token_endpoint_auth_method)
+    }
 }
 
 impl fmt::Debug for OAuthClient {
