@@ -10,16 +10,12 @@
 //! and `now` values give the same outputs, and no `HashMap` order can reach
 //! an output.
 //!
-//! Phase 1 implements the connection lifecycle: connect / disconnect,
-//! heartbeat, reconnect backoff, refs, the pending-reply table and the
-//! session-token observation. Phase 2 adds the channel lifecycle (join,
-//! rejoin, leave, errors, close, token sync; see `channel.rs`). Phase 3
-//! adds the routing of server-pushed frames (broadcast, postgres_changes,
-//! presence, system) and acknowledged broadcasts (see `route.rs`).
-
-// Nothing outside this module uses the machine until phase 4 wires the
-// drivers onto it; until then every item here is unused by the crate.
-#![allow(dead_code)]
+//! `conn.rs` holds the connection lifecycle (connect / disconnect,
+//! heartbeat, reconnect backoff), `channel.rs` the channel lifecycle (join,
+//! rejoin, leave, errors, close, token sync), `route.rs` the routing of
+//! server-pushed frames (broadcast, postgres_changes, presence, system) and
+//! acknowledged broadcasts, `timers.rs` the deadline set. The driver that
+//! runs the machine is `crate::driver`.
 
 mod channel;
 mod conn;
@@ -595,7 +591,11 @@ impl Machine {
     }
 
     // ── Read-only state ───────────────────────────────────────────────────
+    //
+    // `is_open` and `managed_token` serve the machine itself; the rest is the
+    // observation API of the test harness and the property tests.
 
+    #[cfg(test)]
     /// The connection state.
     pub(crate) fn conn(&self) -> &ConnState {
         &self.conn
@@ -606,6 +606,7 @@ impl Machine {
         matches!(self.conn, ConnState::Open { .. })
     }
 
+    #[cfg(test)]
     /// Number of connections established so far.
     pub(crate) fn conn_gen(&self) -> u64 {
         self.conn_gen
@@ -626,32 +627,38 @@ impl Machine {
         }
     }
 
+    #[cfg(test)]
     /// The token last applied to the channels by `set_auth` or the
     /// heartbeat sync.
     pub(crate) fn synced_token(&self) -> Option<&str> {
         self.tokens.synced.as_deref()
     }
 
+    #[cfg(test)]
     /// The pending replies, by ref.
     pub(crate) fn pending(&self) -> &BTreeMap<u64, Pending> {
         &self.pending
     }
 
+    #[cfg(test)]
     /// The registered channels, in subscription order.
     pub(crate) fn channels(&self) -> &BTreeMap<ChannelId, ChannelSm> {
         &self.channels
     }
 
+    #[cfg(test)]
     /// A registered channel.
     pub(crate) fn channel(&self, id: ChannelId) -> Option<&ChannelSm> {
         self.channels.get(&id)
     }
 
+    #[cfg(test)]
     /// The current channel registered under `topic`.
     pub(crate) fn channel_by_topic(&self, topic: &str) -> Option<&ChannelSm> {
         self.topics.get(topic).and_then(|id| self.channels.get(id))
     }
 
+    #[cfg(test)]
     /// The armed deadlines.
     pub(crate) fn timers(&self) -> &Timers {
         &self.timers
@@ -723,8 +730,9 @@ impl Machine {
         }
     }
 
-    // ── Invariants (brief §8) ─────────────────────────────────────────────
+    // ── Invariants (brief §8; checked by the tests after every step) ──────
 
+    #[cfg(test)]
     /// Check the structural invariants the machine can see on its own
     /// (1, 5, 6, 7 and 8 of the brief, plus internal consistency).
     /// Invariants 2 (the token on every join / access_token frame), 3 (no

@@ -198,11 +198,6 @@ pub(crate) async fn send_close(sink: &mut WsSink) -> Result<(), RealtimeError> {
     Ok(())
 }
 
-/// Close a sink from a synchronous context (the client's `Drop`).
-pub(crate) fn close_detached(sink: WsSink) {
-    sink.shared.teardown();
-}
-
 /// Receive the next message from the WebSocket.
 pub(crate) async fn recv_message(read: &mut WsRead) -> Option<Result<WsMessage, RealtimeError>> {
     read.rx.recv().await

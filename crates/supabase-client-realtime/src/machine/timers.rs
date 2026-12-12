@@ -108,27 +108,32 @@ impl Timers {
             .collect()
     }
 
+    #[cfg(test)]
     /// Whether no deadline is armed.
     pub(crate) fn is_empty(&self) -> bool {
         self.by_deadline.is_empty()
     }
 
+    #[cfg(test)]
     /// Number of armed deadlines.
     pub(crate) fn len(&self) -> usize {
         self.by_deadline.len()
     }
 
+    #[cfg(test)]
     /// The deadline of an armed timer, if it is still armed.
     pub(crate) fn deadline_of(&self, id: TimerId) -> Option<Now> {
         self.by_id.get(&id.0).copied()
     }
 
+    #[cfg(test)]
     /// The kind of an armed timer, if it is still armed.
     pub(crate) fn kind_of(&self, id: TimerId) -> Option<&TimerKind> {
         let at = self.by_id.get(&id.0)?;
         self.by_deadline.get(&(*at, id.0))
     }
 
+    #[cfg(test)]
     /// Every armed deadline in firing order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (TimerId, Now, &TimerKind)> {
         self.by_deadline
@@ -136,6 +141,7 @@ impl Timers {
             .map(|((at, seq), kind)| (TimerId(*seq), *at, kind))
     }
 
+    #[cfg(test)]
     /// Internal consistency: both indexes describe the same set.
     pub(crate) fn check_consistency(&self) -> Result<(), String> {
         if self.by_deadline.len() != self.by_id.len() {

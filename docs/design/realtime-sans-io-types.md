@@ -214,6 +214,33 @@ Broadcast send:
 - A machine `Send` cannot fail synchronously; write failures surface as `connection_lost`, after which
   rejoins carry the current token (replaces the old failed-push `synced_token` reset).
 
+## 8c. Decisions recorded during phase 4 (driver and handles)
+- One driver task per client (`src/driver/`), started lazily by the first request, so
+  `RealtimeClient::new` stays synchronous and needs no runtime. The task holds the client weakly;
+  when the last `RealtimeClient` handle is dropped the command channel closes, the driver sends the
+  close frame and exits (natively); on wasm the task is aborted with the client and the transport's
+  `Drop` closes the socket.
+- The session slot is read before **every** machine input (not only at heartbeat deadlines): that is
+  what reproduces the old client's live reads at join time and on the join reply, and the heartbeat
+  sync still happens only in `on_heartbeat_deadline`.
+- The handles (`RealtimeClient`, `RealtimeChannel`) hold no JS object any more, so they are
+  `Send + Sync` on wasm too (their docs said "neither" before; now additive).
+- A write that fails or times out drops the sink at once (later frames of the same drain are
+  dropped, as the old writes would have failed) and is reported as `connection_lost` after the
+  drain; the machine's `CloseSocket` then finds no sink, so no close frame is attempted on a socket
+  that just refused a write. A stream that ends or errors keeps the sink until `CloseSocket`, which
+  sends the close frame bounded by `send_timeout` (the old loss path did the same, unbounded).
+- `ChannelId → callbacks` entries are retired at the end of the drain, not at
+  `ChannelUnregistered`, because a `Status(Closed)` may follow the unregistration in the same step.
+- `RealtimeChannel::unsubscribe` on a channel whose client is gone closes the handle locally and
+  runs its status callback with `Closed`, as the old channel-owned state did.
+- `track` / `untrack` / `update_access_token` check the handle's snapshot state before reaching the
+  client (so a non-joined channel of a dropped client still reports `InvalidChannelState`), then
+  the machine checks again.
+- `RealtimeClient::remove_channel` is `channel.unsubscribe()`: channel ids belong to the client
+  that registered them, so the channel's own (weak) client handle is the only valid route.
+- `protocol::RefCounter` is gone; the machine's `&mut u64` is the only `RefSource`.
+
 ## 9. File layout
 ```
 src/machine/mod.rs        Machine struct, entry points, poll_output/poll_timeout, invariants

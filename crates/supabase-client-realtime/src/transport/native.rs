@@ -129,19 +129,6 @@ pub(crate) async fn send_close(sink: &mut WsSink) -> Result<(), RealtimeError> {
     Ok(())
 }
 
-/// Close a sink from a synchronous context (the client's `Drop`).
-///
-/// Sends the close frame on a detached task when a tokio runtime is
-/// available; otherwise the sink is just dropped, which closes the TCP
-/// stream once the read half (owned by the aborted reader task) is gone too.
-pub(crate) fn close_detached(mut sink: WsSink) {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(async move {
-            let _ = sink.send(Message::Close(None)).await;
-        });
-    }
-}
-
 /// Receive the next message from the WebSocket stream.
 ///
 /// Returns `None` when the stream ends.

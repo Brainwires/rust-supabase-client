@@ -496,14 +496,6 @@ impl Harness {
         self.machine.channel(id).map(|sm| sm.state)
     }
 
-    /// The wire `join_ref` of a registered channel.
-    pub fn join_ref(&self, id: ChannelId) -> Option<String> {
-        self.machine
-            .channel(id)
-            .and_then(|sm| sm.join_ref)
-            .map(|r| r.to_string())
-    }
-
     /// The registered topics, in subscription order.
     pub fn topics(&self) -> Vec<String> {
         self.machine

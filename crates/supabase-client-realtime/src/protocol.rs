@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Value};
 use tracing::warn;
@@ -8,36 +7,12 @@ use crate::types::{
     JoinPayload, PhoenixMessage, PostgresChangePayload, PostgresChangesEvent, PostgresChangesFilter,
 };
 
-/// Atomic counter for generating unique message reference IDs.
-pub(crate) struct RefCounter {
-    counter: AtomicU64,
-}
-
-impl RefCounter {
-    pub fn new() -> Self {
-        Self {
-            counter: AtomicU64::new(1),
-        }
-    }
-
-    pub fn next(&self) -> String {
-        self.counter.fetch_add(1, Ordering::Relaxed).to_string()
-    }
-}
-
-/// Where the `build_*` functions take their message refs from: the client's
-/// shared [`RefCounter`] (`&RefCounter`), or the sans-IO machine's plain
-/// `u64` counter (`&mut u64`), which needs no atomics because the machine
-/// has one owner.
+/// Where the `build_*` functions take their message refs from: the sans-IO
+/// machine's plain `u64` counter (`&mut u64`), which needs no atomics because
+/// the machine has one owner.
 pub(crate) trait RefSource {
     /// The next unused ref, as the decimal string the wire carries.
     fn next_ref(&mut self) -> String;
-}
-
-impl RefSource for &RefCounter {
-    fn next_ref(&mut self) -> String {
-        RefCounter::next(self)
-    }
 }
 
 impl RefSource for &mut u64 {
@@ -401,17 +376,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ref_counter_is_monotonic_from_one() {
-        let refs = RefCounter::new();
-        assert_eq!(refs.next(), "1");
-        assert_eq!(refs.next(), "2");
-        assert_eq!(refs.next(), "3");
+    fn ref_source_is_monotonic_from_one() {
+        let mut refs = 1u64;
+        assert_eq!((&mut refs).next_ref(), "1");
+        assert_eq!((&mut refs).next_ref(), "2");
+        assert_eq!((&mut refs).next_ref(), "3");
     }
 
     #[test]
     fn heartbeat_frame() {
-        let refs = RefCounter::new();
-        let hb = build_heartbeat(&refs);
+        let mut refs = 1u64;
+        let hb = build_heartbeat(&mut refs);
         assert_eq!(
             serde_json::to_value(&hb).unwrap(),
             json!({"event": "heartbeat", "topic": "phoenix", "payload": {}, "ref": "1", "join_ref": null})
@@ -420,8 +395,7 @@ pub(crate) mod tests {
 
     #[test]
     fn join_frame_uses_its_ref_as_join_ref() {
-        let refs = RefCounter::new();
-        refs.next();
+        let mut refs = 2u64;
         let payload = JoinPayload {
             config: JoinConfig {
                 broadcast: BroadcastConfig::default(),
@@ -431,7 +405,7 @@ pub(crate) mod tests {
             },
             access_token: Some("jwt".into()),
         };
-        let join = build_join("realtime:room", &payload, &refs);
+        let join = build_join("realtime:room", &payload, &mut refs);
         assert_eq!(join.event, "phx_join");
         assert_eq!(join.topic, "realtime:room");
         assert_eq!(join.msg_ref.as_deref(), Some("2"));
@@ -442,30 +416,30 @@ pub(crate) mod tests {
 
     #[test]
     fn channel_frames_carry_topic_join_ref_and_fresh_ref() {
-        let refs = RefCounter::new();
+        let mut refs = 1u64;
         let frames = [
             (
-                build_leave("realtime:room", "7", &refs),
+                build_leave("realtime:room", "7", &mut refs),
                 "phx_leave",
                 json!({}),
             ),
             (
-                build_broadcast("realtime:room", "cursor", json!({"x": 1}), "7", &refs),
+                build_broadcast("realtime:room", "cursor", json!({"x": 1}), "7", &mut refs),
                 "broadcast",
                 json!({"type": "broadcast", "event": "cursor", "payload": {"x": 1}}),
             ),
             (
-                build_presence_track("realtime:room", json!({"status": "online"}), "7", &refs),
+                build_presence_track("realtime:room", json!({"status": "online"}), "7", &mut refs),
                 "presence",
                 json!({"type": "presence", "event": "track", "payload": {"status": "online"}}),
             ),
             (
-                build_presence_untrack("realtime:room", "7", &refs),
+                build_presence_untrack("realtime:room", "7", &mut refs),
                 "presence",
                 json!({"type": "presence", "event": "untrack"}),
             ),
             (
-                build_access_token("realtime:room", "jwt-2", "7", &refs),
+                build_access_token("realtime:room", "jwt-2", "7", &mut refs),
                 "access_token",
                 json!({"access_token": "jwt-2"}),
             ),

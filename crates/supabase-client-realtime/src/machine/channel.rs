@@ -897,6 +897,7 @@ impl Machine {
 
     // ── Invariants (brief §8: 1, 6 and 7 for channels) ────────────────────
 
+    #[cfg(test)]
     /// Channel-side invariants: the topic index matches the registry, at
     /// most one join is in flight per channel and only for a registered
     /// `Joining` channel while Open, every `Joining` channel has its join
