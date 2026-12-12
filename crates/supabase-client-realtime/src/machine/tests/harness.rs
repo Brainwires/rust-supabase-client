@@ -96,9 +96,12 @@ impl Harness {
     }
 
     /// The default test configuration: 25 s heartbeat, the default
-    /// reconnect schedule (1 s, 2 s, 5 s, 10 s, then 10 s), no attempt limit.
+    /// reconnect schedule (1 s, 2 s, 5 s, 10 s, then 10 s), no attempt
+    /// limit, and `auto_connect` off (the default before 0.6.0, which the
+    /// scenarios were written against: a subscribe while Disconnected is
+    /// refused). The auto-connect scenarios turn it on explicitly.
     pub fn default_config() -> RealtimeConfig {
-        RealtimeConfig::new("http://localhost:54321", "anon-key")
+        RealtimeConfig::new("http://localhost:54321", "anon-key").with_auto_connect(false)
     }
 
     /// A machine with [`Self::default_config`].

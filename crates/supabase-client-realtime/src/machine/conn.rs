@@ -33,19 +33,31 @@ pub(crate) enum LostReason {
 }
 
 /// Why a socket is being opened.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConnectKind {
     /// A caller's `Connect`: its outcome completes `op`, and a failure does
     /// not retry.
     Initial {
         /// The caller's pending result.
         op: OpId,
+        /// Further `Connect` ops issued while this connect was in flight
+        /// (since 0.6.0): each completes with the same outcome as `op`
+        /// (Ok on `connected`, a copy of the connect error on
+        /// `connect_failed`, `ConnectionClosed` on `Disconnect`), after
+        /// `op`, in arrival order.
+        waiters: Vec<OpId>,
     },
     /// An initial connect started by a `Subscribe` while Disconnected or
-    /// GaveUp with `auto_connect` on: no caller waits for it; a failure
-    /// fails the deferred subscribes with the connect error and does not
-    /// retry (like `Initial`).
-    Auto,
+    /// GaveUp with `auto_connect` on. A failure fails the deferred
+    /// subscribes with the connect error and does not retry (like
+    /// `Initial`).
+    Auto {
+        /// `Connect` ops issued while this connect was in flight (since
+        /// 0.6.0): each completes with its outcome (Ok on `connected`, the
+        /// connect error on `connect_failed`, `ConnectionClosed` on
+        /// `Disconnect`), in arrival order.
+        waiters: Vec<OpId>,
+    },
     /// Reconnect attempt number `attempt` (zero-based) after a lost
     /// connection; a failure schedules the next backoff.
     Reconnect {
@@ -97,21 +109,32 @@ pub(crate) enum ConnState {
 impl Machine {
     // ── Commands ──────────────────────────────────────────────────────────
 
-    /// `Connect`: open the socket from Disconnected or GaveUp; in every
-    /// other state (connecting, open, reconnecting) it is a no-op that
-    /// completes Ok (`channel_lifecycle_and_double_connect`).
+    /// `Connect`: open the socket from Disconnected or GaveUp. While an
+    /// initial connect (a caller's or an auto-connect) is in flight the op
+    /// attaches to it and completes with its outcome (0.6.0). In every
+    /// other state (open, reconnect backoff, reconnect attempt in flight)
+    /// it is a no-op that completes Ok
+    /// (`channel_lifecycle_and_double_connect`): the client already is, or
+    /// keeps trying to be, connected.
     pub(super) fn cmd_connect(&mut self, now: Now, op: OpId) {
         let _ = now;
-        match self.conn {
+        match &mut self.conn {
             ConnState::Disconnected | ConnState::GaveUp => {
                 debug!("Connecting");
                 self.conn = ConnState::Connecting {
-                    kind: ConnectKind::Initial { op },
+                    kind: ConnectKind::Initial {
+                        op,
+                        waiters: Vec::new(),
+                    },
                 };
                 self.emit(Output::OpenSocket);
             }
-            // Also while an auto-connect is in flight: the caller does not
-            // wait for it, as with any connect in progress.
+            ConnState::Connecting {
+                kind: ConnectKind::Initial { waiters, .. } | ConnectKind::Auto { waiters },
+            } => {
+                debug!("Connect during an initial connect; waiting for its outcome");
+                waiters.push(op);
+            }
             ConnState::Connecting { .. } | ConnState::Open { .. } | ConnState::Backoff { .. } => {
                 debug!(state = ?self.conn, "Already connected; connect is a no-op");
                 self.complete(op, Ok(OpOk::Unit));
@@ -131,8 +154,22 @@ impl Machine {
             ConnState::Disconnected | ConnState::GaveUp => {}
             ConnState::Connecting { kind } => {
                 self.emit(Output::CloseSocket);
-                if let ConnectKind::Initial { op: pending } = kind {
-                    self.complete(pending, Err(RealtimeError::ConnectionClosed));
+                match kind {
+                    ConnectKind::Initial {
+                        op: pending,
+                        waiters,
+                    } => {
+                        self.complete(pending, Err(RealtimeError::ConnectionClosed));
+                        for pending in waiters {
+                            self.complete(pending, Err(RealtimeError::ConnectionClosed));
+                        }
+                    }
+                    ConnectKind::Auto { waiters } => {
+                        for pending in waiters {
+                            self.complete(pending, Err(RealtimeError::ConnectionClosed));
+                        }
+                    }
+                    ConnectKind::Reconnect { .. } => {}
                 }
             }
             ConnState::Open { heartbeat } => {
@@ -163,7 +200,9 @@ impl Machine {
         ));
         debug!("Connecting for a subscribe (auto-connect)");
         self.conn = ConnState::Connecting {
-            kind: ConnectKind::Auto,
+            kind: ConnectKind::Auto {
+                waiters: Vec::new(),
+            },
         };
         self.emit(Output::OpenSocket);
     }
@@ -171,23 +210,29 @@ impl Machine {
     // ── Socket outcomes ───────────────────────────────────────────────────
 
     /// The socket opened: enter Open, arm the heartbeat, complete the
-    /// caller's `Connect` if this was one. A `connected` that nothing waits
+    /// caller's `Connect` if this was one, and the `Connect`s that waited
+    /// for this initial connect. A `connected` that nothing waits
     /// for (the driver did not abandon an open after `CloseSocket`) is not
     /// adopted: the stray socket is closed, unless a live connection is
     /// Open, which is left alone.
     pub(super) fn on_connected(&mut self, now: Now) {
         match self.conn {
-            ConnState::Connecting { kind } => {
+            ConnState::Connecting { .. } => {
                 self.conn_gen = self.conn_gen.wrapping_add(1);
                 let timer = self.arm_heartbeat(now);
-                self.conn = ConnState::Open {
-                    heartbeat: Heartbeat {
-                        timer,
-                        unacked: None,
+                let ConnState::Connecting { kind } = std::mem::replace(
+                    &mut self.conn,
+                    ConnState::Open {
+                        heartbeat: Heartbeat {
+                            timer,
+                            unacked: None,
+                        },
                     },
+                ) else {
+                    unreachable!("matched Connecting above");
                 };
-                match kind {
-                    ConnectKind::Initial { .. } | ConnectKind::Auto => {
+                match &kind {
+                    ConnectKind::Initial { .. } | ConnectKind::Auto { .. } => {
                         debug!("Connected to Supabase Realtime")
                     }
                     ConnectKind::Reconnect { attempt } => {
@@ -196,8 +241,19 @@ impl Machine {
                 }
                 self.emit(Output::Snapshot(SnapshotDelta::Connected(true)));
                 self.rejoin_channels_on_connected(now);
-                if let ConnectKind::Initial { op } = kind {
-                    self.complete(op, Ok(OpOk::Unit));
+                match kind {
+                    ConnectKind::Initial { op, waiters } => {
+                        self.complete(op, Ok(OpOk::Unit));
+                        for op in waiters {
+                            self.complete(op, Ok(OpOk::Unit));
+                        }
+                    }
+                    ConnectKind::Auto { waiters } => {
+                        for op in waiters {
+                            self.complete(op, Ok(OpOk::Unit));
+                        }
+                    }
+                    ConnectKind::Reconnect { .. } => {}
                 }
             }
             ConnState::Open { .. } => {
@@ -214,27 +270,57 @@ impl Machine {
     /// caller and stays Disconnected; a reconnect attempt schedules the
     /// next backoff (or gives up).
     pub(super) fn on_connect_failed(&mut self, now: Now, err: RealtimeError) {
-        match self.conn {
+        match &mut self.conn {
             ConnState::Connecting {
-                kind: ConnectKind::Initial { op },
+                kind: ConnectKind::Initial { op, waiters },
             } => {
+                // The caller gets the error, the `Connect`s that waited
+                // for it a copy each.
+                let (op, waiters) = (*op, std::mem::take(waiters));
                 debug!(error = %err, "Connect failed");
                 self.conn = ConnState::Disconnected;
+                let copies: Vec<RealtimeError> = waiters.iter().map(|_| err.duplicate()).collect();
                 self.complete(op, Err(err));
+                for (waiter, copy) in waiters.into_iter().zip(copies) {
+                    self.complete(waiter, Err(copy));
+                }
                 self.fail_deferred_subscribes(None);
             }
             ConnState::Connecting {
-                kind: ConnectKind::Auto,
+                kind: ConnectKind::Auto { waiters },
             } => {
-                // Nobody else waits for this connect: the subscribes that
-                // started it get its error.
+                // The subscribes that started this connect and the
+                // `Connect`s that waited for it all get its error: the
+                // waiting connects first (as an initial connect's caller
+                // is completed first), each with a duplicate; the original
+                // goes to the last deferred subscribe, or to the last
+                // waiting connect when no subscribe is left.
+                let waiters = std::mem::take(waiters);
                 debug!(error = %err, "Auto-connect failed");
                 self.conn = ConnState::Disconnected;
-                self.fail_deferred_subscribes(Some(err));
+                let subscribes_left = self.channels.values().any(|sm| sm.subscribe_op.is_some());
+                let mut err = Some(err);
+                let last = waiters.len().checked_sub(1);
+                for (i, op) in waiters.into_iter().enumerate() {
+                    let result = match err.take() {
+                        Some(e) if !subscribes_left && Some(i) == last => e,
+                        Some(e) => {
+                            let copy = e.duplicate();
+                            err = Some(e);
+                            copy
+                        }
+                        None => unreachable!("taken only by the last waiter"),
+                    };
+                    self.complete(op, Err(result));
+                }
+                if let Some(err) = err {
+                    self.fail_deferred_subscribes(Some(err));
+                }
             }
             ConnState::Connecting {
                 kind: ConnectKind::Reconnect { attempt },
             } => {
+                let attempt = *attempt;
                 warn!(error = %err, attempt = attempt + 1, "Reconnect attempt failed");
                 self.enter_backoff(now, attempt.saturating_add(1));
             }

@@ -35,24 +35,16 @@ pub enum ChannelState {
     Joining,
     /// Joined and receiving messages.
     Joined,
-    /// A `phx_leave` is in flight.
-    #[deprecated(
-        since = "0.5.2",
-        note = "never entered since 0.5.1: unsubscribing goes straight to Closed; will be removed in 0.6.0"
-    )]
-    Leaving,
     /// The join failed or the channel errored; it may be retried.
     Errored,
 }
 
 impl fmt::Display for ChannelState {
-    #[allow(deprecated)] // `Leaving` keeps its name until it is removed.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Closed => write!(f, "closed"),
             Self::Joining => write!(f, "joining"),
             Self::Joined => write!(f, "joined"),
-            Self::Leaving => write!(f, "leaving"),
             Self::Errored => write!(f, "errored"),
         }
     }
@@ -346,7 +338,7 @@ pub struct RealtimeConfig {
     /// [`RealtimeError::SendTimeout`](crate::RealtimeError::SendTimeout) and
     /// the client reconnects.
     pub send_timeout: Duration,
-    /// Connect on demand (default: `false`). See
+    /// Connect on demand (default: `true` since 0.6.0). See
     /// [`with_auto_connect`](Self::with_auto_connect).
     pub auto_connect: bool,
 }
@@ -363,7 +355,7 @@ impl RealtimeConfig {
             headers: HashMap::new(),
             connect_timeout: Duration::from_secs(10),
             send_timeout: Duration::from_secs(10),
-            auto_connect: false,
+            auto_connect: true,
         }
     }
 
@@ -422,8 +414,9 @@ impl RealtimeConfig {
         self
     }
 
-    /// Let `subscribe()` open the connection itself, like realtime-js
-    /// `channel.subscribe()` (default: `false`).
+    /// Whether `subscribe()` opens the connection itself, like realtime-js
+    /// `channel.subscribe()` (default: `true` since 0.6.0; it was `false`
+    /// in 0.5.2, where the option was introduced).
     ///
     /// With `true`, `ChannelBuilder::subscribe` on a client that is not
     /// connected (never connected, after `disconnect()`, or after the
@@ -434,20 +427,27 @@ impl RealtimeConfig {
     /// connection cannot be opened, the waiting subscribes fail with the
     /// connect error (the error `connect()` would have returned) and their
     /// channels are not registered; nothing is retried. Calling
-    /// `connect()` while that connection is being opened returns `Ok(())`
-    /// at once, as it does during any connect in progress.
+    /// `connect()` while that connection is being opened waits for it and
+    /// returns its outcome: `Ok(())` once the socket is open, the connect
+    /// error if it fails, or
+    /// [`RealtimeError::ConnectionClosed`](crate::RealtimeError::ConnectionClosed)
+    /// if `disconnect()` abandons it.
     ///
-    /// With `false` (the default, and the behaviour before 0.5.2), such a
-    /// `subscribe()` fails with
+    /// With `false` (the behaviour before 0.6.0), such a `subscribe()` fails
+    /// with
     /// [`RealtimeError::ConnectionClosed`](crate::RealtimeError::ConnectionClosed)
     /// and registers nothing: call `connect()` first.
     ///
     /// ```
     /// use supabase_client_realtime::RealtimeConfig;
     ///
+    /// // The default since 0.6.0.
+    /// assert!(RealtimeConfig::new("http://localhost:54321", "anon-key").auto_connect);
+    ///
+    /// // Opt out: `subscribe()` needs an explicit `connect()` first.
     /// let config = RealtimeConfig::new("http://localhost:54321", "anon-key")
-    ///     .with_auto_connect(true);
-    /// assert!(config.auto_connect);
+    ///     .with_auto_connect(false);
+    /// assert!(!config.auto_connect);
     /// ```
     pub fn with_auto_connect(mut self, auto_connect: bool) -> Self {
         self.auto_connect = auto_connect;
@@ -577,14 +577,25 @@ mod tests {
         assert!(debug.contains("http://localhost:54321"), "{}", debug);
     }
 
+    /// 0.6.0: auto-connect is the default (realtime-js parity), for both
+    /// constructors; `with_auto_connect(false)` opts out.
     #[test]
-    #[allow(deprecated)] // `ChannelState::Leaving`
+    fn auto_connect_is_the_default() {
+        assert!(RealtimeConfig::new("http://localhost:54321", "k").auto_connect);
+        assert!(RealtimeConfig::default().auto_connect);
+        assert!(
+            !RealtimeConfig::new("http://localhost:54321", "k")
+                .with_auto_connect(false)
+                .auto_connect
+        );
+    }
+
+    #[test]
     fn display_matches_the_wire_and_js_names() {
         let states = [
             (ChannelState::Closed, "closed"),
             (ChannelState::Joining, "joining"),
             (ChannelState::Joined, "joined"),
-            (ChannelState::Leaving, "leaving"),
             (ChannelState::Errored, "errored"),
         ];
         for (state, name) in states {

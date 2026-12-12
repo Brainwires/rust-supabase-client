@@ -1515,7 +1515,7 @@ fn unsubscribe_during_join_leaves_and_ignores_the_late_reply() {
 }
 
 /// `channel_lifecycle_and_double_connect` (protocol_regressions): the
-/// channel half (double connect is `double_connect_is_a_no_op_in_every_non_idle_state`).
+/// channel half (double connect is `double_connect_waits_for_an_initial_connect_and_is_a_no_op_otherwise`).
 #[test]
 fn unsubscribe_frees_the_topic_and_a_rejected_join_of_it_unregisters() {
     let mut h = open();
@@ -2127,9 +2127,10 @@ fn snapshots_precede_the_outputs_that_depend_on_them() {
     h.assert_all_ops_completed_once();
 }
 
-// ── Auto-connect (0.5.2) ──────────────────────────────────────────────────────
+// ── Auto-connect (0.5.2; the default since 0.6.0) ─────────────────────────────
 
-/// The default config with `auto_connect` on.
+/// The default test config with `auto_connect` on (the library default
+/// since 0.6.0).
 fn auto() -> RealtimeConfig {
     Harness::default_config().with_auto_connect(true)
 }
@@ -2137,7 +2138,8 @@ fn auto() -> RealtimeConfig {
 /// New (0.5.2): with `auto_connect`, a `Subscribe` while Disconnected
 /// registers the channel and opens the socket (no caller op), then joins
 /// on `connected` and completes Subscribed; a second subscribe before the
-/// socket opens shares the same open.
+/// socket opens shares the same open, and a `Connect` meanwhile waits for
+/// it (0.6.0).
 #[test]
 fn auto_connect_subscribe_while_disconnected_opens_and_joins() {
     use crate::machine::conn::ConnectKind;
@@ -2151,7 +2153,9 @@ fn auto_connect_subscribe_while_disconnected_opens_and_joins() {
     assert_eq!(
         h.machine.conn(),
         &ConnState::Connecting {
-            kind: ConnectKind::Auto
+            kind: ConnectKind::Auto {
+                waiters: Vec::new()
+            }
         }
     );
     assert_eq!(
@@ -2171,15 +2175,18 @@ fn auto_connect_subscribe_while_disconnected_opens_and_joins() {
     let op2 = h.subscribe("other");
     h.expect_nothing();
     let other = h.channel_id("realtime:other").unwrap();
-    // `Connect` meanwhile is the usual no-op of a connect in progress.
+    // `Connect` meanwhile attaches to the auto-connect (0.6.0): it
+    // completes when the socket opens, after the joins went out, as a
+    // caller's own connect does.
     let on = h.connect();
-    h.expect_complete_ok(on);
     h.expect_nothing();
+    assert_eq!(h.completions_of(on), 0);
 
     h.connected();
     h.expect_snapshot_connected(true);
     let j1 = h.expect_join("realtime:room");
     let j2 = h.expect_join("realtime:other");
+    h.expect_complete_ok(on);
     h.expect_nothing();
     h.reply_ok(&j1, json!({}));
     h.expect_status(room, SubscriptionStatus::Subscribed);
@@ -2268,6 +2275,116 @@ fn auto_connect_failure_fails_the_subscribes_with_the_connect_error() {
     h.assert_all_ops_completed_once();
 }
 
+/// New (0.6.0): `Connect`s issued during an auto-connect wait for it and
+/// get its real outcome, each exactly once: the connect error when it
+/// fails (the waiting connects first, with copies; the original goes to
+/// the last deferred subscribe), `ConnectionClosed` when a `Disconnect`
+/// abandons it, and the error itself when no subscribe is left to take it.
+#[test]
+fn connect_during_auto_connect_gets_its_outcome() {
+    // Failure: two waiting connects and two deferred subscribes.
+    let mut h = Harness::new(&auto());
+    let a = h.subscribe("a");
+    h.expect_open_socket();
+    let c1 = h.connect();
+    let b = h.subscribe("b");
+    let c2 = h.connect();
+    h.expect_nothing();
+    h.connect_failed(RealtimeError::Internal("connection refused".to_string()));
+    for op in [c1, c2, a, b] {
+        match h.expect_complete_err(op) {
+            RealtimeError::Internal(msg) => assert_eq!(msg, "connection refused"),
+            other => panic!("expected the connect error for {op:?}, got {other:?}"),
+        }
+    }
+    h.expect_nothing();
+    assert!(h.topics().is_empty());
+    assert_eq!(h.machine.conn(), &ConnState::Disconnected);
+    assert_eq!(h.machine.poll_timeout(), None, "no retry");
+    h.assert_all_ops_completed_once();
+
+    // Failure with no subscribe left (it was unsubscribed while the
+    // connect was in flight): the waiting connect gets the error itself.
+    let mut h = Harness::new(&auto());
+    let a = h.subscribe("a");
+    h.expect_open_socket();
+    let room = h.channel_id("realtime:a").unwrap();
+    let off = h.unsubscribe(room);
+    assert!(matches!(
+        h.expect_complete_err(a),
+        RealtimeError::ChannelNotFound(_)
+    ));
+    h.expect_complete_ok(off);
+    let c = h.connect();
+    h.expect_nothing();
+    h.connect_failed(RealtimeError::Internal("connection refused".to_string()));
+    assert!(matches!(
+        h.expect_complete_err(c),
+        RealtimeError::Internal(_)
+    ));
+    h.expect_nothing();
+    assert_eq!(h.machine.conn(), &ConnState::Disconnected);
+    h.assert_all_ops_completed_once();
+
+    // Disconnect abandons the auto-connect: the waiting connect fails with
+    // ConnectionClosed before the deferred subscribe does, as a caller's
+    // own initial connect would.
+    let mut h = Harness::new(&auto());
+    let a = h.subscribe("a");
+    h.expect_open_socket();
+    let c = h.connect();
+    h.expect_nothing();
+    let off = h.disconnect();
+    h.expect_close_socket();
+    assert!(matches!(
+        h.expect_complete_err(c),
+        RealtimeError::ConnectionClosed
+    ));
+    assert!(matches!(
+        h.expect_complete_err(a),
+        RealtimeError::ConnectionClosed
+    ));
+    h.expect_complete_ok(off);
+    h.expect_nothing();
+    // A late `connected` for the abandoned open completes nothing again.
+    h.connected();
+    h.expect_close_socket();
+    h.expect_nothing();
+    h.assert_all_ops_completed_once();
+
+    // A `Connect` after the auto-connect succeeded is the usual Ok no-op.
+    let mut h = Harness::new(&auto());
+    h.subscribe("a");
+    h.expect_open_socket();
+    h.connected();
+    h.log.clear();
+    let c = h.connect();
+    h.expect_complete_ok(c);
+    h.expect_nothing();
+}
+
+/// 0.6.0: auto-connect is the library default, so a machine built from
+/// `RealtimeConfig::new` opens the socket on a subscribe while
+/// Disconnected.
+#[test]
+fn auto_connect_is_the_default_config() {
+    let config = RealtimeConfig::new("http://localhost:54321", "anon-key");
+    assert!(config.auto_connect);
+    let mut h = Harness::new(&config);
+    let op = h.subscribe("room");
+    h.expect_open_socket();
+    h.expect_nothing();
+    h.connected();
+    h.expect_snapshot_connected(true);
+    let join = h.expect_join("realtime:room");
+    h.reply_ok(&join, json!({}));
+    let room = h.channel_id("realtime:room").unwrap();
+    h.expect_status(room, SubscriptionStatus::Subscribed);
+    assert_eq!(h.expect_subscribed(op), room);
+    h.expect_nothing();
+    h.assert_all_ops_completed_once();
+}
+
 /// New (0.5.2): with `auto_connect`, a subscribe after the reconnect gave
 /// up starts a connection like `connect()` would: the errored channels are
 /// rejoined with the new one.
@@ -2324,12 +2441,12 @@ fn auto_connect_subscribe_after_give_up_reconnects_and_rejoins() {
     h.assert_all_ops_completed_once();
 }
 
-/// Without `auto_connect` (the default) a subscribe while Disconnected or
-/// GaveUp is refused at once and registers nothing (unchanged in 0.5.2).
+/// With `with_auto_connect(false)` (the default before 0.6.0) a subscribe
+/// while Disconnected or GaveUp is refused at once and registers nothing.
 #[test]
 fn without_auto_connect_subscribe_while_disconnected_is_refused() {
-    let mut h = Harness::with_defaults();
-    assert!(!Harness::default_config().auto_connect);
+    let config = RealtimeConfig::new("http://localhost:54321", "anon-key").with_auto_connect(false);
+    let mut h = Harness::new(&config);
     let op = h.subscribe("room");
     assert!(matches!(
         h.expect_complete_err(op),

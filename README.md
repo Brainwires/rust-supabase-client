@@ -536,6 +536,8 @@ use supabase_client_sdk::prelude::*;
 use serde_json::json;
 
 let realtime = client.realtime()?;
+// Optional since 0.6.0: `subscribe()` opens the connection itself, like
+// realtime-js. Opt out with `RealtimeConfig::with_auto_connect(false)`.
 realtime.connect().await?;
 
 // Listen for database changes

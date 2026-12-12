@@ -182,12 +182,13 @@ impl ChannelBuilder {
     /// the connection. While it is not connected at all (before
     /// [`connect`](crate::RealtimeClient::connect), after
     /// [`disconnect`](crate::RealtimeClient::disconnect), or after the
-    /// reconnect gave up), `subscribe` fails with
-    /// [`RealtimeError::ConnectionClosed`] and registers nothing, unless the
-    /// client was configured with
-    /// [`RealtimeConfig::with_auto_connect(true)`](crate::types::RealtimeConfig::with_auto_connect):
-    /// then it starts the connection itself and joins once it is open (a
-    /// failed connection attempt fails the subscribe with the connect error).
+    /// reconnect gave up), `subscribe` starts the connection itself and
+    /// joins once it is open, like realtime-js (the default since 0.6.0, see
+    /// [`RealtimeConfig::with_auto_connect`](crate::types::RealtimeConfig::with_auto_connect));
+    /// if that connection attempt fails, the subscribe fails with the
+    /// connect error and registers nothing. A client configured with
+    /// `with_auto_connect(false)` instead fails such a subscribe with
+    /// [`RealtimeError::ConnectionClosed`] and registers nothing.
     pub async fn subscribe<F>(self, status_callback: F) -> Result<RealtimeChannel, RealtimeError>
     where
         F: Fn(SubscriptionStatus, Option<RealtimeError>) + Send + Sync + 'static,
@@ -410,14 +411,10 @@ impl RealtimeChannel {
     ///
     /// If the connection is already gone the channel is still closed and
     /// removed, and `Ok(())` is returned.
-    #[allow(deprecated)] // `ChannelState::Leaving`
     pub async fn unsubscribe(&self) -> Result<(), RealtimeError> {
         let Ok(client) = self.inner.client.upgrade() else {
             // The client is gone: close the handle on its own, as before.
-            if !matches!(
-                self.inner.state(),
-                ChannelState::Closed | ChannelState::Leaving
-            ) {
+            if self.inner.state() != ChannelState::Closed {
                 self.inner.set_state(ChannelState::Closed);
                 self.inner.notify_status(SubscriptionStatus::Closed, None);
             }

@@ -13,6 +13,7 @@ Realtime WebSocket client for supabase-client.
 - **Presence**: track and sync online user state with join/leave callbacks
 - `set_auth()` to update token on existing connections
 - Custom headers for WebSocket handshake via `RealtimeConfig`
+- `subscribe()` connects on its own, like realtime-js (the default since 0.6.0; `RealtimeConfig::with_auto_connect(false)` requires an explicit `connect()` first)
 - Automatic heartbeat and auto-reconnect with configurable backoff (forever by default, `ReconnectConfig::max_attempts` to cap); channels rejoin by themselves after `phx_error` or a join timeout
 - `system` message callbacks (`on_system`); a dropped client closes its socket and stops its tasks
 - Works on both native (tokio-tungstenite) and WASM (web-sys WebSocket) targets
@@ -24,7 +25,7 @@ use supabase_client_realtime::SupabaseClientRealtimeExt;
 use supabase_client_realtime::{PostgresChangesEvent, PostgresChangesFilter};
 
 let realtime = client.realtime()?;
-realtime.connect().await?;
+realtime.connect().await?; // optional: subscribe() connects on its own
 
 let channel = realtime.channel("db-changes")
     .on_postgres_changes(

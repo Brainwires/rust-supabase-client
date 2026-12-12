@@ -7,9 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Migration notes
+
+- realtime: `subscribe()` now connects on its own. Code that calls `connect()` first keeps working unchanged. Code that relied on `subscribe()` failing with `ConnectionClosed` while the client is not connected (never connected, after `disconnect()`, or after the reconnect gave up) must opt out with `RealtimeConfig::with_auto_connect(false)` (or `config.auto_connect = false`).
+- realtime: `ChannelState::Leaving` is gone; drop it from `match` arms (it was never entered since 0.5.1).
+
+### Changed (breaking)
+
+- realtime: auto-connect is the default (realtime-js parity: `channel.subscribe()` connects the socket). `RealtimeConfig::new` and `RealtimeConfig::default` set `auto_connect = true`, so `subscribe()` on a client that is not connected registers the channel, opens the connection and joins once it is open; a failed connection attempt fails the subscribe with the connect error and registers nothing. `with_auto_connect(false)` restores the 0.5.x behaviour (`ConnectionClosed`, nothing registered).
+
 ### Removed
 
 - auth: `AuthClient::oauth_revoke_token` (deprecated in 0.5.3). Supabase Auth has no `/oauth/revoke` endpoint; use `oauth_revoke_grant`.
+- realtime: `ChannelState::Leaving` (deprecated in 0.5.2). Unsubscribing goes straight to `Closed`.
+
+### Changed
+
+- realtime: `RealtimeClient::connect()` called while another `connect()`, or a connection started by `subscribe()`, is being opened now waits for that connection and returns its outcome: `Ok(())` once it is open, the connect error if it fails, `ConnectionClosed` if `disconnect()` abandons it. It used to return `Ok(())` at once. `connect()` while connected, or while the client reconnects on its own (during a backoff or an attempt), is still an immediate `Ok(())` no-op.
 
 ## [0.5.3] - 2026-12-12
 

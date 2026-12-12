@@ -119,7 +119,7 @@ Only the white-box lib tests of internals (the `reader_fuzz` setup) may be porte
    `protocol_regressions` / `hardening` that involves timing, so each runs in microseconds.
 2. **Model-based property tests** (proptest): random sequences of commands, server frames (valid, stale
    and malformed), connection drops and clock advances. Check these invariants after every step:
-   - At most one in-flight join per channel; never a join for a Leaving / Closed / removed channel.
+   - At most one in-flight join per channel; never a join for a Closed / removed channel.
    - Every `phx_join` and `access_token` frame carries the latest token (`set_auth` > session > api key).
    - Nothing is sent while not Open, except the `OpenSocket` / `CloseSocket` outputs.
    - Every `OpId` completes exactly once (no lost or double completions); disconnect completes every pending op.
@@ -163,18 +163,19 @@ The rewrite keeps today's behaviour exactly, so the old suites prove equivalence
 changes come afterwards as normal changes. They use runtime options, never Cargo feature flags:
 Cargo features unify across the dependency graph and must be purely additive.
 
-1. **Auto-connect on subscribe (realtime-js parity).**
+1. **Auto-connect on subscribe (realtime-js parity).** **Done:** opt-in in 0.5.2, the default in 0.6.0.
    - Next minor release: an opt-in `RealtimeConfig::with_auto_connect(true)`. `subscribe()` while
      Disconnected registers the channel, starts a connect, and joins once connected (the spec's
      original §3 semantics).
-   - 0.6.0: make it the default.
+   - 0.6.0: make it the default. **Done in 0.6.0** (`RealtimeConfig::new` / `default` set
+     `auto_connect = true`; `with_auto_connect(false)` opts out).
 2. **Token precedence: no change.** Client-wide (`set_auth` / session) beats per-channel, as realtime-js
    `setAuth` does. Document on `RealtimeChannel::update_access_token` that a client-wide token
    overwrites it at the next sync.
 3. **`ChannelState::Leaving`.** It is never observable after the rewrite. Deprecate it in the next minor
-   release; remove it in 0.6.0.
+   release; remove it in 0.6.0. **Done:** deprecated in 0.5.2, removed in 0.6.0.
 4. **Redundant first token push.** The first heartbeat sync after a session slot is observed re-pushes the
    token that every channel already joined with (the old `synced_token` starts empty). Seed the synced
    token when joins go out. This changes observable frames, so update the hardening test that pins it.
 5. ~~Consider dropping data frames (broadcast/postgres_changes/system) whose join_ref belongs to a previous join.~~ **Decided 2026-12-12: no.** realtime-js delivers them (its `isMember` filters only lifecycle events), and dropping them could silently lose server events in flight across a rejoin. Items 1–4 shipped in 0.5.2.
-6. 0.6.0: when auto-connect becomes the default, let `connect()` called during an in-flight auto-connect wait for and return that connection's real outcome (today it returns Ok immediately, the usual connect-in-progress no-op).
+6. 0.6.0: when auto-connect becomes the default, let `connect()` called during an in-flight auto-connect wait for and return that connection's real outcome (today it returns Ok immediately, the usual connect-in-progress no-op). **Done in 0.6.0:** `ConnectKind::Auto { waiters }` holds those `Connect` ops; they complete Ok on `connected`, with the connect error on `connect_failed`, and with `ConnectionClosed` on `Disconnect`. The same holds for `connect()` during another caller's in-flight `connect()` (`ConnectKind::Initial { op, waiters }`). `connect()` during a reconnect backoff (or attempt) stays the Ok no-op: the client is already reconnecting on its own.
