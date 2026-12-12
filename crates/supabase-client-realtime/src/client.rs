@@ -385,6 +385,11 @@ impl RealtimeClient {
     /// not be pushed to is retried on the next heartbeat. Works while
     /// disconnected too (it is then only stored).
     ///
+    /// The client-wide token takes precedence over a per-channel token: it
+    /// overwrites the token set with
+    /// [`RealtimeChannel::update_access_token`] on every registered channel,
+    /// as realtime-js `setAuth` does.
+    ///
     /// Mirrors `supabase.realtime.setAuth(token)`.
     pub async fn set_auth(&self, token: &str) -> Result<(), RealtimeError> {
         *self

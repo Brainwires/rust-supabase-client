@@ -177,6 +177,17 @@ impl ChannelBuilder {
     /// is `Errored` until a retry succeeds. A join the server rejects is not
     /// retried: the callback gets `ChannelError`, the channel is forgotten
     /// and the error is returned.
+    ///
+    /// While the client is connecting or reconnecting, the join waits for
+    /// the connection. While it is not connected at all (before
+    /// [`connect`](crate::RealtimeClient::connect), after
+    /// [`disconnect`](crate::RealtimeClient::disconnect), or after the
+    /// reconnect gave up), `subscribe` fails with
+    /// [`RealtimeError::ConnectionClosed`] and registers nothing, unless the
+    /// client was configured with
+    /// [`RealtimeConfig::with_auto_connect(true)`](crate::types::RealtimeConfig::with_auto_connect):
+    /// then it starts the connection itself and joins once it is open (a
+    /// failed connection attempt fails the subscribe with the connect error).
     pub async fn subscribe<F>(self, status_callback: F) -> Result<RealtimeChannel, RealtimeError>
     where
         F: Fn(SubscriptionStatus, Option<RealtimeError>) + Send + Sync + 'static,
@@ -399,6 +410,7 @@ impl RealtimeChannel {
     ///
     /// If the connection is already gone the channel is still closed and
     /// removed, and `Ok(())` is returned.
+    #[allow(deprecated)] // `ChannelState::Leaving`
     pub async fn unsubscribe(&self) -> Result<(), RealtimeError> {
         let Ok(client) = self.inner.client.upgrade() else {
             // The client is gone: close the handle on its own, as before.
@@ -422,6 +434,17 @@ impl RealtimeChannel {
     }
 
     /// Update the access token for this channel (e.g., after token refresh).
+    ///
+    /// The channel must be `Joined`. The token is pushed to the server for
+    /// this channel only and used for its rejoins, as long as the client
+    /// manages no token of its own. A client-wide token takes precedence,
+    /// like realtime-js `setAuth`: once one is set with
+    /// [`RealtimeClient::set_auth`](crate::RealtimeClient::set_auth) or
+    /// followed with
+    /// [`RealtimeClient::with_session_token`](crate::RealtimeClient::with_session_token),
+    /// it overwrites this channel's token at the next sync (a `set_auth`
+    /// call, or the heartbeat after the client token changed) and at the
+    /// next rejoin.
     pub async fn update_access_token(&self, token: &str) -> Result<(), RealtimeError> {
         self.require_joined()?;
         let client = self.inner.client.upgrade()?;

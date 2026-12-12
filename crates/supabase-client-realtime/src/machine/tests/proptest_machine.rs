@@ -37,6 +37,9 @@
 //!   heartbeat ack with the wrong ref emit nothing and change nothing;
 //! - after a deadline fired, none is due any more.
 //!
+//! The configuration is random too, `auto_connect` included (a `Subscribe`
+//! while Disconnected or GaveUp then opens the socket itself).
+//!
 //! At the end a final `Disconnect` flushes what is still pending, then every
 //! operation completed exactly once and nothing is live. Last, the recorded
 //! input trace is replayed on a fresh machine: its output log (with
@@ -518,17 +521,21 @@ fn arb_config() -> impl Strategy<Value = RealtimeConfig> {
         prop::option::of(0u32..4),
         prop::collection::vec(1u64..10_000, 0..4),
         1u64..10_000,
+        any::<bool>(),
     )
-        .prop_map(|(heartbeat, max_attempts, intervals, fallback)| {
-            RealtimeConfig::new("http://localhost:54321", "anon-key")
-                .with_heartbeat_interval(ms(heartbeat))
-                .with_reconnect(
-                    ReconnectConfig::default()
-                        .with_intervals(intervals.into_iter().map(ms).collect())
-                        .with_fallback(ms(fallback))
-                        .with_max_attempts(max_attempts),
-                )
-        })
+        .prop_map(
+            |(heartbeat, max_attempts, intervals, fallback, auto_connect)| {
+                RealtimeConfig::new("http://localhost:54321", "anon-key")
+                    .with_heartbeat_interval(ms(heartbeat))
+                    .with_auto_connect(auto_connect)
+                    .with_reconnect(
+                        ReconnectConfig::default()
+                            .with_intervals(intervals.into_iter().map(ms).collect())
+                            .with_fallback(ms(fallback))
+                            .with_max_attempts(max_attempts),
+                    )
+            },
+        )
 }
 
 // ── Oracle ────────────────────────────────────────────────────────────────────

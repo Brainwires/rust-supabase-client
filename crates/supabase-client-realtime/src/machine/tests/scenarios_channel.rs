@@ -780,11 +780,9 @@ fn session_token_changed_during_join_is_pushed_right_after_joined() {
     h.connect_ok();
     let (room, jr) = h.join_ok("room");
     assert_eq!(jr.payload["access_token"], "s1");
-    // The first heartbeat sync records s1 (pushing it once, as the old
-    // client did).
+    // The join recorded s1 as synced: the first heartbeat pushes nothing.
     h.advance(secs(5));
     let hb = h.expect_heartbeat();
-    h.expect_access_token("realtime:room", jr.join_ref.as_deref().unwrap(), "s1");
     h.expect_nothing();
     h.ack_heartbeat(&hb);
 
@@ -911,8 +909,9 @@ fn set_auth_while_disconnected_is_used_on_reconnect() {
 }
 
 /// `session_token_changes_are_pushed_on_heartbeat` (hardening): joins use
-/// the slot's JWT; a refresh, then a sign-out (API key) are pushed on the
-/// following heartbeats; `set_auth` overrides the slot.
+/// the slot's JWT; the first heartbeat does not push it again (since
+/// 0.5.2); a refresh, then a sign-out (API key) are pushed on the following
+/// heartbeats; `set_auth` overrides the slot.
 #[test]
 fn session_token_changes_are_pushed_on_heartbeat() {
     let mut h = Harness::new(&Harness::default_config().with_heartbeat_interval(ms(100)));
@@ -922,11 +921,12 @@ fn session_token_changes_are_pushed_on_heartbeat() {
     assert_eq!(join.payload["access_token"], "session-1");
     let jr = join.join_ref.as_deref().unwrap();
 
-    // The first sync records the token (the old client pushed it once,
-    // the heartbeat task's `synced_token` starting empty).
+    // The join recorded the token as synced: the first heartbeat does not
+    // push the token the channel joined with (0.5.1 and the old client
+    // did, their `synced_token` starting empty).
+    assert_eq!(h.machine.synced_token(), Some("session-1"));
     h.advance(ms(100));
     let hb = h.expect_heartbeat();
-    h.expect_access_token("realtime:room", jr, "session-1");
     h.expect_nothing();
     h.ack_heartbeat(&hb);
     assert_eq!(h.machine.synced_token(), Some("session-1"));
@@ -2124,5 +2124,300 @@ fn snapshots_precede_the_outputs_that_depend_on_them() {
             "Complete(Ok)"
         ]
     );
+    h.assert_all_ops_completed_once();
+}
+
+// ── Auto-connect (0.5.2) ──────────────────────────────────────────────────────
+
+/// The default config with `auto_connect` on.
+fn auto() -> RealtimeConfig {
+    Harness::default_config().with_auto_connect(true)
+}
+
+/// New (0.5.2): with `auto_connect`, a `Subscribe` while Disconnected
+/// registers the channel and opens the socket (no caller op), then joins
+/// on `connected` and completes Subscribed; a second subscribe before the
+/// socket opens shares the same open.
+#[test]
+fn auto_connect_subscribe_while_disconnected_opens_and_joins() {
+    use crate::machine::conn::ConnectKind;
+
+    let mut h = Harness::new(&auto());
+    let op = h.subscribe("room");
+    h.expect_open_socket();
+    h.expect_nothing();
+    let room = h.channel_id("realtime:room").unwrap();
+    assert_eq!(h.channel_state(room), Some(ChannelState::Closed));
+    assert_eq!(
+        h.machine.conn(),
+        &ConnState::Connecting {
+            kind: ConnectKind::Auto
+        }
+    );
+    assert_eq!(
+        h.take_channel_snapshots().first().map(|d| format!("{d:?}")),
+        Some(format!(
+            "{:?}",
+            SnapshotDelta::ChannelRegistered {
+                channel: room,
+                topic: "realtime:room".to_string()
+            }
+        )),
+        "registered before the open"
+    );
+
+    // A second subscribe while the auto-connect is in flight: no second
+    // OpenSocket.
+    let op2 = h.subscribe("other");
+    h.expect_nothing();
+    let other = h.channel_id("realtime:other").unwrap();
+    // `Connect` meanwhile is the usual no-op of a connect in progress.
+    let on = h.connect();
+    h.expect_complete_ok(on);
+    h.expect_nothing();
+
+    h.connected();
+    h.expect_snapshot_connected(true);
+    let j1 = h.expect_join("realtime:room");
+    let j2 = h.expect_join("realtime:other");
+    h.expect_nothing();
+    h.reply_ok(&j1, json!({}));
+    h.expect_status(room, SubscriptionStatus::Subscribed);
+    assert_eq!(h.expect_subscribed(op), room);
+    h.reply_ok(&j2, json!({}));
+    h.expect_status(other, SubscriptionStatus::Subscribed);
+    assert_eq!(h.expect_subscribed(op2), other);
+    h.expect_nothing();
+    assert!(h.machine.is_open());
+
+    // Once open, a subscribe joins at once, as without auto-connect.
+    let (_, _) = h.join_ok("third");
+
+    // After a Disconnect the channels stay registered (Closed): the next
+    // auto-connecting subscribe opens the socket and rejoins them too.
+    let off = h.disconnect();
+    h.log.clear();
+    assert_eq!(h.completions_of(off), 1);
+    let op4 = h.subscribe("fourth");
+    h.expect_open_socket();
+    h.expect_nothing();
+    h.connected();
+    h.expect_snapshot_connected(true);
+    h.expect_join("realtime:room");
+    h.expect_join("realtime:other");
+    h.expect_join("realtime:third");
+    let j4 = h.expect_join("realtime:fourth");
+    h.expect_nothing();
+    let fourth = h.channel_id("realtime:fourth").unwrap();
+    h.reply_ok(&j4, json!({}));
+    h.expect_status(fourth, SubscriptionStatus::Subscribed);
+    assert_eq!(h.expect_subscribed(op4), fourth);
+    h.expect_nothing();
+    h.assert_all_ops_completed_once();
+}
+
+/// New (0.5.2): the auto-connect fails: every subscribe waiting on it
+/// completes with the connect error (the first ones with a copy) and is
+/// unregistered; nothing is retried. A later subscribe tries again.
+#[test]
+fn auto_connect_failure_fails_the_subscribes_with_the_connect_error() {
+    let mut h = Harness::new(&auto());
+    let a = h.subscribe("a");
+    h.expect_open_socket();
+    let b = h.subscribe("b");
+    h.expect_nothing();
+    h.connect_failed(RealtimeError::Internal("connection refused".to_string()));
+    for op in [a, b] {
+        match h.expect_complete_err(op) {
+            RealtimeError::Internal(msg) => assert_eq!(msg, "connection refused"),
+            other => panic!("expected the connect error, got {other:?}"),
+        }
+    }
+    h.expect_nothing();
+    assert!(h.topics().is_empty());
+    assert_eq!(h.machine.conn(), &ConnState::Disconnected);
+    assert_eq!(h.machine.poll_timeout(), None, "no retry");
+    h.advance(secs(3600));
+    h.expect_nothing();
+
+    // Disconnect during the auto-connect: the deferred subscribe fails with
+    // ConnectionClosed, as a deferred one always did.
+    let c = h.subscribe("c");
+    h.expect_open_socket();
+    let off = h.disconnect();
+    h.expect_close_socket();
+    assert!(matches!(
+        h.expect_complete_err(c),
+        RealtimeError::ConnectionClosed
+    ));
+    h.expect_complete_ok(off);
+    h.expect_nothing();
+    assert!(h.topics().is_empty());
+
+    // The next subscribe tries again and succeeds.
+    let d = h.subscribe("d");
+    h.expect_open_socket();
+    h.connected();
+    h.expect_snapshot_connected(true);
+    let join = h.expect_join("realtime:d");
+    h.reply_ok(&join, json!({}));
+    let id = h.channel_id("realtime:d").unwrap();
+    h.expect_status(id, SubscriptionStatus::Subscribed);
+    assert_eq!(h.expect_subscribed(d), id);
+    h.expect_nothing();
+    h.assert_all_ops_completed_once();
+}
+
+/// New (0.5.2): with `auto_connect`, a subscribe after the reconnect gave
+/// up starts a connection like `connect()` would: the errored channels are
+/// rejoined with the new one.
+#[test]
+fn auto_connect_subscribe_after_give_up_reconnects_and_rejoins() {
+    let mut h = Harness::new(&flat_backoff(ms(50), Some(1)).with_auto_connect(true));
+    h.connect_ok();
+    let (room, _) = h.join_ok("room");
+    h.drop_connection(LostReason::Eof);
+    h.log.clear();
+    h.advance(ms(50));
+    h.expect_open_socket();
+    h.connect_refused();
+    h.expect_status_error(room, SubscriptionStatus::ChannelError, "Connection closed");
+    h.expect_nothing();
+    assert_eq!(h.machine.conn(), &ConnState::GaveUp);
+
+    let op = h.subscribe("late");
+    h.expect_open_socket();
+    h.expect_nothing();
+    h.connected();
+    h.expect_snapshot_connected(true);
+    let rejoin = h.expect_join("realtime:room");
+    let join = h.expect_join("realtime:late");
+    h.expect_nothing();
+    h.reply_ok(&rejoin, json!({}));
+    h.expect_status(room, SubscriptionStatus::Subscribed);
+    h.reply_ok(&join, json!({}));
+    let late = h.channel_id("realtime:late").unwrap();
+    h.expect_status(late, SubscriptionStatus::Subscribed);
+    assert_eq!(h.expect_subscribed(op), late);
+    h.expect_nothing();
+
+    // A failed auto-connect from GaveUp leaves Disconnected, and the
+    // errored channel registered (as a failed `connect()` would).
+    let mut h = Harness::new(&flat_backoff(ms(50), Some(1)).with_auto_connect(true));
+    h.connect_ok();
+    let (room, _) = h.join_ok("room");
+    h.drop_connection(LostReason::Eof);
+    h.advance(ms(50));
+    h.connect_refused();
+    h.log.clear();
+    let op = h.subscribe("late");
+    h.expect_open_socket();
+    h.connect_refused();
+    assert!(matches!(
+        h.expect_complete_err(op),
+        RealtimeError::Internal(_)
+    ));
+    h.expect_nothing();
+    assert_eq!(h.machine.conn(), &ConnState::Disconnected);
+    assert_eq!(h.topics(), vec!["realtime:room"]);
+    assert_eq!(h.channel_state(room), Some(ChannelState::Errored));
+    h.assert_all_ops_completed_once();
+}
+
+/// Without `auto_connect` (the default) a subscribe while Disconnected or
+/// GaveUp is refused at once and registers nothing (unchanged in 0.5.2).
+#[test]
+fn without_auto_connect_subscribe_while_disconnected_is_refused() {
+    let mut h = Harness::with_defaults();
+    assert!(!Harness::default_config().auto_connect);
+    let op = h.subscribe("room");
+    assert!(matches!(
+        h.expect_complete_err(op),
+        RealtimeError::ConnectionClosed
+    ));
+    h.expect_nothing();
+    assert!(h.topics().is_empty());
+    assert_eq!(h.machine.conn(), &ConnState::Disconnected);
+    h.assert_all_ops_completed_once();
+}
+
+// ── Synced token seeding (0.5.2) ──────────────────────────────────────────────
+
+/// New (0.5.2): a join seeds the synced token only when every `Joined`
+/// channel already holds the managed token it carried; a channel that
+/// joined with another token still gets the heartbeat push.
+#[test]
+fn join_seeds_the_synced_token_only_when_every_joined_channel_holds_it() {
+    let mut h = Harness::new(&Harness::default_config().with_heartbeat_interval(secs(5)));
+    h.connect_ok();
+    // Joined before any session slot: with the API key.
+    let (a, ja) = h.join_ok("a");
+    assert_eq!(ja.payload["access_token"], "anon-key");
+    h.observe_token(Some("s1"));
+    let (_, jb) = h.join_ok("b");
+    assert_eq!(jb.payload["access_token"], "s1");
+    assert_eq!(h.machine.synced_token(), None, "a holds another token");
+
+    // The heartbeat pushes s1 to both (b's push is the old redundancy,
+    // kept because a needed it).
+    h.advance(secs(5));
+    let hb = h.expect_heartbeat();
+    h.expect_access_token("realtime:a", ja.join_ref.as_deref().unwrap(), "s1");
+    h.expect_access_token("realtime:b", jb.join_ref.as_deref().unwrap(), "s1");
+    h.expect_nothing();
+    h.ack_heartbeat(&hb);
+    assert_eq!(h.machine.synced_token(), Some("s1"));
+    assert_eq!(h.machine.channel(a).unwrap().token.as_deref(), Some("s1"));
+
+    // Refresh observed, then a new join with it while a still holds s1:
+    // no seed, the heartbeat pushes s2 to everyone joined.
+    h.observe_token(Some("s2"));
+    let (_, jc) = h.join_ok("c");
+    assert_eq!(jc.payload["access_token"], "s2");
+    assert_eq!(h.machine.synced_token(), Some("s1"));
+    h.advance(secs(5));
+    let hb = h.expect_heartbeat();
+    h.expect_access_token("realtime:a", ja.join_ref.as_deref().unwrap(), "s2");
+    h.expect_access_token("realtime:b", jb.join_ref.as_deref().unwrap(), "s2");
+    h.expect_access_token("realtime:c", jc.join_ref.as_deref().unwrap(), "s2");
+    h.expect_nothing();
+    h.ack_heartbeat(&hb);
+
+    // Unchanged afterwards: no push.
+    h.advance(secs(5));
+    h.expect_heartbeat();
+    h.expect_nothing();
+    h.assert_all_ops_completed_once();
+}
+
+/// New (0.5.2): after a reconnect the rejoins carry the current managed
+/// token and seed it, so the next heartbeat pushes nothing.
+#[test]
+fn rejoins_seed_the_synced_token() {
+    let mut h = Harness::new(&Harness::default_config().with_heartbeat_interval(secs(5)));
+    h.observe_token(Some("s1"));
+    h.connect_ok();
+    let (a, _) = h.join_ok("a");
+    let (b, _) = h.join_ok("b");
+    h.drop_connection(LostReason::Eof);
+    h.log.clear();
+    h.observe_token(Some("s2"));
+    h.advance(secs(1));
+    h.expect_open_socket();
+    h.connected();
+    h.expect_snapshot_connected(true);
+    let ra = h.expect_join("realtime:a");
+    let rb = h.expect_join("realtime:b");
+    h.expect_nothing();
+    assert_eq!(rb.payload["access_token"], "s2");
+    assert_eq!(h.machine.synced_token(), Some("s2"));
+    h.reply_ok(&ra, json!({}));
+    h.expect_status(a, SubscriptionStatus::Subscribed);
+    h.reply_ok(&rb, json!({}));
+    h.expect_status(b, SubscriptionStatus::Subscribed);
+    h.expect_nothing();
+    h.advance(secs(5));
+    h.expect_heartbeat();
+    h.expect_nothing();
     h.assert_all_ops_completed_once();
 }

@@ -41,6 +41,11 @@ pub(crate) enum ConnectKind {
         /// The caller's pending result.
         op: OpId,
     },
+    /// An initial connect started by a `Subscribe` while Disconnected or
+    /// GaveUp with `auto_connect` on: no caller waits for it; a failure
+    /// fails the deferred subscribes with the connect error and does not
+    /// retry (like `Initial`).
+    Auto,
     /// Reconnect attempt number `attempt` (zero-based) after a lost
     /// connection; a failure schedules the next backoff.
     Reconnect {
@@ -105,6 +110,8 @@ impl Machine {
                 };
                 self.emit(Output::OpenSocket);
             }
+            // Also while an auto-connect is in flight: the caller does not
+            // wait for it, as with any connect in progress.
             ConnState::Connecting { .. } | ConnState::Open { .. } | ConnState::Backoff { .. } => {
                 debug!(state = ?self.conn, "Already connected; connect is a no-op");
                 self.complete(op, Ok(OpOk::Unit));
@@ -147,6 +154,20 @@ impl Machine {
         self.complete(op, Ok(OpOk::Unit));
     }
 
+    /// Start an initial connect on behalf of a `Subscribe` (`auto_connect`),
+    /// as `Connect` would from Disconnected or GaveUp, without a caller op.
+    pub(super) fn start_auto_connect(&mut self) {
+        debug_assert!(matches!(
+            self.conn,
+            ConnState::Disconnected | ConnState::GaveUp
+        ));
+        debug!("Connecting for a subscribe (auto-connect)");
+        self.conn = ConnState::Connecting {
+            kind: ConnectKind::Auto,
+        };
+        self.emit(Output::OpenSocket);
+    }
+
     // ── Socket outcomes ───────────────────────────────────────────────────
 
     /// The socket opened: enter Open, arm the heartbeat, complete the
@@ -166,7 +187,9 @@ impl Machine {
                     },
                 };
                 match kind {
-                    ConnectKind::Initial { .. } => debug!("Connected to Supabase Realtime"),
+                    ConnectKind::Initial { .. } | ConnectKind::Auto => {
+                        debug!("Connected to Supabase Realtime")
+                    }
                     ConnectKind::Reconnect { attempt } => {
                         info!(attempt = attempt + 1, "Reconnected successfully")
                     }
@@ -198,7 +221,16 @@ impl Machine {
                 debug!(error = %err, "Connect failed");
                 self.conn = ConnState::Disconnected;
                 self.complete(op, Err(err));
-                self.fail_deferred_subscribes();
+                self.fail_deferred_subscribes(None);
+            }
+            ConnState::Connecting {
+                kind: ConnectKind::Auto,
+            } => {
+                // Nobody else waits for this connect: the subscribes that
+                // started it get its error.
+                debug!(error = %err, "Auto-connect failed");
+                self.conn = ConnState::Disconnected;
+                self.fail_deferred_subscribes(Some(err));
             }
             ConnState::Connecting {
                 kind: ConnectKind::Reconnect { attempt },

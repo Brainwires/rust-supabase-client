@@ -1517,7 +1517,8 @@ async fn set_auth_while_disconnected_is_used_on_reconnect() {
     client.disconnect().await.unwrap();
 }
 
-/// A followed session slot: joins use its JWT; a refresh, then a sign-out
+/// A followed session slot: joins use its JWT, which the following
+/// heartbeats do not push again (since 0.5.2); a refresh, then a sign-out
 /// (API key) are pushed on the following heartbeats.
 #[tokio::test(flavor = "multi_thread")]
 async fn session_token_changes_are_pushed_on_heartbeat() {
@@ -1532,6 +1533,14 @@ async fn session_token_changes_are_pushed_on_heartbeat() {
     let mut ws = connect(&client, &l).await;
     let (_ch, _, join) = subscribe_ok(&mut ws, client.channel("room"), json!({})).await;
     assert_eq!(join["payload"]["access_token"], "session-1");
+
+    // Several heartbeats with the token unchanged: no `access_token` push
+    // (0.5.1 pushed the join's token once, on the first heartbeat).
+    let frames = frames_within(&mut ws, Duration::from_millis(350)).await;
+    assert!(
+        frames.iter().all(|f| f["event"] != "access_token"),
+        "unchanged token pushed: {frames:?}"
+    );
 
     async fn next_token(ws: &mut Ws, want: &str) -> Value {
         loop {
@@ -2522,6 +2531,7 @@ async fn http_send_on_public_channel() {
 
 /// Display / Debug of the public types and errors (user-facing strings).
 #[test]
+#[allow(deprecated)] // `ChannelState::Leaving`
 fn display_and_debug_strings() {
     let states = [
         (ChannelState::Closed, "closed"),
@@ -2609,4 +2619,62 @@ fn display_and_debug_strings() {
     for (e, want) in errs {
         assert_eq!(e.to_string(), want);
     }
+}
+
+// ── Auto-connect (0.5.2) ──────────────────────────────────────────────────────
+
+/// `with_auto_connect(true)`: `subscribe()` on a client that was never
+/// connected opens the socket itself and joins once it is open, like
+/// realtime-js `channel.subscribe()`. Without it (the default) the same call
+/// fails with `ConnectionClosed` and registers nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_connect_subscribe_connects_and_joins() {
+    let (_l, client) = setup().await;
+    let Err(err) = client.channel("room").subscribe(|_, _| {}).await else {
+        panic!("subscribed while not connected");
+    };
+    assert!(matches!(err, RealtimeError::ConnectionClosed), "{err:?}");
+    assert!(client.channels().is_empty());
+
+    let (l, client) = setup_cfg(|cfg| cfg.auto_connect = true).await;
+    assert!(!client.is_connected());
+    let (statuses, cb) = recorder();
+    let sub = tokio::spawn(client.channel("room").subscribe(cb));
+    let mut ws = accept(&l).await;
+    let join = next_event(&mut ws, "phx_join").await;
+    assert_eq!(join["topic"], "realtime:room");
+    assert_eq!(join["payload"]["access_token"], "anon-key");
+    reply(&mut ws, &join, json!({})).await;
+    let ch = sub.await.unwrap().unwrap();
+    assert!(client.is_connected());
+    assert_eq!(ch.state().await, ChannelState::Joined);
+    assert_eq!(status_list(&statuses), vec![SubscriptionStatus::Subscribed]);
+
+    // Later subscribes on the open connection join at once.
+    let (_c2, _, join2) = subscribe_ok(&mut ws, client.channel("other"), json!({})).await;
+    assert_eq!(join2["topic"], "realtime:other");
+    client.disconnect().await.unwrap();
+}
+
+/// `with_auto_connect(true)` and a server that is not there: the subscribe
+/// fails with the connect error (not `ConnectionClosed`) and the channel is
+/// not registered.
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_connect_failure_returns_the_connect_error() {
+    let port = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let mut cfg = config_for(port);
+    cfg.auto_connect = true;
+    let client = RealtimeClient::with_config(cfg).unwrap();
+    let Err(err) = tokio::time::timeout(WAIT, client.channel("room").subscribe(|_, _| {}))
+        .await
+        .expect("subscribe returns within the wait bound")
+    else {
+        panic!("subscribed with nothing listening on the port");
+    };
+    assert!(matches!(err, RealtimeError::WebSocket(_)), "{err:?}");
+    assert!(client.channels().is_empty());
+    assert!(!client.is_connected());
 }
