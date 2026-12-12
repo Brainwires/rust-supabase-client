@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-12
+
 ### Changed
 
 - realtime: the client now runs on a Sans-IO protocol state machine driven by one background task per client (no more per-connection tasks, locks and generation counters). The public API is unchanged, and protocol behaviour is identical: the existing protocol, hardening, live and wasm suites pass unmodified. The one observable difference: fire-and-forget calls (`set_auth`, `track`, `untrack`, `update_access_token`, `unsubscribe`, `send_broadcast` without ack) complete once the frame is queued, so a failed write no longer surfaces as an error from that call but as a reconnect (as in realtime-js).
@@ -18,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - realtime (wasm): `disconnect()` during an in-flight `connect()` now tears down the half-open WebSocket and its event handlers, instead of leaving the socket open and its handlers pointing at freed closures.
+
+### Tests and CI
+
+- realtime: the protocol state machine is tested deterministically on a virtual clock (95 scenario tests, also run on wasm32 in Node) and by model-based property tests over random interleavings of commands, server frames, connection events and clock jumps, checking the protocol invariants after every step plus a determinism replay; CI runs them at 20,000 cases, and cargo-mutants covers the machine nightly.
+- Design notes: `docs/design/realtime-sans-io-plan.md` and `realtime-sans-io-types.md`.
 
 ## [0.5.0] - 2026-12-12
 
