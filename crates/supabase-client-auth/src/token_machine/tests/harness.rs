@@ -24,6 +24,10 @@
 //! consistency, spent history bounds, grant-only state, init waiters, the
 //! auto-refresh deadline).
 
+// Some helpers (`store_spending`, `persist_all_ok`, `clear_log`, ...) are
+// for scenarios the grant phases add.
+#![allow(dead_code)]
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 

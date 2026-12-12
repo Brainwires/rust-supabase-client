@@ -141,6 +141,9 @@ enum Step {
     LateTimeout(u64),
     /// Move the clock without firing anything.
     Skew(u64),
+    /// The wall clock jumps back `ms` (NTP / sleep-wake correction) with
+    /// no input in between: the next input rebases the deadlines.
+    SkewBack(u64),
     /// Answer whatever is outstanding (refresh ok, load empty, persist ok),
     /// so runs get past the first in-flight request.
     Progress,
@@ -223,6 +226,7 @@ fn arb_step() -> impl Strategy<Value = Step> {
         2 => (0u64..5_000).prop_map(Step::Advance),
         1 => (0u64..5_000).prop_map(Step::LateTimeout),
         1 => (0u64..5_000).prop_map(Step::Skew),
+        1 => (0u64..5_000_000).prop_map(Step::SkewBack),
         3 => Just(Step::Progress),
     ]
 }
@@ -494,9 +498,14 @@ impl Run {
         Ok(op)
     }
 
-    /// An input that must be silent: no output, no state change.
+    /// An input that must be silent: no output, no state change, except
+    /// that an input with an earlier `now` than the last one (a backward
+    /// clock jump) moves the armed deadline back by the same amount.
     fn silent(&mut self, rec: Rec, what: &str) -> Result<(), TestCaseError> {
-        let before = snapshot(&self.h);
+        let mut before = snapshot(&self.h);
+        let last_now = self.trace.last().map_or(Duration::ZERO, |(now, _)| *now);
+        let back = last_now.saturating_sub(self.h.now);
+        before.deadline = before.deadline.map(|at| at.saturating_sub(back));
         let outputs = self.h.log.len();
         self.feed(rec)?;
         prop_assert_eq!(self.h.log.len(), outputs, "{} produced outputs", what);
@@ -693,6 +702,9 @@ impl Run {
             }
             Step::Skew(by) => {
                 self.h.now += ms(by);
+            }
+            Step::SkewBack(by) => {
+                self.h.now = self.h.now.saturating_sub(ms(by));
             }
             Step::Progress => {
                 if let Some((attempt, token)) = self.h.in_flight.clone() {

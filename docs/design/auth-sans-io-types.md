@@ -129,3 +129,11 @@ src/token_driver/  (phase 2)
 - **Bug fix scheduled for phase 2 (deliberate behaviour change).** A `Clear` while the first storage load is in
   flight must win, so the loaded session is discarded, as a `Store` during the load already does. Today the
   loaded session is installed after the clear and resurrects it.
+- **Phase 2 decisions.** (a) A `Clear { SignedOut { access_token } }` during the load (nothing stored, so
+  nothing cleared) is remembered with its token; if the load then brings *that* token's session it is
+  discarded and removed from storage (no event: nobody was told about it), while another token's session
+  is installed as usual. `Clear { Explicit }` discards whatever the load brings. (b) Every input records
+  `now`; an input with an earlier `now` (NTP / sleep-wake correction) moves every armed deadline back by
+  the same delta, so the remaining wait is kept and auto-refresh keeps ticking as the old monotonic sleep
+  did. Forward jumps need nothing (a past deadline fires on the next input, like a late tick). Expiry
+  decisions still use the raw wall clock. The driver sleeps `min(deadline − now, 3600 s)`.

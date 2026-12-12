@@ -1250,11 +1250,9 @@ impl AuthSubscription {
             let client = crate::AuthClient {
                 inner: weak.upgrade()?,
             };
-            let session = match client.get_session().await {
-                Ok(session) => session,
-                // Refresh failed (network, ...): report what is stored.
-                Err(_) => client.stored_session().await,
-            };
+            // `get_session()`, falling back to the stored session if the
+            // refresh fails (network, ...).
+            let session = client.initial_session().await;
             return Some(AuthStateChange {
                 event: AuthChangeEvent::InitialSession,
                 session,

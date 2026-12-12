@@ -60,11 +60,6 @@ pub(crate) struct AutoRefresh {
 }
 
 impl AutoRefresh {
-    /// The user's configuration, if auto-refresh is on.
-    pub(crate) fn config(&self) -> Option<&AutoRefreshConfig> {
-        self.config.as_ref()
-    }
-
     /// The configured margin, if any.
     pub(crate) fn margin(&self) -> Option<Duration> {
         self.config.as_ref().map(|c| c.refresh_margin)
@@ -76,16 +71,19 @@ impl AutoRefresh {
     }
 
     /// The running loop.
+    #[cfg(test)]
     pub(crate) fn task(&self) -> Option<&Task> {
         self.task.as_ref()
     }
 
     /// The running loop's generation.
+    #[cfg(test)]
     pub(crate) fn generation(&self) -> Option<u64> {
         self.task.as_ref().map(|t| t.generation)
     }
 
     /// The running loop's generation, if it is refreshing.
+    #[cfg(test)]
     pub(crate) fn refreshing_generation(&self) -> Option<u64> {
         self.task
             .as_ref()
@@ -135,6 +133,16 @@ impl AutoRefresh {
     /// of its generation and is ignored).
     fn cancel(&mut self) {
         self.task = None;
+    }
+
+    /// The wall clock jumped back by `back`: move the sleeping deadline back
+    /// with it, so the tick still fires after the remaining interval.
+    pub(crate) fn rebase(&mut self, back: Duration) {
+        if let Some(task) = self.task.as_mut() {
+            if let Phase::Sleeping { until } = &mut task.phase {
+                *until = until.saturating_sub(back);
+            }
+        }
     }
 
     #[cfg(test)]

@@ -86,24 +86,6 @@ pub(crate) enum Waiter {
     },
 }
 
-impl Waiter {
-    /// Who is waiting.
-    pub(crate) fn path(&self) -> Path {
-        match self {
-            Waiter::Stored { path, .. } => *path,
-            Waiter::With { op, .. } => Path::RefreshWith(*op),
-        }
-    }
-
-    /// The token the waiter holds (`used`, or the `refresh_session` token).
-    pub(crate) fn token(&self) -> &str {
-        match self {
-            Waiter::Stored { used, .. } => used,
-            Waiter::With { token, .. } => token,
-        }
-    }
-}
-
 impl fmt::Debug for Waiter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -184,7 +166,9 @@ pub(crate) enum Stage {
     Requesting {
         /// Its attempt.
         attempt: AttemptId,
-        /// The token it spends (the holder's).
+        /// The token it spends (the holder's); `check_invariants` compares
+        /// it with the holder's.
+        #[cfg_attr(not(test), allow(dead_code))]
         token: String,
     },
     /// Grants: the refresh produced `set`, whose `Persist` is out.

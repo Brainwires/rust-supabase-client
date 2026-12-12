@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 01f784c7a8612e61835e52546c18695b9543d840c12692ccc8d9c6755ef8c7c4 # shrinks to config = MachineConfig { kind: OAuthGrant, refresh_margin: 1s }, steps = [StartAuto { interval_ms: 1, margin_s: 0, max_retries: 0 }, SkewBack(1), RefreshDone(Ok(Expired))]

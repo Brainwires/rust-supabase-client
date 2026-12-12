@@ -59,8 +59,12 @@ pub mod types;
 
 #[cfg(test)]
 pub(crate) mod test_support;
+/// The driver that runs the token machine for an [`AuthClient`]: one task
+/// per client doing the I/O the machine asks for (phase 2 of
+/// `docs/design/auth-sans-io-plan.md`).
+mod token_driver;
 /// Sans-IO token state machine behind the session subsystem (phase 1 of
-/// `docs/design/auth-sans-io-plan.md`; not wired into `AuthClient` yet).
+/// `docs/design/auth-sans-io-plan.md`).
 mod token_machine;
 
 // Re-exports for convenient access

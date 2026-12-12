@@ -1337,3 +1337,247 @@ fn a_late_tick_fires_once_and_re_arms_from_now() {
         "not due: nothing fired"
     );
 }
+
+// ─── Clear during the storage load (plan §10, fixed in phase 2) ───────────────
+
+/// `clear_session()` while the first storage load is out wins: the loaded
+/// session is discarded (the clear already removed it from storage), and
+/// the callers waiting on the load see no session.
+#[test]
+fn clear_during_the_first_load_wins() {
+    let mut h = Harness::sessions();
+    h.storage = Some(
+        session("OLD", "OLD-RT", Some(FAR_FUTURE))
+            .stored_json()
+            .unwrap(),
+    );
+    let get = h.get_session();
+    h.expect_load();
+    let clear = h.clear();
+    h.expect_signed_out();
+    assert!(h.expect_cleared(clear));
+    h.expect_nothing();
+    assert_eq!(h.storage, None, "the clear removed the stored session");
+
+    // The load (read before the removal) still returns the old session.
+    h.loaded(Ok(Some(
+        session("OLD", "OLD-RT", Some(FAR_FUTURE))
+            .stored_json()
+            .unwrap(),
+    )));
+    assert!(
+        h.expect_current(get).is_none(),
+        "the cleared session was resurrected by the load"
+    );
+    h.expect_nothing();
+    assert!(h.m.is_initialized());
+    assert_eq!(h.stored_access(), None);
+    assert_eq!(h.sink, Some(None), "the token slot stays cleared");
+    let get = h.get_session();
+    assert!(h.expect_current(get).is_none());
+    h.expect_nothing();
+    assert!(h.refreshes.is_empty());
+    h.assert_all_ops_completed_once();
+}
+
+/// A session stored and then cleared while the load is out: the clear is
+/// the last word, as it would be without a load.
+#[test]
+fn store_then_clear_during_the_load_leaves_nothing() {
+    let mut h = Harness::sessions();
+    h.storage = Some(
+        session("OLD", "OLD-RT", Some(FAR_FUTURE))
+            .stored_json()
+            .unwrap(),
+    );
+    let get = h.get_session();
+    h.expect_load();
+    h.sign_in_ok(session("NEW", "NEW-RT", Some(FAR_FUTURE)));
+    let clear = h.clear();
+    h.expect_signed_out();
+    assert!(h.expect_cleared(clear));
+    h.loaded(Ok(Some(
+        session("OLD", "OLD-RT", Some(FAR_FUTURE))
+            .stored_json()
+            .unwrap(),
+    )));
+    assert!(h.expect_current(get).is_none());
+    h.expect_nothing();
+    assert!(h.m.is_initialized());
+    h.assert_all_ops_completed_once();
+}
+
+/// `sign_out(token)` while the load is out finds nothing to clear; if the
+/// load then brings that token's session, it is discarded and removed from
+/// storage (no event: nobody was told about it).
+#[test]
+fn sign_out_of_the_loaded_token_during_the_load_discards_it() {
+    let mut h = Harness::sessions();
+    h.storage = Some(
+        session("OLD", "OLD-RT", Some(FAR_FUTURE))
+            .stored_json()
+            .unwrap(),
+    );
+    let get = h.get_session();
+    h.expect_load();
+    let out = h.sign_out("OLD");
+    assert!(!h.expect_cleared(out), "nothing was stored yet");
+    h.expect_nothing();
+    h.loaded_from_storage();
+    h.expect_persist_none();
+    assert!(h.expect_current(get).is_none());
+    h.expect_nothing();
+    assert!(h.m.is_initialized());
+    assert_eq!(h.storage, None);
+    assert_eq!(h.sink, None, "the token slot was never written");
+    assert!(h.events.is_empty());
+    h.assert_all_ops_completed_once();
+}
+
+/// `sign_out(other)` while the load is out does not touch the loaded
+/// session of another token.
+#[test]
+fn sign_out_of_another_token_during_the_load_keeps_the_loaded_session() {
+    let mut h = Harness::sessions();
+    h.storage = Some(
+        session("OLD", "OLD-RT", Some(FAR_FUTURE))
+            .stored_json()
+            .unwrap(),
+    );
+    let get = h.get_session();
+    h.expect_load();
+    let out = h.sign_out("OTHER");
+    assert!(!h.expect_cleared(out));
+    h.loaded_from_storage();
+    h.expect_sync(Some("OLD"));
+    h.expect_current_access(get, "OLD");
+    h.expect_nothing();
+    assert!(h.storage.is_some());
+    h.assert_all_ops_completed_once();
+}
+
+/// The clears recorded during a load that fails are forgotten with it: the
+/// retry (by the next caller) loads normally.
+#[test]
+fn clears_during_a_failed_load_do_not_outlive_it() {
+    let mut h = Harness::sessions();
+    h.storage = Some(
+        session("OLD", "OLD-RT", Some(FAR_FUTURE))
+            .stored_json()
+            .unwrap(),
+    );
+    let get = h.get_session();
+    h.expect_load();
+    let out = h.sign_out("OLD");
+    assert!(!h.expect_cleared(out));
+    h.loaded(Err(AuthError::Storage("flaky".to_string())));
+    assert!(h.expect_current(get).is_none());
+    h.expect_nothing();
+    assert!(!h.m.is_initialized());
+
+    let get = h.get_session();
+    h.expect_load();
+    h.loaded_from_storage();
+    h.expect_sync(Some("OLD"));
+    h.expect_current_access(get, "OLD");
+    h.expect_nothing();
+    h.assert_all_ops_completed_once();
+}
+
+// ─── Wall-clock jumps (phase 2: deadlines are rebased on a backward jump) ────
+
+/// The clock jumps back an hour (NTP / sleep-wake) ten seconds into a 30 s
+/// tick: the next input moves the deadline back with it, so the tick still
+/// fires 20 s later and refreshes the due session, instead of waiting an
+/// hour while the server sees the token expire.
+#[test]
+fn a_backward_clock_jump_keeps_the_remaining_tick_interval() {
+    let mut h = Harness::sessions();
+    h.sign_in_ok(session("AT1", "RT1", Some(0)));
+    let start = h.start_auto(auto_config(secs(30), secs(90), 3));
+    h.expect_unit(start);
+    let armed = h.m.poll_timeout().unwrap();
+    assert_eq!(armed, h.now + secs(30));
+    // The machine learns the time only from its inputs: a (not due) input
+    // 10 s in marks where the interval stands.
+    h.jump_and_timeout(secs(10));
+    h.expect_nothing();
+
+    h.now -= secs(3600);
+    // Any input rebases; a driver's early wake-up is a natural one.
+    h.jump_and_timeout(Duration::ZERO);
+    h.expect_nothing();
+    assert_eq!(
+        h.m.poll_timeout(),
+        Some(h.now + secs(20)),
+        "the deadline kept its remaining 20 s"
+    );
+    h.tick();
+    h.expect_refresh("RT1");
+    h.refresh_ok(session("AT2", "RT2", Some(FAR_FUTURE)));
+    h.expect_commit(AuthChangeEvent::TokenRefreshed, "AT2");
+    h.expect_nothing();
+    assert_eq!(h.m.poll_timeout(), Some(h.now + secs(30)));
+    // Expiry still reads the raw clock: the refreshed session is fresh.
+    h.tick();
+    h.expect_nothing();
+    assert!(h.refreshes.len() == 1);
+}
+
+/// A backward jump while the loop is backing off after transient failures
+/// keeps both the remaining interval and the backoff counters.
+#[test]
+fn a_backward_clock_jump_during_backoff_keeps_the_schedule() {
+    let mut h = Harness::sessions();
+    h.sign_in_ok(session("AT1", "RT1", Some(0)));
+    let start = h.start_auto(auto_config(ms(20), secs(60), 2));
+    h.expect_unit(start);
+    for _ in 0..2 {
+        h.tick();
+        h.expect_refresh("RT1");
+        h.refresh_transient();
+        h.expect_nothing();
+    }
+    assert_eq!(h.refreshes.len(), 2, "two failures: now in back-off");
+    h.jump_and_timeout(ms(5));
+    h.expect_nothing();
+
+    h.now -= secs(3600);
+    h.jump_and_timeout(Duration::ZERO);
+    h.expect_nothing();
+    assert_eq!(h.m.poll_timeout(), Some(h.now + ms(15)));
+    // Back-off: this tick is skipped, the next one retries.
+    h.tick();
+    h.expect_nothing();
+    assert_eq!(h.refreshes.len(), 2);
+    h.tick();
+    h.expect_refresh("RT1");
+    h.refresh_ok(session("AT2", "RT2", Some(FAR_FUTURE)));
+    h.expect_commit(AuthChangeEvent::TokenRefreshed, "AT2");
+    h.expect_nothing();
+    assert_eq!(h.refreshes.len(), 3);
+    assert_eq!(h.stored_access().as_deref(), Some("AT2"));
+}
+
+/// A forward jump (the driver was asleep) fires the due tick once and
+/// re-arms from the new `now`; the refresh it starts is the normal one.
+#[test]
+fn a_forward_clock_jump_fires_the_due_tick_once() {
+    let mut h = Harness::sessions();
+    h.sign_in_ok(session("AT1", "RT1", Some(FAR_FUTURE)));
+    let start = h.start_auto(auto_config(secs(30), secs(90), 3));
+    h.expect_unit(start);
+    // The session is due by the time the clock has jumped.
+    h.now = Duration::from_secs(FAR_FUTURE as u64 - 60);
+    h.step(|m, now| m.handle_timeout(now));
+    h.expect_refresh("RT1");
+    h.expect_nothing();
+    assert_eq!(h.m.poll_timeout(), None, "refreshing, not sleeping");
+    h.refresh_ok(session("AT2", "RT2", Some(FAR_FUTURE + 100_000)));
+    h.expect_commit(AuthChangeEvent::TokenRefreshed, "AT2");
+    h.expect_nothing();
+    assert_eq!(h.m.poll_timeout(), Some(h.now + secs(30)));
+    h.jump_and_timeout(Duration::ZERO);
+    h.expect_nothing();
+    assert_eq!(h.refreshes.len(), 1, "the late tick fired once");
+}

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- auth: the session subsystem of `AuthClient` (stored session, single-flight refresh, spent refresh tokens, lazy storage load, auto-refresh loop) now runs on a Sans-IO token state machine driven by one background task per client, replacing the session `RwLock`, the refresh lock, the spent-token mutex, the auto-refresh task state and the lazy-init cell. The public API is unchanged and session behaviour is identical: the existing hardening, live and wasm suites pass unmodified.
+
+### Fixed
+
+- auth: `clear_session()` (or a `sign_out()` of the stored token) called while the session was still being loaded from the `SessionStore` no longer loses to the load: the loaded session is discarded instead of being installed after the clear and resurrecting the signed-out user.
+
 ## [0.5.2] - 2026-12-12
 
 ### Added

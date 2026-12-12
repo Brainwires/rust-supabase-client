@@ -50,6 +50,29 @@ impl fmt::Debug for Held {
     }
 }
 
+/// The `Clear`s issued while a storage load was in flight. The load's
+/// result is decided against them when it arrives: an explicit clear
+/// discards whatever was loaded (the clear already removed it from storage),
+/// and a sign-out discards the loaded tokens if they are the signed-out
+/// token's (and removes them from storage, which the sign-out found nothing
+/// to remove). Before this (0.5.2 and earlier) the loaded session was
+/// installed after the clear and resurrected it.
+#[derive(Debug, Default)]
+pub(crate) struct LoadClears {
+    /// `Clear { Explicit }` happened.
+    pub explicit: bool,
+    /// The access tokens of the `Clear { SignedOut }`s that found nothing
+    /// stored.
+    pub signed_out: Vec<String>,
+}
+
+impl LoadClears {
+    /// Whether the loaded `set` must be discarded.
+    fn discards(&self, set: &TokenSet) -> bool {
+        self.explicit || self.signed_out.contains(&set.access_token)
+    }
+}
+
 /// The persisted shape of a grant's tokens.
 #[derive(Deserialize)]
 struct StoredGrant {
@@ -126,6 +149,7 @@ impl TokenSet {
     }
 
     /// Which kind of tokens these are.
+    #[allow(dead_code)] // phase 3: `OAuthGrant`
     pub(crate) fn kind(&self) -> TokenKind {
         match self.payload {
             TokenPayload::UserSession(_) => TokenKind::UserSession,
@@ -403,6 +427,7 @@ impl TokenMachine {
     /// `emit_signed_out` / `clear_session_if` + cancel: the `Clear` command.
     pub(crate) fn cmd_clear(&mut self, now: Now, op: OpId, reason: ClearReason) {
         let _ = now;
+        let loading = self.init.is_loading();
         let cleared = match reason {
             ClearReason::Explicit => {
                 // Stop the task first; an in-flight refresh finishes but
@@ -413,6 +438,11 @@ impl TokenMachine {
                 // plan: every call fails with `GrantRevoked` until new tokens
                 // are set); only a store clears it.
                 self.emit_cleared(RevokedReason::Explicit);
+                if loading {
+                    // Whatever the load returns is discarded (see
+                    // `LoadClears`).
+                    self.load_clears.explicit = true;
+                }
                 true
             }
             ClearReason::SignedOut { access_token } => {
@@ -420,6 +450,10 @@ impl TokenMachine {
                     self.clear_if(|s| s.access_token == access_token, RevokedReason::Explicit);
                 if cleared {
                     self.cancel_auto_refresh_task();
+                } else if loading {
+                    // Nothing stored yet; the load may still bring exactly
+                    // this token's session.
+                    self.load_clears.signed_out.push(access_token);
                 }
                 cleared
             }
@@ -506,6 +540,8 @@ impl TokenMachine {
         let Init::Loading(mut waiters) = std::mem::replace(&mut self.init, Init::NotLoaded) else {
             return;
         };
+        // The clears issued while this load was out decide its result.
+        let clears = std::mem::take(&mut self.load_clears);
         let raw = match result {
             Ok(raw) => raw,
             Err(err) => {
@@ -533,6 +569,16 @@ impl TokenMachine {
         if self.tokens.is_some() {
             // Signed in (or set_session) while the load ran: that session
             // wins and has already been written to storage.
+            return self.finish_init(now, waiters);
+        }
+        if clears.discards(&set) {
+            // Cleared or signed out while the load ran: the clear wins. An
+            // explicit clear already removed the stored value; a sign-out
+            // found nothing to remove, so the loaded value goes now.
+            debug!("discarding the stored auth session: cleared while it was being loaded");
+            if !clears.explicit {
+                self.persist(None);
+            }
             return self.finish_init(now, waiters);
         }
         // Came from storage, so no need to write it back. A new chain: no
