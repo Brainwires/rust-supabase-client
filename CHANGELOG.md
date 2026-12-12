@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- auth: `AuthClient::oauth_revoke_token` (deprecated in 0.5.3). Supabase Auth has no `/oauth/revoke` endpoint; use `oauth_revoke_grant`.
+
 ## [0.5.3] - 2026-12-12
 
 ### Added

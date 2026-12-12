@@ -4011,44 +4011,6 @@ async fn oauth_token_refresh_error() {
     );
 }
 
-#[allow(deprecated)] // oauth_revoke_token is deprecated (no such endpoint)
-#[tokio::test]
-async fn oauth_revoke_token_form_and_error() {
-    let s = MockServer::start().await;
-    Mock::given(any())
-        .respond_with(ResponseTemplate::new(200))
-        .up_to_n_times(2)
-        .mount(&s)
-        .await;
-    respond_all(
-        &s,
-        400,
-        json!({"error": "unsupported_token_type", "error_description": "nope"}),
-    )
-    .await;
-    let a = client(&s);
-    a.oauth_revoke_token("tok", Some("refresh_token"))
-        .await
-        .unwrap();
-    a.oauth_revoke_token("tok2", None).await.unwrap();
-    let err = a.oauth_revoke_token("tok3", None).await.unwrap_err();
-    assert_eq!(err.status(), Some(400));
-    let all = requests(&s).await;
-    assert_eq!(all.len(), 3);
-    assert_req(&all[0], "POST", "/auth/v1/oauth/revoke", &[], None);
-    assert_eq!(
-        form(&all[0]),
-        vec![
-            ("token".to_string(), "tok".to_string()),
-            ("token_type_hint".to_string(), "refresh_token".to_string())
-        ]
-    );
-    assert_eq!(
-        form(&all[1]),
-        vec![("token".to_string(), "tok2".to_string())]
-    );
-}
-
 #[tokio::test]
 async fn oauth_discovery_jwks_and_userinfo() {
     let s = MockServer::start().await;

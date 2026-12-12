@@ -2013,35 +2013,6 @@ impl AuthClient {
         Ok(token_resp)
     }
 
-    /// Revoke an OAuth token.
-    ///
-    /// POST to `/oauth/revoke`.
-    ///
-    /// Supabase Auth (GoTrue) has no RFC 7009 token revocation endpoint, so this
-    /// request always fails with 404 against Supabase. To end a third-party
-    /// client's access, revoke the user's grant with
-    /// [`oauth_revoke_grant`](Self::oauth_revoke_grant); a
-    /// [`ManagedOAuthGrant`](crate::ManagedOAuthGrant) then reports `Revoked` on
-    /// its next refresh.
-    #[deprecated(
-        since = "0.5.3",
-        note = "Supabase Auth has no /oauth/revoke endpoint; use oauth_revoke_grant. Will be removed in 0.6.0."
-    )]
-    pub async fn oauth_revoke_token(
-        &self,
-        token: &str,
-        token_type_hint: Option<&str>,
-    ) -> Result<(), AuthError> {
-        let url = self.fixed_url(&["oauth", "revoke"]);
-        let mut form: Vec<(&str, String)> = vec![("token", token.to_string())];
-        if let Some(hint) = token_type_hint {
-            form.push(("token_type_hint", hint.to_string()));
-        }
-
-        let resp = self.inner.http.post(url).form(&form).send().await?;
-        self.handle_empty_response(resp).await
-    }
-
     /// Fetch the OpenID Connect discovery document.
     ///
     /// GET `/.well-known/openid-configuration`.

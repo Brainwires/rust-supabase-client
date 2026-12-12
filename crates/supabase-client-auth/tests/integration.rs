@@ -1597,19 +1597,6 @@ mod integration {
         assert!(result.is_err(), "Expected error for invalid refresh token");
     }
 
-    #[allow(deprecated)] // oauth_revoke_token is deprecated (no such endpoint)
-    #[tokio::test]
-    async fn oauth_revoke_token_invalid() {
-        let auth = auth_client();
-
-        // Revoking an invalid token — GoTrue may succeed silently or return error
-        let result = auth
-            .oauth_revoke_token("invalid-token", Some("access_token"))
-            .await;
-        // Just verify it doesn't panic
-        let _ = result;
-    }
-
     #[tokio::test]
     async fn oauth_pkce_full_flow_setup() {
         // This tests the full setup of a PKCE-based OAuth flow:
