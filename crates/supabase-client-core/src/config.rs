@@ -43,10 +43,26 @@ impl fmt::Debug for SupabaseConfig {
 
 /// Connection pool settings (only available with `direct-sql` feature).
 ///
-/// A plain options struct: build it with `..PoolConfig::default()`.
+/// Start from [`PoolConfig::default()`] (or [`PoolConfig::new()`]) and
+/// change settings with the chainable setters; the fields stay readable.
+/// The struct is `#[non_exhaustive]`, so it cannot be built with a struct
+/// literal outside this crate.
+///
+/// ```
+/// use std::time::Duration;
+/// use supabase_client_core::PoolConfig;
+///
+/// let pool = PoolConfig::new()
+///     .max_connections(5)
+///     .acquire_timeout(Duration::from_secs(10))
+///     .idle_timeout(None);
+/// assert_eq!(pool.max_connections, 5);
+/// assert_eq!(pool.idle_timeout, None);
+/// ```
 #[cfg(feature = "direct-sql")]
 #[cfg_attr(docsrs, doc(cfg(feature = "direct-sql")))]
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct PoolConfig {
     /// Maximum number of connections the pool keeps open.
     pub max_connections: u32,
@@ -70,6 +86,48 @@ impl Default for PoolConfig {
             idle_timeout: Some(Duration::from_secs(600)),
             max_lifetime: Some(Duration::from_secs(1800)),
         }
+    }
+}
+
+#[cfg(feature = "direct-sql")]
+impl PoolConfig {
+    /// The default pool settings (same as [`Default`]): 10 connections at
+    /// most, 1 kept open, a 30 s acquire timeout, a 10 min idle timeout and
+    /// a 30 min maximum lifetime.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the maximum number of connections the pool keeps open.
+    pub fn max_connections(mut self, n: u32) -> Self {
+        self.max_connections = n;
+        self
+    }
+
+    /// Set the minimum number of connections the pool keeps open.
+    pub fn min_connections(mut self, n: u32) -> Self {
+        self.min_connections = n;
+        self
+    }
+
+    /// Set how long to wait to acquire a connection before failing.
+    pub fn acquire_timeout(mut self, timeout: Duration) -> Self {
+        self.acquire_timeout = timeout;
+        self
+    }
+
+    /// Set how long a connection may sit idle before being closed; `None`
+    /// for no limit.
+    pub fn idle_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
+        self.idle_timeout = timeout.into();
+        self
+    }
+
+    /// Set the maximum lifetime of a connection before it is recycled; `None`
+    /// for no limit.
+    pub fn max_lifetime(mut self, lifetime: impl Into<Option<Duration>>) -> Self {
+        self.max_lifetime = lifetime.into();
+        self
     }
 }
 
@@ -237,13 +295,43 @@ mod tests {
         assert_eq!(config.pool_config().max_connections, 3);
         assert_eq!(config.pool_config().min_connections, 2);
         assert_eq!(config.pool_config().acquire_timeout, Duration::from_secs(5));
-        let config = config.pool(PoolConfig {
-            max_connections: 1,
-            ..PoolConfig::default()
-        });
+        let config = config.pool(PoolConfig::default().max_connections(1));
         assert_eq!(config.pool_config().max_connections, 1);
         assert_eq!(config.pool_config().min_connections, 1);
         assert_eq!(config.db_url(), None);
+    }
+
+    #[cfg(feature = "direct-sql")]
+    #[test]
+    fn test_pool_config_setters_cover_every_field() {
+        let defaults = PoolConfig::new();
+        assert_eq!(defaults.max_connections, 10);
+        assert_eq!(defaults.min_connections, 1);
+        assert_eq!(defaults.acquire_timeout, Duration::from_secs(30));
+        assert_eq!(defaults.idle_timeout, Some(Duration::from_secs(600)));
+        assert_eq!(defaults.max_lifetime, Some(Duration::from_secs(1800)));
+
+        let pool = PoolConfig::new()
+            .max_connections(4)
+            .min_connections(2)
+            .acquire_timeout(Duration::from_secs(3))
+            .idle_timeout(Duration::from_secs(60))
+            .max_lifetime(None);
+        assert_eq!(pool.max_connections, 4);
+        assert_eq!(pool.min_connections, 2);
+        assert_eq!(pool.acquire_timeout, Duration::from_secs(3));
+        assert_eq!(pool.idle_timeout, Some(Duration::from_secs(60)));
+        assert_eq!(pool.max_lifetime, None);
+        // `Into<Option<Duration>>` accepts `None` and `Some(..)` too.
+        let pool = pool
+            .idle_timeout(None)
+            .max_lifetime(Some(Duration::from_secs(9)));
+        assert_eq!(pool.idle_timeout, None);
+        assert_eq!(pool.max_lifetime, Some(Duration::from_secs(9)));
+        // Fields stay public for in-place changes.
+        let mut pool = PoolConfig::new();
+        pool.max_connections = 7;
+        assert_eq!(pool.max_connections, 7);
     }
 
     #[test]

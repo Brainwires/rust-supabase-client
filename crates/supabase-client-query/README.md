@@ -12,7 +12,7 @@ Query builder, filters, modifiers, and SQL/PostgREST execution for supabase-clie
 - postgrest-js style `filter(column, operator, value)`, `not(column, operator, value)` and `or_raw("a.eq.1,b.gt.2")`
 - Modifiers: `order`, `limit`, `range`, `single`, `count`, `head`, `explain`, plus `order_referenced` / `limit_referenced` / `range_referenced` for embedded tables
 - RPC calls over `POST`, `GET` (`.get()`) or `HEAD` (`.head()`), with filters and modifiers on set-returning functions
-- Response format overrides: `.csv()` and `.geojson()`
+- Response format overrides: `.csv()` and `.geojson()` (select modifiers returning `CsvResponse` / `GeoJsonResponse`: payload, HTTP status, count)
 - Count options: `exact`, `planned`, `estimated` via `count_option()`
 - RPC dry-run with `.rollback()`
 - Optional `direct-sql` feature for direct PostgreSQL execution via sqlx

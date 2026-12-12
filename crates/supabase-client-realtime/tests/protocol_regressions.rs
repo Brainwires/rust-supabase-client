@@ -172,11 +172,10 @@ async fn setup_cfg(
 ) -> (TcpListener, RealtimeClient) {
     setup_tweak(|cfg| {
         cfg.heartbeat_interval = heartbeat;
-        cfg.reconnect = ReconnectConfig {
-            intervals: vec![backoff],
-            fallback: backoff,
-            max_attempts: max_reconnect_attempts,
-        };
+        cfg.reconnect = ReconnectConfig::default()
+            .with_intervals(vec![backoff])
+            .with_fallback(backoff)
+            .with_max_attempts(max_reconnect_attempts);
     })
     .await
 }
@@ -189,11 +188,10 @@ async fn setup_tweak(f: impl FnOnce(&mut RealtimeConfig)) -> (TcpListener, Realt
     let mut cfg = RealtimeConfig::new(format!("http://127.0.0.1:{port}"), "anon-key");
     cfg.heartbeat_interval = Duration::from_secs(30);
     cfg.subscribe_timeout = Duration::from_secs(3);
-    cfg.reconnect = ReconnectConfig {
-        intervals: vec![Duration::from_millis(50)],
-        fallback: Duration::from_millis(50),
-        max_attempts: None,
-    };
+    cfg.reconnect = ReconnectConfig::default()
+        .with_intervals(vec![Duration::from_millis(50)])
+        .with_fallback(Duration::from_millis(50))
+        .with_max_attempts(None);
     f(&mut cfg);
     (l, RealtimeClient::with_config(cfg).unwrap())
 }
@@ -1920,11 +1918,10 @@ async fn reconnect_follows_backoff_schedule_then_gives_up() {
         Duration::from_millis(300),
         Duration::from_millis(600),
     ];
-    cfg.reconnect = ReconnectConfig {
-        intervals: schedule[..2].to_vec(),
-        fallback: schedule[2],
-        max_attempts: Some(3),
-    };
+    cfg.reconnect = ReconnectConfig::default()
+        .with_intervals(schedule[..2].to_vec())
+        .with_fallback(schedule[2])
+        .with_max_attempts(Some(3));
     let client = RealtimeClient::with_config(cfg).unwrap();
     let (r, mut ws1) = tokio::join!(client.connect(), accept(&l));
     r.unwrap();

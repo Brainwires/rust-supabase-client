@@ -13,7 +13,7 @@ supabase-client-sdk = { version = "0.5", features = ["auth", "realtime"] }
 # supabase-client-sdk = { version = "0.5", default-features = false, features = ["query", "derive", "native-tls"] }
 ```
 
-Requires Rust 1.89+. The default `rustls` backend compiles AWS-LC, which needs
+Requires Rust 1.94+. The default `rustls` backend compiles AWS-LC, which needs
 a C compiler (and CMake on some targets).
 
 A native build with neither `rustls` nor `native-tls` has no TLS: only plain

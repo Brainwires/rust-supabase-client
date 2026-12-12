@@ -3,7 +3,11 @@ use time::{Date, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
 use uuid::Uuid;
 
 /// Type-erased SQL parameter for dynamic query building.
+///
+/// `#[non_exhaustive]`: more SQL types may be added, so a `match` needs a
+/// wildcard arm.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum SqlParam {
     /// SQL `NULL` (JSON `null` over PostgREST).
     Null,
@@ -676,7 +680,20 @@ pub struct SqlParts {
 /// planned, not run. Over REST the options are sent in the
 /// `application/vnd.pgrst.plan` media type (PostgREST must have
 /// `db-plan-enabled`); with direct SQL they become `EXPLAIN (...)` options.
+///
+/// Build it with [`ExplainOptions::default`] and the chainable setters:
+///
+/// ```
+/// use supabase_client_query::{ExplainFormat, ExplainOptions};
+///
+/// let opts = ExplainOptions::default()
+///     .analyze(true)
+///     .verbose(true)
+///     .format(ExplainFormat::Text);
+/// assert!(opts.analyze && opts.verbose);
+/// ```
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ExplainOptions {
     /// Run the query and report actual timings (`ANALYZE`).
     pub analyze: bool,
@@ -706,6 +723,42 @@ impl Default for ExplainOptions {
 }
 
 impl ExplainOptions {
+    /// Run the query and report actual timings (`ANALYZE`).
+    pub fn analyze(mut self, analyze: bool) -> Self {
+        self.analyze = analyze;
+        self
+    }
+
+    /// `VERBOSE` output.
+    pub fn verbose(mut self, verbose: bool) -> Self {
+        self.verbose = verbose;
+        self
+    }
+
+    /// Include modified configuration parameters (`SETTINGS`).
+    pub fn settings(mut self, settings: bool) -> Self {
+        self.settings = settings;
+        self
+    }
+
+    /// Include buffer usage (`BUFFERS`).
+    pub fn buffers(mut self, buffers: bool) -> Self {
+        self.buffers = buffers;
+        self
+    }
+
+    /// Include WAL record generation (`WAL`, requires `analyze`).
+    pub fn wal(mut self, wal: bool) -> Self {
+        self.wal = wal;
+        self
+    }
+
+    /// Output format of the plan (default [`ExplainFormat::Json`]).
+    pub fn format(mut self, format: ExplainFormat) -> Self {
+        self.format = format;
+        self
+    }
+
     /// The enabled options in PostgREST spelling, `|`-separated
     /// (`analyze|verbose`), or an empty string.
     pub fn postgrest_options(&self) -> String {

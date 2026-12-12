@@ -9,7 +9,7 @@ use serde_json::Value;
 
 /// A Phoenix Channels protocol message (v1.0.0).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PhoenixMessage {
+pub(crate) struct PhoenixMessage {
     /// Event name (e.g. `phx_join`, `phx_reply`, `broadcast`, `heartbeat`).
     pub event: String,
     /// Channel topic (e.g. `realtime:room-1`, or `phoenix` for heartbeats).
@@ -27,6 +27,7 @@ pub struct PhoenixMessage {
 
 /// The lifecycle state of a channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ChannelState {
     /// Not joined to the topic.
     Closed,
@@ -57,6 +58,7 @@ impl fmt::Display for ChannelState {
 /// Status reported to the user's subscribe callback.
 /// Matches JS: SUBSCRIBED, TIMED_OUT, CLOSED, CHANNEL_ERROR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SubscriptionStatus {
     /// The channel joined successfully.
     Subscribed,
@@ -83,6 +85,7 @@ impl fmt::Display for SubscriptionStatus {
 
 /// Which Postgres change events to listen for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum PostgresChangesEvent {
     /// All events (`*`).
     #[serde(rename = "*")]
@@ -111,6 +114,7 @@ impl fmt::Display for PostgresChangesEvent {
 
 /// Filter for postgres_changes subscriptions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PostgresChangesFilter {
     /// Event to listen for: `*`, `INSERT`, `UPDATE` or `DELETE`.
     pub event: String,
@@ -156,10 +160,18 @@ impl PostgresChangesFilter {
         self.filter = Some(filter.into());
         self
     }
+
+    /// Set the table to watch (replaces the table given to [`new`](Self::new),
+    /// or narrows a [`schema_only`](Self::schema_only) filter to one table).
+    pub fn with_table(mut self, table: impl Into<String>) -> Self {
+        self.table = Some(table.into());
+        self
+    }
 }
 
 /// Payload delivered for a postgres_changes event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PostgresChangePayload {
     /// Schema of the changed table.
     pub schema: String,
@@ -187,6 +199,7 @@ pub struct PostgresChangePayload {
 
 /// Column metadata from a postgres_changes payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ColumnInfo {
     /// Column name.
     pub name: String,
@@ -202,6 +215,7 @@ pub type PresenceState = HashMap<String, Vec<PresenceMeta>>;
 
 /// Metadata associated with a single presence entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PresenceMeta {
     /// Phoenix-assigned reference for this presence entry.
     #[serde(default)]
@@ -216,7 +230,7 @@ pub struct PresenceMeta {
 
 /// A presence diff message from the server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PresenceDiff {
+pub(crate) struct PresenceDiff {
     /// Entries that joined, by presence key.
     pub joins: HashMap<String, PresenceEntry>,
     /// Entries that left, by presence key.
@@ -225,7 +239,7 @@ pub struct PresenceDiff {
 
 /// A single presence entry containing its metas.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PresenceEntry {
+pub(crate) struct PresenceEntry {
     /// The metas for this presence key.
     pub metas: Vec<PresenceMeta>,
 }
@@ -234,7 +248,7 @@ pub struct PresenceEntry {
 
 /// The payload sent with `phx_join` to configure channel features.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct JoinPayload {
+pub(crate) struct JoinPayload {
     /// Channel feature configuration.
     pub config: JoinConfig,
     /// Access token (JWT) used to authorize the join.
@@ -244,7 +258,7 @@ pub struct JoinPayload {
 
 /// Channel configuration sent during join.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct JoinConfig {
+pub(crate) struct JoinConfig {
     /// Broadcast settings.
     pub broadcast: BroadcastConfig,
     /// Presence settings.
@@ -259,7 +273,7 @@ pub struct JoinConfig {
 
 /// Broadcast feature configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct BroadcastConfig {
+pub(crate) struct BroadcastConfig {
     /// Ask the server to acknowledge each broadcast.
     pub ack: bool,
     /// Receive broadcasts this client sent itself.
@@ -269,7 +283,7 @@ pub struct BroadcastConfig {
 
 /// Presence feature configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PresenceConfig {
+pub(crate) struct PresenceConfig {
     /// Presence key identifying this client.
     pub key: String,
     /// Whether the server should track presence for this channel. Set when a
@@ -283,8 +297,29 @@ pub struct PresenceConfig {
 
 /// Configuration for the RealtimeClient.
 ///
+/// Build it with [`RealtimeConfig::new`] (or [`Default`] plus
+/// [`with_url`](Self::with_url) / [`with_api_key`](Self::with_api_key)) and
+/// the chainable `with_*` setters:
+///
+/// ```
+/// use std::time::Duration;
+/// use supabase_client_realtime::{RealtimeConfig, ReconnectConfig};
+///
+/// let config = RealtimeConfig::new("http://localhost:54321", "anon-key")
+///     .with_heartbeat_interval(Duration::from_secs(15))
+///     .with_subscribe_timeout(Duration::from_secs(5))
+///     .with_header("x-client-info", "my-app")
+///     .with_reconnect(ReconnectConfig::default().with_max_attempts(Some(10)));
+/// assert_eq!(config.heartbeat_interval, Duration::from_secs(15));
+/// ```
+///
+/// The user access token is not part of the configuration: set it on the
+/// client with `RealtimeClient::set_auth`, or follow a session with
+/// `RealtimeClient::with_session_token`.
+///
 /// The `Debug` output redacts `api_key` and the values of `headers`.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct RealtimeConfig {
     /// The Supabase project URL (http/https).
     pub url: String,
@@ -323,6 +358,37 @@ impl RealtimeConfig {
         }
     }
 
+    /// Set the Supabase project URL (http/https).
+    pub fn with_url(mut self, url: impl Into<String>) -> Self {
+        self.url = url.into();
+        self
+    }
+
+    /// Set the Supabase API key.
+    pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
+        self.api_key = api_key.into();
+        self
+    }
+
+    /// Set the heartbeat interval.
+    pub fn with_heartbeat_interval(mut self, interval: Duration) -> Self {
+        self.heartbeat_interval = interval;
+        self
+    }
+
+    /// Set the timeout for subscribe (`phx_join`) operations.
+    pub fn with_subscribe_timeout(mut self, timeout: Duration) -> Self {
+        self.subscribe_timeout = timeout;
+        self
+    }
+
+    /// Add one custom header for the WebSocket handshake (replacing any
+    /// header with the same name).
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.insert(name.into(), value.into());
+        self
+    }
+
     /// Set the WebSocket connect timeout.
     pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = timeout;
@@ -341,10 +407,20 @@ impl RealtimeConfig {
         self
     }
 
-    /// Set custom headers for the WebSocket handshake.
+    /// Set custom headers for the WebSocket handshake (replaces all headers).
     pub fn with_headers(mut self, headers: HashMap<String, String>) -> Self {
         self.headers = headers;
         self
+    }
+}
+
+/// Empty `url` and `api_key` (set them with [`with_url`](RealtimeConfig::with_url)
+/// and [`with_api_key`](RealtimeConfig::with_api_key); `RealtimeClient::with_config`
+/// rejects empty values) and the same defaults as [`RealtimeConfig::new`] for
+/// everything else.
+impl Default for RealtimeConfig {
+    fn default() -> Self {
+        Self::new(String::new(), String::new())
     }
 }
 
@@ -384,6 +460,7 @@ impl fmt::Debug for RedactedHeaders<'_> {
 /// `rejoinTimer`); [`max_attempts`](Self::max_attempts) only bounds socket
 /// reconnects.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ReconnectConfig {
     /// Backoff intervals to try in order.
     pub intervals: Vec<Duration>,
@@ -397,6 +474,18 @@ pub struct ReconnectConfig {
 }
 
 impl ReconnectConfig {
+    /// Set the backoff intervals to try in order.
+    pub fn with_intervals(mut self, intervals: Vec<Duration>) -> Self {
+        self.intervals = intervals;
+        self
+    }
+
+    /// Set the fallback interval used once all intervals are exhausted.
+    pub fn with_fallback(mut self, fallback: Duration) -> Self {
+        self.fallback = fallback;
+        self
+    }
+
     /// Limit the number of consecutive reconnect attempts (`None` = forever).
     pub fn with_max_attempts(mut self, max_attempts: Option<u32>) -> Self {
         self.max_attempts = max_attempts;

@@ -2,16 +2,20 @@ use std::marker::PhantomData;
 
 use serde::de::DeserializeOwned;
 
-use supabase_client_core::SupabaseResponse;
+use supabase_client_core::{SupabaseError, SupabaseResponse};
 
 use crate::backend::QueryBackend;
-use crate::csv_select::CsvSelectBuilder;
+use crate::csv_select::CsvFormat;
 use crate::filter::Filterable;
-use crate::geojson_select::GeoJsonSelectBuilder;
+use crate::geojson_select::GeoJsonFormat;
 use crate::modifier::Modifiable;
 use crate::sql::{ExplainOptions, FilterCondition, ParamStore, SqlParts};
 
 /// Builder for SELECT queries. Implements both Filterable and Modifiable.
+///
+/// `T` is the row type `execute()` deserializes into, or one of the output
+/// format markers [`CsvFormat`] / [`GeoJsonFormat`] after
+/// [`csv`](Self::csv) / [`geojson`](Self::geojson).
 pub struct SelectBuilder<T> {
     pub(crate) backend: QueryBackend,
     pub(crate) parts: SqlParts,
@@ -62,24 +66,161 @@ impl<T> SelectBuilder<T> {
         self
     }
 
-    /// Switch to CSV output mode. Returns a `CsvSelectBuilder` that
-    /// executes the query and returns the raw CSV text.
-    pub fn csv(self) -> CsvSelectBuilder {
-        CsvSelectBuilder {
-            backend: self.backend,
-            parts: self.parts,
-            params: self.params,
+    /// Switch to CSV output mode (`Accept: text/csv`), like postgrest-js's
+    /// `.csv()`.
+    ///
+    /// The returned builder is the same select builder with its filters,
+    /// modifiers, count option, schema and retry setting kept; it still
+    /// accepts every select modifier. Its `execute()` returns a
+    /// [`CsvResponse`] carrying the CSV text, the HTTP
+    /// status and the count. REST backend only.
+    pub fn csv(self) -> SelectBuilder<CsvFormat> {
+        self.with_format()
+    }
+
+    /// Switch to GeoJSON output mode (`Accept: application/geo+json`), like
+    /// postgrest-js's `.geojson()`.
+    ///
+    /// The returned builder is the same select builder with its filters,
+    /// modifiers, count option, schema and retry setting kept; it still
+    /// accepts every select modifier. Its `execute()` returns a
+    /// [`GeoJsonResponse`] carrying the
+    /// FeatureCollection, the HTTP status and the count. REST backend only.
+    pub fn geojson(self) -> SelectBuilder<GeoJsonFormat> {
+        self.with_format()
+    }
+
+    /// Execute the select over REST with `Accept: media` (or the plan of a
+    /// `media` response under `explain()`) and return the raw body.
+    #[cfg_attr(not(feature = "direct-sql"), allow(unused_variables))]
+    pub(crate) async fn execute_raw(
+        &self,
+        media: &'static str,
+        format_name: &str,
+    ) -> Result<crate::postgrest_execute::RawRestResponse, (u16, SupabaseError)> {
+        match &self.backend {
+            QueryBackend::Rest {
+                http,
+                base_url,
+                api_key,
+                schema,
+                access_token,
+            } => {
+                let (url, mut headers) =
+                    crate::postgrest::build_postgrest_select(base_url, &self.parts, &self.params)
+                        .map_err(|e| (0, SupabaseError::QueryBuilder(e)))?;
+                let accept = match self.parts.explain {
+                    Some(ref opts) => crate::postgrest::build_explain_accept(opts, media)
+                        .map_err(|e| (0, SupabaseError::QueryBuilder(e)))?,
+                    None => reqwest::header::HeaderValue::from_static(media),
+                };
+                headers.insert(reqwest::header::ACCEPT, accept);
+                crate::postgrest_execute::execute_rest_raw(
+                    http,
+                    &url,
+                    headers,
+                    api_key,
+                    access_token.as_deref(),
+                    schema,
+                    &self.parts,
+                )
+                .await
+            }
+            #[cfg(feature = "direct-sql")]
+            QueryBackend::DirectSql { .. } => Err((
+                0,
+                SupabaseError::query_builder(format!(
+                    "{} output is only supported with the REST (PostgREST) backend",
+                    format_name
+                )),
+            )),
         }
     }
 
-    /// Switch to GeoJSON output mode. Returns a `GeoJsonSelectBuilder` that
-    /// executes the query and returns a `serde_json::Value` (GeoJSON FeatureCollection).
-    pub fn geojson(self) -> GeoJsonSelectBuilder {
-        GeoJsonSelectBuilder {
+    /// Re-type the builder, keeping all of its state.
+    fn with_format<U>(self) -> SelectBuilder<U> {
+        SelectBuilder {
             backend: self.backend,
             parts: self.parts,
             params: self.params,
+            _marker: PhantomData,
         }
+    }
+}
+
+/// Response of a select in a non-JSON output format (`.csv()` /
+/// `.geojson()`): the `{ data, error, count, status }` shape of
+/// [`SupabaseResponse`], with the whole payload as `data`.
+///
+/// Errors are reported in [`error`](Self::error), as for a normal select;
+/// use [`into_result`](Self::into_result) to get a `Result`.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct FormattedResponse<D> {
+    /// The payload (CSV text or GeoJSON value). Empty (`D::default()`) on
+    /// error and in head mode.
+    pub data: D,
+    /// Error, if any.
+    pub error: Option<SupabaseError>,
+    /// Total row count, when one was requested
+    /// ([`count_option`](Modifiable::count_option) or head mode).
+    pub count: Option<i64>,
+    /// HTTP status code of the response (e.g. `200`, `206`, `404`), or `0`
+    /// when no response was received (invalid request, network error).
+    pub status: u16,
+}
+
+/// Response of [`SelectBuilder::csv`]: the CSV text as `data`.
+pub type CsvResponse = FormattedResponse<String>;
+
+/// Response of [`SelectBuilder::geojson`]: the GeoJSON FeatureCollection as
+/// `data`.
+pub type GeoJsonResponse = FormattedResponse<serde_json::Value>;
+
+impl<D: Default> FormattedResponse<D> {
+    pub(crate) fn ok(data: D, status: u16, count: Option<i64>) -> Self {
+        Self {
+            data,
+            error: None,
+            count,
+            status,
+        }
+    }
+
+    pub(crate) fn err(status: u16, error: SupabaseError) -> Self {
+        Self {
+            data: D::default(),
+            error: Some(error),
+            count: None,
+            status,
+        }
+    }
+}
+
+impl<D> FormattedResponse<D> {
+    /// Check if the response is successful.
+    pub fn is_ok(&self) -> bool {
+        self.error.is_none()
+    }
+
+    /// Check if the response has an error.
+    pub fn is_err(&self) -> bool {
+        self.error.is_some()
+    }
+
+    /// Convert into a `Result`: the payload on success, the error otherwise.
+    pub fn into_result(self) -> Result<D, SupabaseError> {
+        match self.error {
+            Some(err) => Err(err),
+            None => Ok(self.data),
+        }
+    }
+
+    /// Consume the response and return the payload (`D::default()` on
+    /// error; check [`is_ok`](Self::is_ok) first, or use
+    /// [`into_result`](Self::into_result)).
+    pub fn into_data(self) -> D {
+        self.data
     }
 }
 

@@ -32,6 +32,7 @@ use crate::types::SortOrder;
 
 /// An analytics bucket.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AnalyticBucket {
     /// Bucket name.
     pub name: String,
@@ -51,6 +52,7 @@ pub struct AnalyticBucket {
 
 /// Options for [`StorageAnalyticsClient::list_buckets`].
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct ListAnalyticsBucketsOptions {
     /// Maximum number of buckets to return.
     pub limit: Option<u32>,
@@ -194,6 +196,7 @@ impl StorageAnalyticsClient {
 
 /// Options for [`AnalyticsCatalog::list_namespaces`].
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct ListNamespacesOptions {
     /// Only list children of this namespace (`parent`).
     pub parent: Option<Vec<String>>,
@@ -230,6 +233,7 @@ impl ListNamespacesOptions {
 
 /// Response of [`AnalyticsCatalog::list_namespaces`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ListNamespacesResponse {
     /// Each namespace as its list of levels, e.g. `["analytics", "events"]`.
     #[serde(default)]
@@ -245,6 +249,7 @@ pub struct ListNamespacesResponse {
 
 /// A namespace and its properties.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct NamespaceMetadata {
     /// The namespace as its list of levels.
     pub namespace: Vec<String>,
@@ -255,6 +260,7 @@ pub struct NamespaceMetadata {
 
 /// Response of [`AnalyticsCatalog::update_namespace_properties`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct UpdateNamespacePropertiesResponse {
     /// Property keys that were added or changed.
     #[serde(default)]
@@ -269,6 +275,7 @@ pub struct UpdateNamespacePropertiesResponse {
 
 /// Options for [`AnalyticsCatalog::list_tables`].
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct ListTablesOptions {
     /// Continuation token from a previous page.
     pub page_token: Option<String>,
@@ -297,6 +304,7 @@ impl ListTablesOptions {
 
 /// A table's namespace and name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TableIdentifier {
     /// Namespace levels containing the table.
     pub namespace: Vec<String>,
@@ -306,6 +314,7 @@ pub struct TableIdentifier {
 
 /// Response of [`AnalyticsCatalog::list_tables`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ListTablesResponse {
     /// Tables in the requested namespace.
     #[serde(default)]
@@ -324,6 +333,7 @@ pub struct ListTablesResponse {
 /// `schema`, `partition_spec` and `write_order` are Iceberg JSON objects,
 /// e.g. `{"type": "struct", "schema-id": 0, "fields": [...]}`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct CreateTableRequest {
     /// Table name.
     pub name: String,
@@ -393,6 +403,7 @@ impl CreateTableRequest {
 
 /// A loaded or created table (Iceberg `LoadTableResult`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct LoadTableResult {
     /// Location of the current metadata file (`metadata-location`).
     #[serde(
@@ -417,6 +428,7 @@ pub struct LoadTableResult {
 
 /// Response of [`AnalyticsCatalog::commit_table`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CommitTableResponse {
     /// Location of the committed metadata file (`metadata-location`).
     #[serde(

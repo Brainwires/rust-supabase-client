@@ -1,106 +1,47 @@
-use reqwest::header::HeaderValue;
-use serde_json::Value as JsonValue;
+//! GeoJSON output format for SELECT queries (`.geojson()`).
 
+use serde_json::Value as JsonValue;
 use supabase_client_core::SupabaseError;
 
-use crate::backend::QueryBackend;
-use crate::filter::Filterable;
-use crate::modifier::Modifiable;
-use crate::sql::{FilterCondition, ParamStore, SqlParts};
+use crate::select::{GeoJsonResponse, SelectBuilder};
 
-/// Builder for SELECT queries that return GeoJSON.
+/// Output-format marker: a [`SelectBuilder`] switched to GeoJSON with
+/// [`SelectBuilder::geojson`]. Uninhabited; only used as a type parameter.
+#[derive(Debug, Clone, Copy)]
+pub enum GeoJsonFormat {}
+
+/// A SELECT builder switched to GeoJSON output by
+/// [`SelectBuilder::geojson`].
 ///
-/// Created by calling `.geojson()` on a `SelectBuilder`. Returns a
-/// `serde_json::Value` (GeoJSON FeatureCollection). REST-only.
-pub struct GeoJsonSelectBuilder {
-    pub(crate) backend: QueryBackend,
-    pub(crate) parts: SqlParts,
-    pub(crate) params: ParamStore,
-}
+/// It is the same [`SelectBuilder`], so it accepts every filter and
+/// modifier a normal select does (order, limit/range, count option, schema,
+/// `explain`, `head`, `no_retry`, ...). `execute()` returns a
+/// [`GeoJsonResponse`]. REST-only: the direct-SQL backend reports an error.
+pub type GeoJsonSelectBuilder = SelectBuilder<GeoJsonFormat>;
 
-impl Filterable for GeoJsonSelectBuilder {
-    fn filters_mut(&mut self) -> &mut Vec<FilterCondition> {
-        &mut self.parts.filters
-    }
-    fn params_mut(&mut self) -> &mut ParamStore {
-        &mut self.params
-    }
-}
-
-impl Modifiable for GeoJsonSelectBuilder {
-    fn parts_mut(&mut self) -> &mut SqlParts {
-        &mut self.parts
-    }
-}
-
-impl GeoJsonSelectBuilder {
-    /// Override the schema for this query.
-    pub fn schema(mut self, schema: &str) -> Self {
-        self.parts.schema_override = Some(schema.to_string());
-        self
-    }
-
-    /// Execute the SELECT query and return the response as GeoJSON.
-    pub async fn execute(self) -> Result<JsonValue, SupabaseError> {
-        match &self.backend {
-            QueryBackend::Rest {
-                http,
-                base_url,
-                api_key,
-                schema,
-                access_token,
-            } => {
-                let (url, mut headers) =
-                    crate::postgrest::build_postgrest_select(base_url, &self.parts, &self.params)
-                        .map_err(SupabaseError::QueryBuilder)?;
-
-                // Override Accept to GeoJSON
-                headers.insert("Accept", HeaderValue::from_static("application/geo+json"));
-                // explain(): ask for the plan of the application/geo+json response instead
-                if let Some(ref opts) = self.parts.explain {
-                    headers.insert(
-                        "Accept",
-                        crate::postgrest::build_explain_accept(opts, "application/geo+json")
-                            .map_err(SupabaseError::QueryBuilder)?,
-                    );
-                }
-
-                // Standard auth headers
-                use crate::postgrest_execute::{apply_auth_headers, header_value};
-                apply_auth_headers(
-                    &mut headers,
-                    http.default_headers(),
-                    api_key,
-                    access_token.as_deref(),
-                )?;
-
-                // Schema profile
-                if let Some(ref so) = self.parts.schema_override {
-                    headers.insert("Accept-Profile", header_value("Accept-Profile", so)?);
-                } else if schema != "public" {
-                    let profile = header_value("Accept-Profile", schema)?;
-                    headers.entry("Accept-Profile").or_insert(profile);
-                }
-
-                let request = http.get(&url).headers(headers);
-                let response =
-                    crate::postgrest_execute::send_rest(http, request, self.parts.retry).await?;
-
-                let status = response.status().as_u16();
-                let body = response.text().await?;
-
-                if status >= 400 {
-                    return Err(SupabaseError::postgrest(status, body, None));
-                }
-
-                serde_json::from_str(&body).map_err(|e| {
-                    SupabaseError::Serialization(format!("Failed to parse GeoJSON response: {}", e))
-                })
-            }
-            #[cfg(feature = "direct-sql")]
-            QueryBackend::DirectSql { .. } => Err(SupabaseError::query_builder(
-                "GeoJSON output is only supported with the REST (PostgREST) backend",
-            )),
+impl SelectBuilder<GeoJsonFormat> {
+    /// Execute the SELECT query with `Accept: application/geo+json`.
+    ///
+    /// The FeatureCollection is in [`data`](crate::FormattedResponse::data)
+    /// (also [`into_data`](crate::FormattedResponse::into_data)), with the
+    /// HTTP status and the count (when requested). `data` is
+    /// `Value::Null` on error and in head mode. Errors, including an
+    /// unparsable body, are reported in
+    /// [`error`](crate::FormattedResponse::error), as for a normal select.
+    pub async fn execute(self) -> GeoJsonResponse {
+        let raw = match self.execute_raw("application/geo+json", "GeoJSON").await {
+            Ok(raw) => raw,
+            Err((status, e)) => return GeoJsonResponse::err(status, e),
+        };
+        if raw.body.is_empty() {
+            return GeoJsonResponse::ok(JsonValue::Null, raw.status, raw.count);
+        }
+        match serde_json::from_str(&raw.body) {
+            Ok(value) => GeoJsonResponse::ok(value, raw.status, raw.count),
+            Err(e) => GeoJsonResponse::err(
+                raw.status,
+                SupabaseError::Serialization(format!("Failed to parse GeoJSON response: {}", e)),
+            ),
         }
     }
 }
@@ -108,95 +49,76 @@ impl GeoJsonSelectBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sql::{ParamStore, SqlOperation, SqlParts};
+    use crate::backend::QueryBackend;
+    use crate::filter::Filterable;
+    use crate::modifier::Modifiable;
+    use crate::sql::{CountOption, ParamStore, SqlOperation, SqlParts};
+    use std::marker::PhantomData;
+
+    fn builder(base_url: &str, table: &str, api_key: &str) -> GeoJsonSelectBuilder {
+        SelectBuilder::<supabase_client_core::Row> {
+            backend: QueryBackend::Rest {
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
+                base_url: base_url.into(),
+                api_key: api_key.into(),
+                access_token: None,
+                schema: "public".to_string(),
+            },
+            parts: SqlParts::new(SqlOperation::Select, "public", table),
+            params: ParamStore::new(),
+            _marker: PhantomData,
+        }
+        .geojson()
+    }
 
     #[test]
     fn test_geojson_builder_modifiable() {
-        let mut builder = GeoJsonSelectBuilder {
-            backend: QueryBackend::Rest {
-                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
-                base_url: "http://localhost".into(),
-                api_key: "key".into(),
-                access_token: None,
-                schema: "public".to_string(),
-            },
-            parts: SqlParts::new(SqlOperation::Select, "public", "cities"),
-            params: ParamStore::new(),
-        };
-        builder = builder.limit(10);
+        let builder = builder("http://localhost", "cities", "key").limit(10);
         assert_eq!(builder.parts.limit, Some(10));
-    }
-
-    #[tokio::test]
-    async fn test_geojson_execute_invalid_api_key_is_config_error() {
-        let builder = GeoJsonSelectBuilder {
-            backend: QueryBackend::Rest {
-                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
-                base_url: "http://127.0.0.1:1".into(),
-                api_key: "bad\nkey".into(),
-                access_token: None,
-                schema: "public".to_string(),
-            },
-            parts: SqlParts::new(SqlOperation::Select, "public", "cities"),
-            params: ParamStore::new(),
-        };
-        match builder.execute().await {
-            Err(SupabaseError::Config(msg)) => assert!(msg.contains("apikey"), "{}", msg),
-            other => panic!("expected Config error, got {:?}", other),
-        }
     }
 
     #[test]
     fn test_geojson_builder_filterable() {
-        let builder = GeoJsonSelectBuilder {
-            backend: QueryBackend::Rest {
-                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
-                base_url: "http://localhost".into(),
-                api_key: "key".into(),
-                access_token: None,
-                schema: "public".to_string(),
-            },
-            parts: SqlParts::new(SqlOperation::Select, "public", "cities"),
-            params: ParamStore::new(),
-        };
-        let builder = builder.eq("name", "Auckland");
+        let builder = builder("http://localhost", "cities", "key").eq("name", "Auckland");
         assert_eq!(builder.parts.filters.len(), 1);
     }
 
     #[test]
-    fn test_geojson_accept_header() {
-        let parts = SqlParts::new(SqlOperation::Select, "public", "cities");
-        let params = ParamStore::new();
-        let (_, mut headers) =
-            crate::postgrest::build_postgrest_select("http://localhost:64321", &parts, &params)
-                .unwrap();
-        // Simulate what GeoJsonSelectBuilder does
-        headers.insert("Accept", HeaderValue::from_static("application/geo+json"));
-        assert_eq!(headers.get("Accept").unwrap(), "application/geo+json");
+    fn test_geojson_schema_sets_override() {
+        let builder = builder("http://localhost", "cities", "key").schema("geo_schema");
+        assert_eq!(builder.parts.schema_override.as_deref(), Some("geo_schema"));
     }
 
     #[test]
-    fn test_geojson_schema_sets_override() {
-        let builder = GeoJsonSelectBuilder {
-            backend: QueryBackend::Rest {
-                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
-                base_url: "http://localhost".into(),
-                api_key: "key".into(),
-                access_token: None,
-                schema: "public".to_string(),
-            },
-            parts: SqlParts::new(SqlOperation::Select, "public", "cities"),
-            params: ParamStore::new(),
-        };
-        let builder = builder.schema("geo_schema");
-        assert_eq!(builder.parts.schema_override.as_deref(), Some("geo_schema"));
+    fn test_geojson_keeps_select_modifiers() {
+        let builder = builder("http://localhost", "cities", "key")
+            .head()
+            .explain()
+            .no_retry()
+            .count_option(CountOption::Estimated);
+        assert!(builder.parts.head);
+        assert!(builder.parts.explain.is_some());
+        assert!(!builder.parts.retry);
+        assert_eq!(builder.parts.count, CountOption::Estimated);
+    }
+
+    #[tokio::test]
+    async fn test_geojson_execute_invalid_api_key_is_config_error() {
+        let resp = builder("http://127.0.0.1:1", "cities", "bad\nkey")
+            .execute()
+            .await;
+        assert_eq!(resp.status, 0);
+        match resp.error {
+            Some(SupabaseError::Config(msg)) => assert!(msg.contains("apikey"), "{}", msg),
+            other => panic!("expected Config error, got {:?}", other),
+        }
     }
 
     // ---- execute() via wiremock ----
 
     #[tokio::test]
     async fn test_geojson_execute_success() {
-        use wiremock::matchers::{method, path};
+        use wiremock::matchers::{header, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let mock_server = MockServer::start().await;
@@ -217,25 +139,23 @@ mod tests {
         });
         Mock::given(method("GET"))
             .and(path("/rest/v1/cities"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(geojson.clone()))
+            .and(header("accept", "application/geo+json"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-range", "0-0/1")
+                    .set_body_json(geojson.clone()),
+            )
             .mount(&mock_server)
             .await;
 
-        let builder = GeoJsonSelectBuilder {
-            backend: QueryBackend::Rest {
-                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
-                base_url: mock_server.uri().into(),
-                api_key: "test-key".into(),
-                access_token: None,
-                schema: "public".to_string(),
-            },
-            parts: SqlParts::new(SqlOperation::Select, "public", "cities"),
-            params: ParamStore::new(),
-        };
-
-        let result = builder.execute().await;
-        assert!(result.is_ok());
-        let value = result.unwrap();
+        let resp = builder(&mock_server.uri(), "cities", "test-key")
+            .count()
+            .execute()
+            .await;
+        assert!(resp.is_ok(), "{:?}", resp.error);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.count, Some(1));
+        let value = resp.into_data();
         assert_eq!(value["type"], "FeatureCollection");
         assert_eq!(value["features"][0]["properties"]["name"], "Auckland");
     }
@@ -252,23 +172,18 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let builder = GeoJsonSelectBuilder {
-            backend: QueryBackend::Rest {
-                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
-                base_url: mock_server.uri().into(),
-                api_key: "test-key".into(),
-                access_token: None,
-                schema: "public".to_string(),
-            },
-            parts: SqlParts::new(SqlOperation::Select, "public", "nonexistent"),
-            params: ParamStore::new(),
-        };
-
-        let result = builder.execute().await;
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            SupabaseError::PostgRest { status, .. } => {
+        let resp = builder(&mock_server.uri(), "nonexistent", "test-key")
+            .execute()
+            .await;
+        assert!(resp.is_err());
+        assert_eq!(resp.status, 404);
+        assert!(resp.data.is_null());
+        match resp.into_result().unwrap_err() {
+            SupabaseError::PostgRest {
+                status, message, ..
+            } => {
                 assert_eq!(status, 404);
+                assert_eq!(message, "Relation not found");
             }
             other => panic!("Expected PostgRest error, got {:?}", other),
         }
@@ -286,25 +201,36 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let builder = GeoJsonSelectBuilder {
-            backend: QueryBackend::Rest {
-                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
-                base_url: mock_server.uri().into(),
-                api_key: "test-key".into(),
-                access_token: None,
-                schema: "public".to_string(),
-            },
-            parts: SqlParts::new(SqlOperation::Select, "public", "cities"),
-            params: ParamStore::new(),
-        };
-
-        let result = builder.execute().await;
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            SupabaseError::Serialization(msg) => {
+        let resp = builder(&mock_server.uri(), "cities", "test-key")
+            .execute()
+            .await;
+        assert_eq!(resp.status, 200);
+        match resp.error {
+            Some(SupabaseError::Serialization(msg)) => {
                 assert!(msg.contains("Failed to parse GeoJSON"));
             }
             other => panic!("Expected Serialization error, got {:?}", other),
         }
+    }
+
+    #[tokio::test]
+    async fn test_geojson_execute_head_returns_count_only() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("HEAD"))
+            .and(path("/rest/v1/cities"))
+            .respond_with(ResponseTemplate::new(200).insert_header("content-range", "*/3"))
+            .mount(&mock_server)
+            .await;
+
+        let resp = builder(&mock_server.uri(), "cities", "test-key")
+            .head()
+            .execute()
+            .await;
+        assert!(resp.is_ok(), "{:?}", resp.error);
+        assert_eq!(resp.count, Some(3));
+        assert!(resp.data.is_null());
     }
 }

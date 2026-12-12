@@ -17,9 +17,9 @@ members = [
 version = "0.5.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-# Minimum supported Rust version: uuid 1.29 (and so the default dependency
-# resolution) needs 1.89. CI checks the libraries with this toolchain.
-rust-version = "1.89"
+# Minimum supported Rust version: sqlx 0.9 needs 1.94. CI checks the
+# libraries with this toolchain.
+rust-version = "1.94"
 repository = "https://github.com/Brainwires/rust-supabase-client"
 authors = ["Brainwires"]
 
@@ -38,7 +38,7 @@ supabase-client-sdk = { path = "crates/supabase-client-sdk", version = "0.5.0", 
 # Database. No TLS feature here: supabase-client-core's `rustls` / `native-tls`
 # features pick sqlx's TLS backend (`tls-rustls-aws-lc-rs` / `tls-native-tls`)
 # so the whole tree uses one rustls crypto provider (aws-lc-rs).
-sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "json", "time", "uuid"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "json", "time", "uuid"] }
 
 # Async
 tokio = { version = "1", features = ["sync"] }

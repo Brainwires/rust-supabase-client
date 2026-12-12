@@ -1,7 +1,7 @@
 use std::fmt;
 
 use base64::Engine;
-use reqwest::header::HeaderValue;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::Method;
 use serde_json::json;
 use url::Url;
@@ -90,6 +90,10 @@ impl StorageBucketApi {
         }
         if let Some(encoding) = &opts.content_encoding {
             req = req.header("content-encoding", header_value(encoding)?);
+        }
+        let custom = custom_upload_headers(opts)?;
+        if !custom.is_empty() {
+            req = req.headers(custom);
         }
         Ok(req)
     }
@@ -645,7 +649,8 @@ impl StorageBucketApi {
     /// Upload a file using a previously created signed upload URL.
     ///
     /// Honors `content_type` (default `application/octet-stream`),
-    /// `cache_control`, `upsert` and `metadata` from `options`. Returns the
+    /// `cache_control`, `upsert`, `metadata`, `content_encoding` and
+    /// `headers` from `options`. Returns the
     /// object path and the `Key` the server reports.
     ///
     /// Transport errors are returned without the request URL, so the upload
@@ -912,6 +917,30 @@ pub(crate) fn header_value(value: &str) -> Result<HeaderValue, StorageError> {
         .map_err(|e| StorageError::InvalidConfig(format!("Invalid header value: {}", e)))
 }
 
+/// The [`FileOptions::headers`] to send: later pairs replace earlier ones
+/// with the same (case-insensitive) name, and headers this crate sets for
+/// the upload are left out (see [`FileOptions`] for the precedence rules).
+pub(crate) fn custom_upload_headers(opts: &FileOptions) -> Result<HeaderMap, StorageError> {
+    let mut map = HeaderMap::new();
+    for (name, value) in &opts.headers {
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|e| StorageError::InvalidConfig(format!("Invalid header name: {}", e)))?;
+        let value = header_value(value)?;
+        let protected = match name.as_str() {
+            "content-type" | "content-length" | "apikey" | "authorization" => true,
+            "cache-control" => opts.cache_control.is_some(),
+            "x-upsert" => opts.upsert.is_some(),
+            "x-metadata" => opts.metadata.is_some(),
+            "content-encoding" => opts.content_encoding.is_some(),
+            _ => false,
+        };
+        if !protected {
+            map.insert(name, value);
+        }
+    }
+    Ok(map)
+}
+
 /// The storage server expects `x-metadata` to be base64 of the JSON text.
 pub(crate) fn encode_metadata(metadata: &serde_json::Value) -> Result<HeaderValue, StorageError> {
     let json = serde_json::to_string(metadata)?;
@@ -1091,6 +1120,134 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn custom_headers_never_override_crate_headers() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/b/a.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let opts = FileOptions::new()
+            .content_type("text/plain")
+            .cache_control("60")
+            .upsert(true)
+            .metadata(json!({"k": "v"}))
+            .content_encoding("gzip")
+            .header("X-Custom", "first")
+            .header("x-custom", "second")
+            .headers([
+                ("Content-Type", "evil/type"),
+                ("APIKEY", "evil"),
+                ("Authorization", "Bearer evil"),
+                ("cache-control", "no-store"),
+                ("X-Upsert", "false"),
+                ("x-metadata", "evil"),
+                ("content-encoding", "br"),
+                ("content-length", "999"),
+            ]);
+        client(&server)
+            .from("b")
+            .upload("a.txt", b"x".to_vec(), opts)
+            .await
+            .unwrap();
+        let reqs = server.received_requests().await.unwrap();
+        let h = &reqs[0].headers;
+        let all = |name: &str| -> Vec<String> {
+            h.get_all(name)
+                .iter()
+                .map(|v| v.to_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(all("x-custom"), ["second"]);
+        assert_eq!(all("content-type"), ["text/plain"]);
+        assert_eq!(all("apikey"), ["k"]);
+        assert_eq!(all("authorization"), ["Bearer k"]);
+        assert_eq!(all("cache-control"), ["max-age=60"]);
+        assert_eq!(all("x-upsert"), ["true"]);
+        assert_eq!(all("content-encoding"), ["gzip"]);
+        assert_eq!(all("content-length"), ["1"]);
+        assert_eq!(all("x-metadata").len(), 1);
+        assert_ne!(all("x-metadata")[0], "evil");
+    }
+
+    #[tokio::test]
+    async fn custom_headers_fill_unset_options() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/storage/v1/object/b/a.txt"))
+            .and(header("cache-control", "no-store"))
+            .and(header("x-upsert", "true"))
+            .and(header("x-extra", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        client(&server)
+            .from("b")
+            .update(
+                "a.txt",
+                b"x".to_vec(),
+                Some(
+                    FileOptions::new()
+                        .header("Cache-Control", "no-store")
+                        .header("x-upsert", "true")
+                        .header("x-extra", "1"),
+                ),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn custom_headers_sent_with_signed_upload() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/storage/v1/object/upload/sign/b/a.txt"))
+            .and(query_param("token", "t"))
+            .and(header("x-extra", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Key": "b/a.txt"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        client(&server)
+            .from("b")
+            .upload_to_signed_url(
+                "t",
+                "a.txt",
+                b"x".to_vec(),
+                Some(FileOptions::new().header("x-extra", "1")),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_custom_header_is_rejected() {
+        let server = MockServer::start().await;
+        let api = client(&server).from("b");
+        let err = api
+            .upload(
+                "a.txt",
+                b"x".to_vec(),
+                FileOptions::new().header("bad name", "v"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StorageError::InvalidConfig(_)), "{err:?}");
+        let err = api
+            .upload(
+                "a.txt",
+                b"x".to_vec(),
+                FileOptions::new().header("x-ok", "bad\nvalue"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StorageError::InvalidConfig(_)), "{err:?}");
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -311,6 +311,7 @@ impl std::fmt::Debug for AuthClientInner {
 ///
 /// Mirrors the `auth` options of `supabase-js` `createClient`: `storage`,
 /// `storageKey`, `flowType`.
+#[non_exhaustive]
 #[derive(Clone, Default)]
 pub struct AuthClientOptions {
     /// Where the session is persisted. Default: an in-memory [`MemoryStore`].
@@ -1650,8 +1651,8 @@ impl AuthClient {
     /// List the user's enrolled MFA factors, categorized by type.
     ///
     /// Fetches the user object and categorizes its factors: `all` holds
-    /// every factor, `totp` and `phone` only the *verified* ones of that
-    /// type (like `supabase-js`).
+    /// every factor, `totp`, `phone` and `webauthn` only the *verified* ones
+    /// of that type (like `supabase-js`).
     ///
     /// Mirrors `supabase.auth.mfa.listFactors()`.
     pub async fn mfa_list_factors(
@@ -2717,16 +2718,8 @@ fn fill_expires_at(session: &mut Session) {
 pub(crate) async fn parse_gotrue_error(status: u16, resp: reqwest::Response) -> AuthError {
     let body = read_error_body(resp).await;
     match serde_json::from_slice::<GoTrueErrorResponse>(&body) {
-        Ok(err_resp) => AuthError::Api {
-            status,
-            message: err_resp.error_message(),
-            error_code: err_resp.code_str().as_deref().map(AuthErrorCode::from),
-        },
-        Err(_) => AuthError::Api {
-            status,
-            message: format!("HTTP {}", status),
-            error_code: None,
-        },
+        Ok(err_resp) => AuthError::from_gotrue_response(status, err_resp),
+        Err(_) => AuthError::api(status, format!("HTTP {}", status), None),
     }
 }
 
@@ -2763,6 +2756,7 @@ pub(crate) fn is_invalid_refresh_token(err: &AuthError) -> bool {
             status,
             error_code,
             message,
+            ..
         } => {
             let code_says_invalid = matches!(
                 error_code,
@@ -2999,8 +2993,8 @@ fn is_expired(session: &Session) -> bool {
     session.expires_at.is_some_and(|exp| exp <= now_secs())
 }
 
-/// `all` holds every factor; `totp` and `phone` only the verified ones of
-/// that type (like `supabase-js` `listFactors`).
+/// `all` holds every factor; `totp`, `phone` and `webauthn` only the
+/// verified ones of that type (like `supabase-js` `listFactors`).
 fn categorize_factors(all: Vec<Factor>) -> MfaListFactorsResponse {
     let verified_of = |kind: &str| -> Vec<Factor> {
         all.iter()
@@ -3011,6 +3005,7 @@ fn categorize_factors(all: Vec<Factor>) -> MfaListFactorsResponse {
     MfaListFactorsResponse {
         totp: verified_of("totp"),
         phone: verified_of("phone"),
+        webauthn: verified_of("webauthn"),
         all,
     }
 }
@@ -3561,6 +3556,7 @@ mod tests {
                 status,
                 message,
                 error_code,
+                ..
             } => {
                 assert_eq!(status, 422);
                 assert_eq!(message, "Password should be at least 6 characters");
@@ -3595,6 +3591,7 @@ mod tests {
                 status,
                 message,
                 error_code,
+                ..
             } => {
                 assert_eq!(status, 400);
                 assert_eq!(message, "Invalid login credentials");
@@ -3629,6 +3626,7 @@ mod tests {
                 status,
                 message,
                 error_code,
+                ..
             } => {
                 assert_eq!(status, 400);
                 assert!(message.contains("Already Used"));
@@ -3665,6 +3663,7 @@ mod tests {
                 status,
                 message,
                 error_code,
+                ..
             } => {
                 assert_eq!(status, 429);
                 assert_eq!(message, "Rate limit exceeded");
@@ -3705,6 +3704,7 @@ mod tests {
                 status,
                 message,
                 error_code,
+                ..
             } => {
                 assert_eq!(status, 403);
                 assert!(message.contains("expired"));
@@ -3789,6 +3789,7 @@ mod tests {
                 status,
                 message,
                 error_code,
+                ..
             } => {
                 assert_eq!(status, 404);
                 assert!(message.contains("SSO provider"));
@@ -3825,6 +3826,7 @@ mod tests {
                 status,
                 message,
                 error_code,
+                ..
             } => {
                 assert_eq!(status, 422);
                 assert!(message.contains("Identity already exists"));
@@ -3861,6 +3863,7 @@ mod tests {
                 status,
                 message,
                 error_code,
+                ..
             } => {
                 assert_eq!(status, 422);
                 assert!(message.contains("not allowed"));
@@ -3945,6 +3948,7 @@ mod tests {
                 status,
                 message,
                 error_code,
+                ..
             } => {
                 assert_eq!(status, 500);
                 assert_eq!(message, "HTTP 500");
@@ -4265,6 +4269,7 @@ mod tests {
                 status,
                 message,
                 error_code,
+                ..
             } => {
                 assert_eq!(*status, 400);
                 assert!(message.contains("Refresh Token Not Found"), "{}", message);
@@ -6650,8 +6655,9 @@ mod tests {
             factor("t2", "totp", "unverified"),
             factor("p1", "phone", "verified"),
             factor("w1", "webauthn", "verified"),
+            factor("w2", "webauthn", "unverified"),
         ]);
-        assert_eq!(r.all.len(), 4);
+        assert_eq!(r.all.len(), 5);
         assert_eq!(
             r.totp.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
             ["t1"]
@@ -6659,6 +6665,10 @@ mod tests {
         assert_eq!(
             r.phone.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
             ["p1"]
+        );
+        assert_eq!(
+            r.webauthn.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
+            ["w1"]
         );
     }
 

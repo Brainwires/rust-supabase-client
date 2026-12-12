@@ -297,9 +297,9 @@ pub mod prelude {
 
     #[cfg(feature = "query")]
     pub use supabase_client_query::{
-        CountOption, CsvSelectBuilder, ExplainFormat, ExplainOptions, Filterable,
-        GeoJsonSelectBuilder, IsValue, Modifiable, OrderDirection, PatternQuantifier, RpcMethod,
-        SupabaseClientQueryExt, Table, TextSearchType,
+        CountOption, CsvResponse, CsvSelectBuilder, ExplainFormat, ExplainOptions, Filterable,
+        GeoJsonResponse, GeoJsonSelectBuilder, IsValue, Modifiable, OrderDirection,
+        PatternQuantifier, RpcMethod, SupabaseClientQueryExt, Table, TextSearchType,
     };
 
     #[cfg(feature = "derive")]
@@ -551,11 +551,11 @@ mod error_tests {
     #[tokio::test]
     async fn auth_variant() {
         use supabase_client_auth::{AuthError, AuthErrorCode};
-        let e = Error::from(AuthError::Api {
-            status: 400,
-            message: "Invalid login credentials".into(),
-            error_code: Some(AuthErrorCode::InvalidCredentials),
-        });
+        let e = Error::from(AuthError::api(
+            400,
+            "Invalid login credentials",
+            Some(AuthErrorCode::InvalidCredentials),
+        ));
         assert_eq!(e.status(), Some(400));
         assert_eq!(e.code(), Some("invalid_credentials"));
         assert!(!e.is_timeout());

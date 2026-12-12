@@ -95,6 +95,7 @@ impl Stream for FunctionStream {
 
 /// One Server-Sent Event.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SseEvent {
     /// The `event:` field; `"message"` when the event has none.
     pub event: String,

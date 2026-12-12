@@ -360,12 +360,10 @@ fn build_response_from_operation<T>(data: Vec<T>, parts: &SqlParts) -> SupabaseR
         None
     };
 
-    SupabaseResponse {
-        data,
-        error: None,
-        count,
-        status,
-    }
+    let mut resp = SupabaseResponse::ok(data);
+    resp.count = count;
+    resp.status = status;
+    resp
 }
 
 fn parse_count_from_headers(headers: &HeaderMap) -> Option<i64> {
@@ -388,6 +386,12 @@ fn parse_count_from_headers(headers: &HeaderMap) -> Option<i64> {
 }
 
 fn parse_error_response<T>(status_code: u16, body: &str) -> SupabaseResponse<T> {
+    SupabaseResponse::error(parse_error(status_code, body))
+}
+
+/// Turn a PostgREST error response into a [`SupabaseError::PostgRest`],
+/// taking `message` / `code` from the JSON error body when there is one.
+fn parse_error(status_code: u16, body: &str) -> SupabaseError {
     // PostgREST error format: { "message": "...", "code": "...", "details": "...", "hint": "..." }
     if let Ok(error_obj) = serde_json::from_str::<JsonValue>(body) {
         let message = error_obj
@@ -400,14 +404,101 @@ fn parse_error_response<T>(status_code: u16, body: &str) -> SupabaseResponse<T> 
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
-        SupabaseResponse::error(SupabaseError::postgrest(status_code, message, code))
+        SupabaseError::postgrest(status_code, message, code)
     } else {
-        SupabaseResponse::error(SupabaseError::postgrest(
-            status_code,
-            truncate_body(body),
-            None,
-        ))
+        SupabaseError::postgrest(status_code, truncate_body(body), None)
     }
+}
+
+/// A PostgREST response read as raw text, for the `.csv()` / `.geojson()`
+/// output formats.
+pub(crate) struct RawRestResponse {
+    /// HTTP status code.
+    pub(crate) status: u16,
+    /// Total row count from `Content-Range`, when one was requested.
+    pub(crate) count: Option<i64>,
+    /// Response body (empty in head mode).
+    pub(crate) body: String,
+}
+
+/// Execute a PostgREST `GET` (or `HEAD` in head mode) and return the raw
+/// response body, for the non-JSON output formats.
+///
+/// Adds the same auth / schema headers, retry policy and error parsing as
+/// [`execute_rest_with_token`]. On failure the error is paired with the HTTP
+/// status (`0` when no response was received).
+#[allow(clippy::too_many_arguments)]
+#[tracing::instrument(
+    name = "postgrest.request",
+    skip_all,
+    fields(table = %parts.table, status = tracing::field::Empty)
+)]
+pub(crate) async fn execute_rest_raw(
+    http: &HttpClient,
+    url: &str,
+    mut headers: HeaderMap,
+    api_key: &str,
+    access_token: Option<&str>,
+    schema: &str,
+    parts: &SqlParts,
+) -> Result<RawRestResponse, (u16, SupabaseError)> {
+    let method = if parts.head {
+        reqwest::Method::HEAD
+    } else {
+        reqwest::Method::GET
+    };
+    apply_standard_headers(
+        &mut headers,
+        http.default_headers(),
+        &method,
+        api_key,
+        access_token,
+        schema,
+        parts,
+    )
+    .map_err(|e| (0, e))?;
+
+    tracing::debug!("Executing PostgREST request");
+
+    let request = http.request(method, url).headers(headers);
+    let response = send_rest(http, request, parts.retry)
+        .await
+        .map_err(|e| (0, SupabaseError::from(e)))?;
+
+    let status = response.status().as_u16();
+    tracing::Span::current().record("status", status);
+    let count = parse_count_from_headers(response.headers());
+
+    if parts.head {
+        if (200..300).contains(&status) {
+            return Ok(RawRestResponse {
+                status,
+                count,
+                body: String::new(),
+            });
+        }
+        return Err((
+            status,
+            SupabaseError::postgrest(
+                status,
+                format!("HEAD request failed with status {}", status),
+                None,
+            ),
+        ));
+    }
+
+    let body = response
+        .text()
+        .await
+        .map_err(|e| (status, SupabaseError::from(e)))?;
+    if status >= 400 {
+        return Err((status, parse_error(status, &body)));
+    }
+    Ok(RawRestResponse {
+        status,
+        count,
+        body,
+    })
 }
 
 #[cfg(test)]

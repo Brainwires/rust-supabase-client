@@ -47,8 +47,7 @@ pub use channel::{ChannelBuilder, RealtimeChannel};
 pub use client::RealtimeClient;
 pub use error::RealtimeError;
 pub use types::{
-    BroadcastConfig, ChannelState, ColumnInfo, JoinConfig, JoinPayload, PostgresChangePayload,
-    PostgresChangesEvent, PostgresChangesFilter, PresenceConfig, PresenceDiff, PresenceEntry,
+    ChannelState, ColumnInfo, PostgresChangePayload, PostgresChangesEvent, PostgresChangesFilter,
     PresenceMeta, PresenceState, RealtimeConfig, ReconnectConfig, SubscriptionStatus,
 };
 

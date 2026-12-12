@@ -30,6 +30,7 @@ pub fn json_scalar<T: Serialize + ?Sized>(value: &T) -> Result<serde_json::Value
 ///
 /// Every response from the `/graphql/v1` endpoint has this shape.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct GraphqlResponse<T> {
     /// The `data` payload, if any.
     pub data: Option<T>,
@@ -53,6 +54,7 @@ where
 /// `T` is the row type (e.g., `BlogRow`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct Connection<T> {
     /// The edges (rows with their cursors) in this page.
     pub edges: Vec<Edge<T>>,
@@ -65,6 +67,7 @@ pub struct Connection<T> {
 
 /// A single edge in a Relay connection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Edge<T> {
     /// Opaque cursor identifying this edge.
     pub cursor: String,
@@ -75,6 +78,7 @@ pub struct Edge<T> {
 /// Pagination metadata for a Relay connection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct PageInfo {
     /// Whether more rows exist after this page.
     pub has_next_page: bool,
@@ -91,6 +95,7 @@ pub struct PageInfo {
 /// Result of a mutation (insert, update, delete).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct MutationResult<T> {
     /// Number of rows affected by the mutation.
     pub affected_count: i64,

@@ -12,6 +12,7 @@ use crate::types::{
 ///
 /// Matches the `UserAttributes` parameter in Supabase JS `updateUser()`.
 /// `Debug` redacts `password` and `nonce`.
+#[non_exhaustive]
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct UpdateUserParams {
     /// New email address.
@@ -31,6 +32,43 @@ pub struct UpdateUserParams {
     pub nonce: Option<String>,
 }
 
+impl UpdateUserParams {
+    /// Empty params; set what should change with the setters.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the new email address.
+    pub fn email(mut self, email: impl Into<String>) -> Self {
+        self.email = Some(email.into());
+        self
+    }
+
+    /// Set the new phone number (E.164).
+    pub fn phone(mut self, phone: impl Into<String>) -> Self {
+        self.phone = Some(phone.into());
+        self
+    }
+
+    /// Set the new password.
+    pub fn password(mut self, password: impl Into<String>) -> Self {
+        self.password = Some(password.into());
+        self
+    }
+
+    /// Set custom user metadata (replaces `user_metadata`).
+    pub fn data(mut self, data: JsonValue) -> Self {
+        self.data = Some(data);
+        self
+    }
+
+    /// Set the reauthentication nonce for a password change.
+    pub fn nonce(mut self, nonce: impl Into<String>) -> Self {
+        self.nonce = Some(nonce.into());
+        self
+    }
+}
+
 impl fmt::Debug for UpdateUserParams {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UpdateUserParams")
@@ -47,6 +85,7 @@ impl fmt::Debug for UpdateUserParams {
 ///
 /// Matches the `VerifyOtpParams` union type in Supabase JS. `Debug` redacts
 /// `token` and `token_hash`.
+#[non_exhaustive]
 #[derive(Clone, Serialize)]
 pub struct VerifyOtpParams {
     /// The one-time code received by the user.
@@ -227,6 +266,7 @@ impl UpdateUserOptions {
 ///
 /// Matches `AdminUserAttributes` in Supabase JS `admin.createUser()`.
 /// `Debug` redacts `password`.
+#[non_exhaustive]
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct AdminCreateUserParams {
     /// Email address of the new user.
@@ -253,6 +293,61 @@ pub struct AdminCreateUserParams {
     /// Ban duration in Go duration syntax (e.g. `24h`); `none` lifts the ban.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ban_duration: Option<String>,
+}
+
+impl AdminCreateUserParams {
+    /// Empty params; fill them in with the setters.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the email address.
+    pub fn email(mut self, email: impl Into<String>) -> Self {
+        self.email = Some(email.into());
+        self
+    }
+
+    /// Set the phone number (E.164).
+    pub fn phone(mut self, phone: impl Into<String>) -> Self {
+        self.phone = Some(phone.into());
+        self
+    }
+
+    /// Set the password.
+    pub fn password(mut self, password: impl Into<String>) -> Self {
+        self.password = Some(password.into());
+        self
+    }
+
+    /// Mark the email as confirmed (or not).
+    pub fn email_confirm(mut self, email_confirm: bool) -> Self {
+        self.email_confirm = Some(email_confirm);
+        self
+    }
+
+    /// Mark the phone as confirmed (or not).
+    pub fn phone_confirm(mut self, phone_confirm: bool) -> Self {
+        self.phone_confirm = Some(phone_confirm);
+        self
+    }
+
+    /// Set `user_metadata`.
+    pub fn user_metadata(mut self, user_metadata: JsonValue) -> Self {
+        self.user_metadata = Some(user_metadata);
+        self
+    }
+
+    /// Set `app_metadata`.
+    pub fn app_metadata(mut self, app_metadata: JsonValue) -> Self {
+        self.app_metadata = Some(app_metadata);
+        self
+    }
+
+    /// Set the ban duration (Go duration syntax, e.g. `24h`; `none` lifts the ban).
+    pub fn ban_duration(mut self, ban_duration: impl Into<String>) -> Self {
+        self.ban_duration = Some(ban_duration.into());
+        self
+    }
 }
 
 impl fmt::Debug for AdminCreateUserParams {
@@ -301,6 +396,7 @@ fn debug_admin_user_params(
 ///
 /// Matches `AdminUserAttributes` in Supabase JS `admin.updateUserById()`.
 /// `Debug` redacts `password`.
+#[non_exhaustive]
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct AdminUpdateUserParams {
     /// New email address.
@@ -329,6 +425,61 @@ pub struct AdminUpdateUserParams {
     pub ban_duration: Option<String>,
 }
 
+impl AdminUpdateUserParams {
+    /// Empty params; fill them in with the setters.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the email address.
+    pub fn email(mut self, email: impl Into<String>) -> Self {
+        self.email = Some(email.into());
+        self
+    }
+
+    /// Set the phone number (E.164).
+    pub fn phone(mut self, phone: impl Into<String>) -> Self {
+        self.phone = Some(phone.into());
+        self
+    }
+
+    /// Set the password.
+    pub fn password(mut self, password: impl Into<String>) -> Self {
+        self.password = Some(password.into());
+        self
+    }
+
+    /// Mark the email as confirmed (or not).
+    pub fn email_confirm(mut self, email_confirm: bool) -> Self {
+        self.email_confirm = Some(email_confirm);
+        self
+    }
+
+    /// Mark the phone as confirmed (or not).
+    pub fn phone_confirm(mut self, phone_confirm: bool) -> Self {
+        self.phone_confirm = Some(phone_confirm);
+        self
+    }
+
+    /// Set `user_metadata`.
+    pub fn user_metadata(mut self, user_metadata: JsonValue) -> Self {
+        self.user_metadata = Some(user_metadata);
+        self
+    }
+
+    /// Set `app_metadata`.
+    pub fn app_metadata(mut self, app_metadata: JsonValue) -> Self {
+        self.app_metadata = Some(app_metadata);
+        self
+    }
+
+    /// Set the ban duration (Go duration syntax, e.g. `24h`; `none` lifts the ban).
+    pub fn ban_duration(mut self, ban_duration: impl Into<String>) -> Self {
+        self.ban_duration = Some(ban_duration.into());
+        self
+    }
+}
+
 impl fmt::Debug for AdminUpdateUserParams {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         debug_admin_user_params(
@@ -347,6 +498,7 @@ impl fmt::Debug for AdminUpdateUserParams {
 }
 
 /// Parameters for generating a link (admin). `Debug` redacts `password`.
+#[non_exhaustive]
 #[derive(Clone, Serialize)]
 pub struct GenerateLinkParams {
     /// Kind of link to generate.
@@ -409,6 +561,7 @@ impl fmt::Debug for GenerateLinkParams {
 }
 
 /// Types of links that can be generated.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GenerateLinkType {
@@ -434,6 +587,7 @@ pub enum GenerateLinkType {
 /// Parameters for enrolling a new MFA factor.
 ///
 /// Use `MfaEnrollParams::totp()` or `MfaEnrollParams::phone(number)` to create.
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize)]
 pub struct MfaEnrollParams {
     /// Kind of factor to enroll.
@@ -484,6 +638,7 @@ impl MfaEnrollParams {
 }
 
 /// Parameters for verifying an MFA challenge. `Debug` redacts `code`.
+#[non_exhaustive]
 #[derive(Clone, Serialize)]
 pub struct MfaVerifyParams {
     /// ID of the challenge being answered.
@@ -512,6 +667,7 @@ impl MfaVerifyParams {
 }
 
 /// Parameters for creating an MFA challenge.
+#[non_exhaustive]
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct MfaChallengeParams {
     /// Channel for phone factors (sms or whatsapp). Ignored for TOTP.
@@ -519,11 +675,25 @@ pub struct MfaChallengeParams {
     pub channel: Option<OtpChannel>,
 }
 
+impl MfaChallengeParams {
+    /// Empty params (default channel).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the delivery channel for a phone factor's code.
+    pub fn channel(mut self, channel: OtpChannel) -> Self {
+        self.channel = Some(channel);
+        self
+    }
+}
+
 // ─── SSO Params ───────────────────────────────────────────────
 
 /// Parameters for enterprise SAML SSO sign-in.
 ///
 /// Use `SsoSignInParams::domain(d)` or `SsoSignInParams::provider_id(id)` to create.
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize)]
 pub struct SsoSignInParams {
     /// Email domain of the organization to sign in to.
@@ -590,6 +760,7 @@ impl SsoSignInParams {
 ///
 /// Used for native mobile auth (e.g., Google, Apple Sign-In). `Debug`
 /// redacts `id_token`, `access_token` and `nonce`.
+#[non_exhaustive]
 #[derive(Clone, Serialize)]
 pub struct SignInWithIdTokenParams {
     /// Provider that issued the token (e.g. `google`, `apple`).
@@ -643,6 +814,7 @@ impl SignInWithIdTokenParams {
 // ─── Resend Params ────────────────────────────────────────────
 
 /// Type of OTP/confirmation to resend.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResendType {
@@ -668,6 +840,7 @@ impl std::fmt::Display for ResendType {
 }
 
 /// Parameters for resending an OTP or confirmation.
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize)]
 pub struct ResendParams {
     /// Kind of message to resend.
@@ -704,6 +877,7 @@ impl ResendParams {
 // ─── OAuth Client Params ─────────────────────────────────────
 
 /// Parameters for creating an OAuth client (admin).
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize)]
 pub struct CreateOAuthClientParams {
     /// Display name of the OAuth client (required).
@@ -763,6 +937,7 @@ impl CreateOAuthClientParams {
 }
 
 /// Parameters for updating an OAuth client (admin).
+#[non_exhaustive]
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct UpdateOAuthClientParams {
     /// Display name of the OAuth client.
@@ -822,6 +997,7 @@ impl UpdateOAuthClientParams {
 // ─── OAuth Client-Side Flow Params ───────────────────────────
 
 /// Parameters for building an OAuth authorization URL.
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct OAuthAuthorizeUrlParams {
     /// OAuth client identifier.
@@ -881,6 +1057,7 @@ impl OAuthAuthorizeUrlParams {
 /// Parameters for exchanging an authorization code for tokens.
 ///
 /// `Debug` redacts `code`, `client_secret` and `code_verifier`.
+#[non_exhaustive]
 #[derive(Clone)]
 pub struct OAuthTokenExchangeParams {
     /// Authorization code received at the redirect URI.
@@ -944,6 +1121,7 @@ impl OAuthTokenExchangeParams {
 ///
 /// Mirrors `supabase.auth.signUp({ email | phone, password, options })`.
 /// `Debug` redacts `password` and `captcha_token`.
+#[non_exhaustive]
 #[derive(Clone)]
 pub struct SignUpParams {
     /// Email address to sign up with.
@@ -1033,6 +1211,7 @@ impl fmt::Debug for SignUpParams {
 ///
 /// Mirrors `supabase.auth.signInWithPassword({ email | phone, password, options })`.
 /// `Debug` redacts `password` and `captcha_token`.
+#[non_exhaustive]
 #[derive(Clone)]
 pub struct SignInWithPasswordParams {
     /// Email address to sign in with.
@@ -1088,6 +1267,7 @@ impl fmt::Debug for SignInWithPasswordParams {
 ///
 /// Mirrors `supabase.auth.signInWithOtp({ email | phone, options })`.
 /// `Debug` redacts `captcha_token`.
+#[non_exhaustive]
 #[derive(Clone)]
 pub struct SignInWithOtpParams {
     /// Email to send the OTP or magic link to.
@@ -1183,6 +1363,7 @@ impl fmt::Debug for SignInWithOtpParams {
 ///
 /// Mirrors `supabase.auth.signInAnonymously({ options })`. `Debug` redacts
 /// `captcha_token`.
+#[non_exhaustive]
 #[derive(Clone, Default)]
 pub struct SignInAnonymouslyParams {
     /// Metadata for the new anonymous user (`options.data`).
