@@ -5,20 +5,43 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 description = "WASM/TypeScript bindings for supabase-client-sdk"
 readme = "README.md"
 keywords = ["supabase", "wasm", "typescript", "webassembly", "javascript"]
 categories = ["wasm", "web-programming"]
 
+[package.metadata.docs.rs]
+all-features = true
+targets = ["wasm32-unknown-unknown"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["auth", "realtime", "storage", "functions", "graphql", "query"]
+## GoTrue auth client (`client.auth()`).
+auth = ["supabase-client-sdk/auth", "dep:wasm-bindgen-futures"]
+## Realtime WebSocket client (`client.realtime()`).
+realtime = ["supabase-client-sdk/realtime", "dep:wasm-bindgen-futures"]
+## Storage client (`client.storage()`).
+storage = ["supabase-client-sdk/storage", "dep:wasm-bindgen-futures"]
+## Edge Functions client (`client.functions()`).
+functions = ["supabase-client-sdk/functions", "dep:wasm-bindgen-futures"]
+## GraphQL client (`client.graphql()`).
+graphql = ["supabase-client-sdk/graphql", "dep:wasm-bindgen-futures"]
+## PostgREST query methods (`fromSelect`, `fromInsert`, ...).
+query = ["supabase-client-sdk/query", "dep:wasm-bindgen-futures"]
+
 [dependencies]
-supabase-client-sdk = { workspace = true, features = ["full"] }
+# Default features off: each service is pulled in by the feature of the same
+# name above, so bundles can leave out what they do not use.
+supabase-client-sdk = { workspace = true }
 wasm-bindgen.workspace = true
-wasm-bindgen-futures.workspace = true
+# Needed by the `async` bindings of the service features (the `#[wasm_bindgen]`
+# expansion references it); the bare client has none.
+wasm-bindgen-futures = { workspace = true, optional = true }
 js-sys.workspace = true
 serde-wasm-bindgen.workspace = true
 serde.workspace = true

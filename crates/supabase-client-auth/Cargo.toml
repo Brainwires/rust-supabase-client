@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 description = "Auth (GoTrue) client for supabase-client"
 readme = "README.md"
@@ -17,7 +16,13 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["rustls"]
+default = ["rustls", "jwt-verify"]
+## Verify RS256 / ES256 / EdDSA access tokens locally against the project's
+## JWKS in `AuthClient::get_claims` (pure-Rust crypto, builds on wasm32).
+## Without it `get_claims` always validates the token through `GET /user`.
+jwt-verify = ["dep:rsa", "dep:p256", "dep:ed25519-dalek"]
+## `FileStore`: a JSON-file `SessionStore` for CLIs and desktop apps (native only).
+file-store = ["dep:tempfile"]
 ## TLS via rustls (aws-lc-rs crypto, OS trust store). No OpenSSL needed.
 rustls = ["reqwest/rustls", "supabase-client-core/rustls"]
 ## TLS via the platform library (OpenSSL on Linux, SChannel, Secure Transport).
@@ -31,18 +36,30 @@ thiserror.workspace = true
 tracing.workspace = true
 reqwest.workspace = true
 tokio = { workspace = true }
-chrono.workspace = true
-uuid.workspace = true
+time.workspace = true
 url.workspace = true
 base64.workspace = true
 sha2.workspace = true
 rand.workspace = true
+# Default features off: they turn on getrandom (and std), which verification
+# does not need and which does not build for wasm32-unknown-unknown as is.
+# rsa >= 0.10 is not affected by RUSTSEC-2023-0071 (and only public-key
+# operations are used here anyway).
+rsa = { version = "0.10", default-features = false, features = ["pkcs1v15"], optional = true }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"], optional = true }
+ed25519-dalek = { version = "3", default-features = false, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true, features = ["rt", "time"] }
+# `FileStore` writes through an exclusively created, randomly named temp file.
+tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
+# PEM decoding of the fixed RSA test key (tests sign tokens to verify).
+rsa = { version = "0.10", default-features = false, features = ["pkcs1v15", "encoding"] }
 tokio = { workspace = true, features = ["full"] }
 totp-rs = "6"
+# Random file names in the `FileStore` tests.
+uuid.workspace = true
 wiremock.workspace = true
 serde_json.workspace = true

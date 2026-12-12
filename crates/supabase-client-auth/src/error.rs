@@ -1,6 +1,5 @@
 use serde::Deserialize;
 use std::fmt;
-use supabase_client_core::SupabaseError;
 
 /// Error response format from the GoTrue API.
 ///
@@ -53,7 +52,10 @@ impl GoTrueErrorResponse {
 }
 
 /// Auth-specific errors.
+///
+/// `#[non_exhaustive]`: match with a wildcard arm.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum AuthError {
     /// HTTP transport error from reqwest.
     #[error("HTTP error: {0}")]
@@ -96,10 +98,41 @@ pub enum AuthError {
     /// or `..`).
     #[error("Invalid input: {0}")]
     InvalidInput(String),
+
+    /// The [`SessionStore`](crate::SessionStore) failed to read or write.
+    #[error("Session storage error: {0}")]
+    Storage(String),
+
+    /// `exchange_code_for_session` was called in the PKCE flow but no code
+    /// verifier was given and none is in the session store (the flow was not
+    /// started by this client, or the store was cleared).
+    #[error("PKCE code verifier not found in session storage")]
+    PkceVerifierMissing,
+}
+
+impl AuthError {
+    /// The HTTP status of an [`Api`](Self::Api) error.
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Self::Api { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
+    /// The GoTrue error code of an [`Api`](Self::Api) error.
+    pub fn error_code(&self) -> Option<&AuthErrorCode> {
+        match self {
+            Self::Api { error_code, .. } => error_code.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 /// Known GoTrue error codes for programmatic matching.
+///
+/// `#[non_exhaustive]`: GoTrue adds codes; match with a wildcard arm.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AuthErrorCode {
     InvalidCredentials,
     UserNotFound,
@@ -138,41 +171,48 @@ pub enum AuthErrorCode {
     Unknown(String),
 }
 
+impl AuthErrorCode {
+    /// The code as GoTrue spells it (e.g. `invalid_credentials`).
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::InvalidCredentials => "invalid_credentials",
+            Self::UserNotFound => "user_not_found",
+            Self::UserAlreadyExists => "user_already_exists",
+            Self::EmailNotConfirmed => "email_not_confirmed",
+            Self::PhoneNotConfirmed => "phone_not_confirmed",
+            Self::SessionNotFound => "session_not_found",
+            Self::RefreshTokenNotFound => "refresh_token_not_found",
+            Self::OtpExpired => "otp_expired",
+            Self::OtpDisabled => "otp_disabled",
+            Self::WeakPassword => "weak_password",
+            Self::SamePassword => "same_password",
+            Self::ValidationFailed => "validation_failed",
+            Self::OverRequestRateLimit => "over_request_rate_limit",
+            Self::MfaFactorNameConflict => "mfa_factor_name_conflict",
+            Self::MfaFactorNotFound => "mfa_factor_not_found",
+            Self::MfaChallengeExpired => "mfa_challenge_expired",
+            Self::MfaVerificationFailed => "mfa_verification_failed",
+            Self::MfaVerificationRejected => "mfa_verification_rejected",
+            Self::MfaIpAddressMismatch => "mfa_ip_address_mismatch",
+            Self::MfaEnrollNotEnabled => "mfa_enroll_not_enabled",
+            Self::MfaVerifyNotEnabled => "mfa_verify_not_enabled",
+            Self::SsoProviderNotFound => "sso_provider_not_found",
+            Self::SsoDomainAlreadyExists => "sso_domain_already_exists",
+            Self::IdentityAlreadyExists => "identity_already_exists",
+            Self::IdentityNotFound => "identity_not_found",
+            Self::ManualLinkingDisabled => "manual_linking_disabled",
+            Self::SingleIdentityNotDeletable => "single_identity_not_deletable",
+            Self::OAuthClientNotFound => "oauth_client_not_found",
+            Self::OAuthClientAlreadyExists => "oauth_client_already_exists",
+            Self::OAuthInvalidGrant => "oauth_invalid_grant",
+            Self::Unknown(code) => code,
+        }
+    }
+}
+
 impl fmt::Display for AuthErrorCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidCredentials => write!(f, "invalid_credentials"),
-            Self::UserNotFound => write!(f, "user_not_found"),
-            Self::UserAlreadyExists => write!(f, "user_already_exists"),
-            Self::EmailNotConfirmed => write!(f, "email_not_confirmed"),
-            Self::PhoneNotConfirmed => write!(f, "phone_not_confirmed"),
-            Self::SessionNotFound => write!(f, "session_not_found"),
-            Self::RefreshTokenNotFound => write!(f, "refresh_token_not_found"),
-            Self::OtpExpired => write!(f, "otp_expired"),
-            Self::OtpDisabled => write!(f, "otp_disabled"),
-            Self::WeakPassword => write!(f, "weak_password"),
-            Self::SamePassword => write!(f, "same_password"),
-            Self::ValidationFailed => write!(f, "validation_failed"),
-            Self::OverRequestRateLimit => write!(f, "over_request_rate_limit"),
-            Self::MfaFactorNameConflict => write!(f, "mfa_factor_name_conflict"),
-            Self::MfaFactorNotFound => write!(f, "mfa_factor_not_found"),
-            Self::MfaChallengeExpired => write!(f, "mfa_challenge_expired"),
-            Self::MfaVerificationFailed => write!(f, "mfa_verification_failed"),
-            Self::MfaVerificationRejected => write!(f, "mfa_verification_rejected"),
-            Self::MfaIpAddressMismatch => write!(f, "mfa_ip_address_mismatch"),
-            Self::MfaEnrollNotEnabled => write!(f, "mfa_enroll_not_enabled"),
-            Self::MfaVerifyNotEnabled => write!(f, "mfa_verify_not_enabled"),
-            Self::SsoProviderNotFound => write!(f, "sso_provider_not_found"),
-            Self::SsoDomainAlreadyExists => write!(f, "sso_domain_already_exists"),
-            Self::IdentityAlreadyExists => write!(f, "identity_already_exists"),
-            Self::IdentityNotFound => write!(f, "identity_not_found"),
-            Self::ManualLinkingDisabled => write!(f, "manual_linking_disabled"),
-            Self::SingleIdentityNotDeletable => write!(f, "single_identity_not_deletable"),
-            Self::OAuthClientNotFound => write!(f, "oauth_client_not_found"),
-            Self::OAuthClientAlreadyExists => write!(f, "oauth_client_already_exists"),
-            Self::OAuthInvalidGrant => write!(f, "oauth_invalid_grant"),
-            Self::Unknown(code) => write!(f, "{}", code),
-        }
+        f.write_str(self.as_str())
     }
 }
 
@@ -213,12 +253,6 @@ impl From<&str> for AuthErrorCode {
             "oauth_invalid_grant" => Self::OAuthInvalidGrant,
             other => Self::Unknown(other.to_string()),
         }
-    }
-}
-
-impl From<AuthError> for SupabaseError {
-    fn from(err: AuthError) -> Self {
-        SupabaseError::Auth(err.to_string())
     }
 }
 

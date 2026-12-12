@@ -55,6 +55,14 @@ impl CsvSelectBuilder {
 
                 // Override Accept to text/csv
                 headers.insert("Accept", HeaderValue::from_static("text/csv"));
+                // explain(): ask for the plan of the text/csv response instead
+                if let Some(ref opts) = self.parts.explain {
+                    headers.insert(
+                        "Accept",
+                        crate::postgrest::build_explain_accept(opts, "text/csv")
+                            .map_err(SupabaseError::QueryBuilder)?,
+                    );
+                }
 
                 // Standard auth headers
                 use crate::postgrest_execute::{apply_auth_headers, header_value};
@@ -68,18 +76,12 @@ impl CsvSelectBuilder {
                     headers.entry("Accept-Profile").or_insert(profile);
                 }
 
-                let response = http
-                    .get(&url)
-                    .headers(headers)
-                    .send()
-                    .await
-                    .map_err(|e| SupabaseError::Http(e.to_string()))?;
+                let request = http.get(&url).headers(headers);
+                let response =
+                    crate::postgrest_execute::send_rest(http, request, self.parts.retry).await?;
 
                 let status = response.status().as_u16();
-                let body = response
-                    .text()
-                    .await
-                    .map_err(|e| SupabaseError::Http(e.to_string()))?;
+                let body = response.text().await?;
 
                 if status >= 400 {
                     return Err(SupabaseError::postgrest(status, body, None));
@@ -104,7 +106,7 @@ mod tests {
     fn test_csv_builder_modifiable() {
         let mut builder = CsvSelectBuilder {
             backend: QueryBackend::Rest {
-                http: reqwest::Client::new(),
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
                 base_url: "http://localhost".into(),
                 api_key: "key".into(),
                 access_token: None,
@@ -121,7 +123,7 @@ mod tests {
     async fn test_csv_execute_invalid_api_key_is_config_error() {
         let builder = CsvSelectBuilder {
             backend: QueryBackend::Rest {
-                http: reqwest::Client::new(),
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
                 base_url: "http://127.0.0.1:1".into(),
                 api_key: "bad\nkey".into(),
                 access_token: None,
@@ -140,7 +142,7 @@ mod tests {
     fn test_csv_builder_filterable() {
         let builder = CsvSelectBuilder {
             backend: QueryBackend::Rest {
-                http: reqwest::Client::new(),
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
                 base_url: "http://localhost".into(),
                 api_key: "key".into(),
                 access_token: None,
@@ -169,7 +171,7 @@ mod tests {
     fn test_csv_schema_sets_override() {
         let builder = CsvSelectBuilder {
             backend: QueryBackend::Rest {
-                http: reqwest::Client::new(),
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
                 base_url: "http://localhost".into(),
                 api_key: "key".into(),
                 access_token: None,
@@ -199,7 +201,7 @@ mod tests {
 
         let builder = CsvSelectBuilder {
             backend: QueryBackend::Rest {
-                http: reqwest::Client::new(),
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
                 base_url: mock_server.uri().into(),
                 api_key: "test-key".into(),
                 access_token: None,
@@ -231,7 +233,7 @@ mod tests {
 
         let builder = CsvSelectBuilder {
             backend: QueryBackend::Rest {
-                http: reqwest::Client::new(),
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
                 base_url: mock_server.uri().into(),
                 api_key: "test-key".into(),
                 access_token: None,
@@ -265,7 +267,7 @@ mod tests {
 
         let builder = CsvSelectBuilder {
             backend: QueryBackend::Rest {
-                http: reqwest::Client::new(),
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
                 base_url: mock_server.uri().into(),
                 api_key: "test-key".into(),
                 access_token: None,

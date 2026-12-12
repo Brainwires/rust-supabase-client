@@ -1,14 +1,18 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::types::{
-    FactorType, OAuthClientGrantType, OAuthClientResponseType, OtpChannel, OtpType,
+    redact_opt, FactorType, OAuthClientGrantType, OAuthClientResponseType, OtpChannel, OtpType,
+    REDACTED,
 };
 
 /// Parameters for updating the current user.
 ///
 /// Matches the `UserAttributes` parameter in Supabase JS `updateUser()`.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+/// `Debug` redacts `password` and `nonce`.
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub struct UpdateUserParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
@@ -22,10 +26,23 @@ pub struct UpdateUserParams {
     pub nonce: Option<String>,
 }
 
+impl fmt::Debug for UpdateUserParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpdateUserParams")
+            .field("email", &self.email)
+            .field("phone", &self.phone)
+            .field("password", &redact_opt(&self.password))
+            .field("data", &self.data)
+            .field("nonce", &redact_opt(&self.nonce))
+            .finish()
+    }
+}
+
 /// Parameters for verifying an OTP token.
 ///
-/// Matches the `VerifyOtpParams` union type in Supabase JS.
-#[derive(Debug, Clone, Serialize)]
+/// Matches the `VerifyOtpParams` union type in Supabase JS. `Debug` redacts
+/// `token` and `token_hash`.
+#[derive(Clone, Serialize)]
 pub struct VerifyOtpParams {
     pub token: String,
     #[serde(rename = "type")]
@@ -38,10 +55,59 @@ pub struct VerifyOtpParams {
     pub token_hash: Option<String>,
 }
 
+impl VerifyOtpParams {
+    /// Verify a code sent to an email address (`OtpType::Email`,
+    /// `Signup`, `MagicLink`, `Recovery`, `EmailChange`, `Invite`).
+    pub fn email(email: &str, token: &str, otp_type: OtpType) -> Self {
+        Self {
+            token: token.to_string(),
+            otp_type,
+            email: Some(email.to_string()),
+            phone: None,
+            token_hash: None,
+        }
+    }
+
+    /// Verify a code sent to a phone (`OtpType::Sms`, `PhoneChange`).
+    pub fn phone(phone: &str, token: &str, otp_type: OtpType) -> Self {
+        Self {
+            token: token.to_string(),
+            otp_type,
+            email: None,
+            phone: Some(phone.to_string()),
+            token_hash: None,
+        }
+    }
+
+    /// Verify a `token_hash` from an email link (or `admin.generate_link`).
+    pub fn token_hash(token_hash: &str, otp_type: OtpType) -> Self {
+        Self {
+            token: String::new(),
+            otp_type,
+            email: None,
+            phone: None,
+            token_hash: Some(token_hash.to_string()),
+        }
+    }
+}
+
+impl fmt::Debug for VerifyOtpParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifyOtpParams")
+            .field("token", &REDACTED)
+            .field("otp_type", &self.otp_type)
+            .field("email", &self.email)
+            .field("phone", &self.phone)
+            .field("token_hash", &redact_opt(&self.token_hash))
+            .finish()
+    }
+}
+
 /// Parameters for admin user creation.
 ///
 /// Matches `AdminUserAttributes` in Supabase JS `admin.createUser()`.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+/// `Debug` redacts `password`.
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub struct AdminCreateUserParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
@@ -61,10 +127,53 @@ pub struct AdminCreateUserParams {
     pub ban_duration: Option<String>,
 }
 
+impl fmt::Debug for AdminCreateUserParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        debug_admin_user_params(
+            "AdminCreateUserParams",
+            f,
+            &self.email,
+            &self.phone,
+            &self.password,
+            &self.email_confirm,
+            &self.phone_confirm,
+            &self.user_metadata,
+            &self.app_metadata,
+            &self.ban_duration,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn debug_admin_user_params(
+    name: &str,
+    f: &mut fmt::Formatter<'_>,
+    email: &Option<String>,
+    phone: &Option<String>,
+    password: &Option<String>,
+    email_confirm: &Option<bool>,
+    phone_confirm: &Option<bool>,
+    user_metadata: &Option<JsonValue>,
+    app_metadata: &Option<JsonValue>,
+    ban_duration: &Option<String>,
+) -> fmt::Result {
+    f.debug_struct(name)
+        .field("email", email)
+        .field("phone", phone)
+        .field("password", &redact_opt(password))
+        .field("email_confirm", email_confirm)
+        .field("phone_confirm", phone_confirm)
+        .field("user_metadata", user_metadata)
+        .field("app_metadata", app_metadata)
+        .field("ban_duration", ban_duration)
+        .finish()
+}
+
 /// Parameters for admin user update.
 ///
 /// Matches `AdminUserAttributes` in Supabase JS `admin.updateUserById()`.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+/// `Debug` redacts `password`.
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub struct AdminUpdateUserParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
@@ -84,8 +193,25 @@ pub struct AdminUpdateUserParams {
     pub ban_duration: Option<String>,
 }
 
-/// Parameters for generating a link (admin).
-#[derive(Debug, Clone, Serialize)]
+impl fmt::Debug for AdminUpdateUserParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        debug_admin_user_params(
+            "AdminUpdateUserParams",
+            f,
+            &self.email,
+            &self.phone,
+            &self.password,
+            &self.email_confirm,
+            &self.phone_confirm,
+            &self.user_metadata,
+            &self.app_metadata,
+            &self.ban_duration,
+        )
+    }
+}
+
+/// Parameters for generating a link (admin). `Debug` redacts `password`.
+#[derive(Clone, Serialize)]
 pub struct GenerateLinkParams {
     #[serde(rename = "type")]
     pub link_type: GenerateLinkType,
@@ -96,6 +222,49 @@ pub struct GenerateLinkParams {
     pub data: Option<JsonValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub redirect_to: Option<String>,
+}
+
+impl GenerateLinkParams {
+    /// Create params for `link_type` and `email`.
+    pub fn new(link_type: GenerateLinkType, email: &str) -> Self {
+        Self {
+            link_type,
+            email: email.to_string(),
+            password: None,
+            data: None,
+            redirect_to: None,
+        }
+    }
+
+    /// Set the password (for `GenerateLinkType::Signup`).
+    pub fn password(mut self, password: &str) -> Self {
+        self.password = Some(password.to_string());
+        self
+    }
+
+    /// Set user metadata (for `GenerateLinkType::Signup`).
+    pub fn data(mut self, data: JsonValue) -> Self {
+        self.data = Some(data);
+        self
+    }
+
+    /// Set where the link redirects after verification.
+    pub fn redirect_to(mut self, url: &str) -> Self {
+        self.redirect_to = Some(url.to_string());
+        self
+    }
+}
+
+impl fmt::Debug for GenerateLinkParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GenerateLinkParams")
+            .field("link_type", &self.link_type)
+            .field("email", &self.email)
+            .field("password", &redact_opt(&self.password))
+            .field("data", &self.data)
+            .field("redirect_to", &self.redirect_to)
+            .finish()
+    }
 }
 
 /// Types of links that can be generated.
@@ -163,11 +332,20 @@ impl MfaEnrollParams {
     }
 }
 
-/// Parameters for verifying an MFA challenge.
-#[derive(Debug, Clone, Serialize)]
+/// Parameters for verifying an MFA challenge. `Debug` redacts `code`.
+#[derive(Clone, Serialize)]
 pub struct MfaVerifyParams {
     pub challenge_id: String,
     pub code: String,
+}
+
+impl fmt::Debug for MfaVerifyParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MfaVerifyParams")
+            .field("challenge_id", &self.challenge_id)
+            .field("code", &REDACTED)
+            .finish()
+    }
 }
 
 impl MfaVerifyParams {
@@ -252,8 +430,9 @@ impl SsoSignInParams {
 
 /// Parameters for signing in with an external OIDC ID token.
 ///
-/// Used for native mobile auth (e.g., Google, Apple Sign-In).
-#[derive(Debug, Clone, Serialize)]
+/// Used for native mobile auth (e.g., Google, Apple Sign-In). `Debug`
+/// redacts `id_token`, `access_token` and `nonce`.
+#[derive(Clone, Serialize)]
 pub struct SignInWithIdTokenParams {
     pub provider: String,
     #[serde(rename = "id_token")]
@@ -262,6 +441,17 @@ pub struct SignInWithIdTokenParams {
     pub access_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nonce: Option<String>,
+}
+
+impl fmt::Debug for SignInWithIdTokenParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignInWithIdTokenParams")
+            .field("provider", &self.provider)
+            .field("id_token", &REDACTED)
+            .field("access_token", &redact_opt(&self.access_token))
+            .field("nonce", &redact_opt(&self.nonce))
+            .finish()
+    }
 }
 
 impl SignInWithIdTokenParams {
@@ -503,13 +693,27 @@ impl OAuthAuthorizeUrlParams {
 }
 
 /// Parameters for exchanging an authorization code for tokens.
-#[derive(Debug, Clone)]
+///
+/// `Debug` redacts `code`, `client_secret` and `code_verifier`.
+#[derive(Clone)]
 pub struct OAuthTokenExchangeParams {
     pub code: String,
     pub redirect_uri: String,
     pub client_id: String,
     pub client_secret: Option<String>,
     pub code_verifier: Option<String>,
+}
+
+impl fmt::Debug for OAuthTokenExchangeParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthTokenExchangeParams")
+            .field("code", &REDACTED)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &redact_opt(&self.client_secret))
+            .field("code_verifier", &redact_opt(&self.code_verifier))
+            .finish()
+    }
 }
 
 impl OAuthTokenExchangeParams {
@@ -543,9 +747,431 @@ impl OAuthTokenExchangeParams {
     }
 }
 
+// ─── Sign-Up / Sign-In Params ────────────────────────────────
+
+/// Parameters for `sign_up()`.
+///
+/// Mirrors `supabase.auth.signUp({ email | phone, password, options })`.
+/// `Debug` redacts `password` and `captcha_token`.
+#[derive(Clone)]
+pub struct SignUpParams {
+    pub email: Option<String>,
+    pub phone: Option<String>,
+    pub password: String,
+    /// Custom user metadata (`options.data`).
+    pub data: Option<JsonValue>,
+    /// Where the confirmation email links back to (`options.emailRedirectTo`).
+    pub email_redirect_to: Option<String>,
+    /// Captcha token (`options.captchaToken`), sent as
+    /// `gotrue_meta_security.captcha_token`.
+    pub captcha_token: Option<String>,
+    /// Delivery channel for phone sign-up (`options.channel`, default `sms`).
+    pub channel: Option<OtpChannel>,
+}
+
+impl SignUpParams {
+    /// Sign up with an email address and password.
+    pub fn email(email: &str, password: &str) -> Self {
+        Self {
+            email: Some(email.to_string()),
+            phone: None,
+            password: password.to_string(),
+            data: None,
+            email_redirect_to: None,
+            captcha_token: None,
+            channel: None,
+        }
+    }
+
+    /// Sign up with a phone number and password.
+    pub fn phone(phone: &str, password: &str) -> Self {
+        Self {
+            email: None,
+            phone: Some(phone.to_string()),
+            password: password.to_string(),
+            data: None,
+            email_redirect_to: None,
+            captcha_token: None,
+            channel: None,
+        }
+    }
+
+    /// Set custom user metadata.
+    pub fn data(mut self, data: JsonValue) -> Self {
+        self.data = Some(data);
+        self
+    }
+
+    /// Set where the confirmation email links back to.
+    pub fn email_redirect_to(mut self, url: &str) -> Self {
+        self.email_redirect_to = Some(url.to_string());
+        self
+    }
+
+    /// Set the captcha token.
+    pub fn captcha_token(mut self, token: &str) -> Self {
+        self.captcha_token = Some(token.to_string());
+        self
+    }
+
+    /// Set the SMS/WhatsApp channel for phone sign-up.
+    pub fn channel(mut self, channel: OtpChannel) -> Self {
+        self.channel = Some(channel);
+        self
+    }
+}
+
+impl fmt::Debug for SignUpParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignUpParams")
+            .field("email", &self.email)
+            .field("phone", &self.phone)
+            .field("password", &REDACTED)
+            .field("data", &self.data)
+            .field("email_redirect_to", &self.email_redirect_to)
+            .field("captcha_token", &redact_opt(&self.captcha_token))
+            .field("channel", &self.channel)
+            .finish()
+    }
+}
+
+/// Parameters for `sign_in_with_password()`.
+///
+/// Mirrors `supabase.auth.signInWithPassword({ email | phone, password, options })`.
+/// `Debug` redacts `password` and `captcha_token`.
+#[derive(Clone)]
+pub struct SignInWithPasswordParams {
+    pub email: Option<String>,
+    pub phone: Option<String>,
+    pub password: String,
+    pub captcha_token: Option<String>,
+}
+
+impl SignInWithPasswordParams {
+    /// Sign in with an email address and password.
+    pub fn email(email: &str, password: &str) -> Self {
+        Self {
+            email: Some(email.to_string()),
+            phone: None,
+            password: password.to_string(),
+            captcha_token: None,
+        }
+    }
+
+    /// Sign in with a phone number and password.
+    pub fn phone(phone: &str, password: &str) -> Self {
+        Self {
+            email: None,
+            phone: Some(phone.to_string()),
+            password: password.to_string(),
+            captcha_token: None,
+        }
+    }
+
+    /// Set the captcha token.
+    pub fn captcha_token(mut self, token: &str) -> Self {
+        self.captcha_token = Some(token.to_string());
+        self
+    }
+}
+
+impl fmt::Debug for SignInWithPasswordParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignInWithPasswordParams")
+            .field("email", &self.email)
+            .field("phone", &self.phone)
+            .field("password", &REDACTED)
+            .field("captcha_token", &redact_opt(&self.captcha_token))
+            .finish()
+    }
+}
+
+/// Parameters for `sign_in_with_otp()` (magic link / email OTP / SMS OTP).
+///
+/// Mirrors `supabase.auth.signInWithOtp({ email | phone, options })`.
+/// `Debug` redacts `captcha_token`.
+#[derive(Clone)]
+pub struct SignInWithOtpParams {
+    pub email: Option<String>,
+    pub phone: Option<String>,
+    /// Where the magic link lands (`options.emailRedirectTo`). Email only.
+    pub email_redirect_to: Option<String>,
+    /// Whether to create a user if none exists (`options.shouldCreateUser`,
+    /// default `true`).
+    pub should_create_user: Option<bool>,
+    /// Metadata for a user created by this call (`options.data`).
+    pub data: Option<JsonValue>,
+    pub captcha_token: Option<String>,
+    /// Delivery channel for phone OTP (`options.channel`, default `sms`).
+    pub channel: Option<OtpChannel>,
+}
+
+impl SignInWithOtpParams {
+    /// Send a magic link / OTP to an email address.
+    pub fn email(email: &str) -> Self {
+        Self {
+            email: Some(email.to_string()),
+            phone: None,
+            email_redirect_to: None,
+            should_create_user: None,
+            data: None,
+            captcha_token: None,
+            channel: None,
+        }
+    }
+
+    /// Send an OTP to a phone number.
+    pub fn phone(phone: &str) -> Self {
+        Self {
+            email: None,
+            phone: Some(phone.to_string()),
+            email_redirect_to: None,
+            should_create_user: None,
+            data: None,
+            captcha_token: None,
+            channel: None,
+        }
+    }
+
+    /// Set where the magic link lands.
+    pub fn email_redirect_to(mut self, url: &str) -> Self {
+        self.email_redirect_to = Some(url.to_string());
+        self
+    }
+
+    /// Whether to create a user if none exists.
+    pub fn should_create_user(mut self, create: bool) -> Self {
+        self.should_create_user = Some(create);
+        self
+    }
+
+    /// Set metadata for a newly created user.
+    pub fn data(mut self, data: JsonValue) -> Self {
+        self.data = Some(data);
+        self
+    }
+
+    /// Set the captcha token.
+    pub fn captcha_token(mut self, token: &str) -> Self {
+        self.captcha_token = Some(token.to_string());
+        self
+    }
+
+    /// Set the SMS/WhatsApp channel for phone OTP.
+    pub fn channel(mut self, channel: OtpChannel) -> Self {
+        self.channel = Some(channel);
+        self
+    }
+}
+
+impl fmt::Debug for SignInWithOtpParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignInWithOtpParams")
+            .field("email", &self.email)
+            .field("phone", &self.phone)
+            .field("email_redirect_to", &self.email_redirect_to)
+            .field("should_create_user", &self.should_create_user)
+            .field("data", &self.data)
+            .field("captcha_token", &redact_opt(&self.captcha_token))
+            .field("channel", &self.channel)
+            .finish()
+    }
+}
+
+/// Options for `sign_in_anonymously_with()`.
+///
+/// Mirrors `supabase.auth.signInAnonymously({ options })`. `Debug` redacts
+/// `captcha_token`.
+#[derive(Clone, Default)]
+pub struct SignInAnonymouslyParams {
+    /// Metadata for the new anonymous user (`options.data`).
+    pub data: Option<JsonValue>,
+    pub captcha_token: Option<String>,
+}
+
+impl SignInAnonymouslyParams {
+    /// Create empty params.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set metadata for the new anonymous user.
+    pub fn data(mut self, data: JsonValue) -> Self {
+        self.data = Some(data);
+        self
+    }
+
+    /// Set the captcha token.
+    pub fn captcha_token(mut self, token: &str) -> Self {
+        self.captcha_token = Some(token.to_string());
+        self
+    }
+}
+
+impl fmt::Debug for SignInAnonymouslyParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignInAnonymouslyParams")
+            .field("data", &self.data)
+            .field("captcha_token", &redact_opt(&self.captcha_token))
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_redacts_secrets_in_params() {
+        let cases: Vec<(String, &[&str], &[&str])> = vec![
+            (
+                format!(
+                    "{:?}",
+                    UpdateUserParams {
+                        email: Some("a@b.c".into()),
+                        password: Some("PW-SECRET".into()),
+                        nonce: Some("NONCE-SECRET".into()),
+                        ..Default::default()
+                    }
+                ),
+                &["PW-SECRET", "NONCE-SECRET"],
+                &["a@b.c"],
+            ),
+            (
+                format!(
+                    "{:?}",
+                    VerifyOtpParams::email("a@b.c", "OTP-SECRET", OtpType::Email)
+                ),
+                &["OTP-SECRET"],
+                &["a@b.c", "Email"],
+            ),
+            (
+                format!(
+                    "{:?}",
+                    VerifyOtpParams::token_hash("HASH-SECRET", OtpType::Recovery)
+                ),
+                &["HASH-SECRET"],
+                &["Recovery"],
+            ),
+            (
+                format!(
+                    "{:?}",
+                    AdminCreateUserParams {
+                        email: Some("a@b.c".into()),
+                        password: Some("PW-SECRET".into()),
+                        ..Default::default()
+                    }
+                ),
+                &["PW-SECRET"],
+                &["a@b.c"],
+            ),
+            (
+                format!(
+                    "{:?}",
+                    AdminUpdateUserParams {
+                        password: Some("PW-SECRET".into()),
+                        ban_duration: Some("24h".into()),
+                        ..Default::default()
+                    }
+                ),
+                &["PW-SECRET"],
+                &["24h"],
+            ),
+            (
+                format!(
+                    "{:?}",
+                    GenerateLinkParams::new(GenerateLinkType::Signup, "a@b.c")
+                        .password("PW-SECRET")
+                ),
+                &["PW-SECRET"],
+                &["a@b.c", "Signup"],
+            ),
+            (
+                format!("{:?}", MfaVerifyParams::new("ch-1", "123456")),
+                &["123456"],
+                &["ch-1"],
+            ),
+            (
+                format!(
+                    "{:?}",
+                    SignInWithIdTokenParams::new("google", "ID-SECRET")
+                        .access_token("AT-SECRET")
+                        .nonce("NONCE-SECRET")
+                ),
+                &["ID-SECRET", "AT-SECRET", "NONCE-SECRET"],
+                &["google"],
+            ),
+            (
+                format!(
+                    "{:?}",
+                    OAuthTokenExchangeParams::new("CODE-SECRET", "https://app/cb", "client-1")
+                        .client_secret("CS-SECRET")
+                        .code_verifier("CV-SECRET")
+                ),
+                &["CODE-SECRET", "CS-SECRET", "CV-SECRET"],
+                &["client-1", "https://app/cb"],
+            ),
+            (
+                format!(
+                    "{:?}",
+                    SignUpParams::email("a@b.c", "PW-SECRET").captcha_token("CAPTCHA-SECRET")
+                ),
+                &["PW-SECRET", "CAPTCHA-SECRET"],
+                &["a@b.c"],
+            ),
+            (
+                format!(
+                    "{:?}",
+                    SignInWithPasswordParams::phone("+15550100", "PW-SECRET")
+                        .captcha_token("CAPTCHA-SECRET")
+                ),
+                &["PW-SECRET", "CAPTCHA-SECRET"],
+                &["+15550100"],
+            ),
+            (
+                format!(
+                    "{:?}",
+                    SignInWithOtpParams::email("a@b.c").captcha_token("CAPTCHA-SECRET")
+                ),
+                &["CAPTCHA-SECRET"],
+                &["a@b.c"],
+            ),
+            (
+                format!(
+                    "{:?}",
+                    SignInAnonymouslyParams::new().captcha_token("CAPTCHA-SECRET")
+                ),
+                &["CAPTCHA-SECRET"],
+                &["SignInAnonymouslyParams"],
+            ),
+        ];
+        for (dbg, secrets, visible) in cases {
+            for secret in secrets {
+                assert!(!dbg.contains(secret), "{} leaked in {}", secret, dbg);
+            }
+            for v in visible {
+                assert!(dbg.contains(v), "{} missing from {}", v, dbg);
+            }
+        }
+    }
+
+    #[test]
+    fn verify_otp_params_builders_serialize() {
+        let json = serde_json::to_value(VerifyOtpParams::email("a@b.c", "123456", OtpType::Email))
+            .unwrap();
+        assert_eq!(json["email"], "a@b.c");
+        assert_eq!(json["token"], "123456");
+        assert_eq!(json["type"], "email");
+        assert!(json.get("phone").is_none());
+        let json =
+            serde_json::to_value(VerifyOtpParams::phone("+1", "654321", OtpType::Sms)).unwrap();
+        assert_eq!(json["phone"], "+1");
+        assert_eq!(json["type"], "sms");
+        let json =
+            serde_json::to_value(VerifyOtpParams::token_hash("hash", OtpType::MagicLink)).unwrap();
+        assert_eq!(json["token_hash"], "hash");
+        assert_eq!(json["type"], "magiclink");
+    }
 
     #[test]
     fn mfa_enroll_params_totp_builder() {

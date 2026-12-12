@@ -27,6 +27,31 @@
 //!     .returning(&["id", "title"])
 //!     .execute::<BlogRow>().await?;
 //! ```
+//!
+//! # Values, enums and JSON columns
+//!
+//! The builders never inline data values into the query document. Filter
+//! operands, `set` values and inserted objects are sent as typed GraphQL
+//! variables (`$filter: <Type>Filter`, `$set: <Type>UpdateInput!`,
+//! `$objects: [<Type>InsertInput!]!`), so:
+//!
+//! - enum columns take plain strings (`json!({"status": "PUBLISHED"})`);
+//! - `json`/`jsonb` columns take a JSON *string*, as pg_graphql's `JSON`
+//!   scalar requires; use [`json_scalar`] to encode one.
+//!
+//! `<Type>` defaults to the collection name without `Collection`
+//! (`blogCollection` -> `blog`, pg_graphql's default for lower-case tables).
+//! Call `.type_name("Blog")` on the builder when the table's GraphQL type
+//! name differs (quoted mixed-case table names, `inflect_names`, or a
+//! `@graphql({"name": ...})` comment).
+//!
+//! # Nested selections
+//!
+//! Use [`Field`] trees with `select_fields` / `returning_fields` to select
+//! to-one relationships (`Field::object`) and to-many relationships
+//! (`Field::collection`).
+
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod client;
 pub mod error;
@@ -35,6 +60,7 @@ pub mod mutation;
 pub mod order;
 pub mod query;
 pub(crate) mod render;
+pub mod selection;
 pub mod types;
 
 // Re-exports for convenient access
@@ -44,6 +70,7 @@ pub use filter::{FilterOp, GqlFilter, IsValue};
 pub use mutation::{MutationBuilder, MutationKind};
 pub use order::OrderByDirection;
 pub use query::QueryBuilder;
+pub use selection::Field;
 pub use types::*;
 
 use supabase_client_core::SupabaseClient;
@@ -74,7 +101,11 @@ pub trait SupabaseClientGraphqlExt {
 
 impl SupabaseClientGraphqlExt for SupabaseClient {
     fn graphql(&self) -> Result<GraphqlClient, GraphqlError> {
-        Ok(GraphqlClient::new(self.supabase_url(), self.api_key())?
-            .with_session_token(self.access_token_handle()))
+        Ok(GraphqlClient::with_http_client(
+            self.supabase_url(),
+            self.api_key(),
+            self.http().clone(),
+        )?
+        .with_session_token(self.access_token_handle()))
     }
 }

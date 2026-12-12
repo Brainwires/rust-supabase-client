@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 #[cfg(feature = "direct-sql")]
 use sqlx::PgPool;
+use supabase_client_core::HttpClient;
 
 /// Backend for query execution.
 ///
@@ -11,7 +12,9 @@ use sqlx::PgPool;
 pub enum QueryBackend {
     /// PostgREST REST API backend (default).
     Rest {
-        http: reqwest::Client,
+        /// The configured transport (connection pool, global headers,
+        /// timeout and retry policy) of the `SupabaseClient`.
+        http: HttpClient,
         base_url: Arc<str>,
         api_key: Arc<str>,
         /// Access token (JWT) of the signed-in user. When set it is sent as
@@ -80,7 +83,7 @@ mod tests {
     #[test]
     fn test_query_backend_rest_construction() {
         let backend = QueryBackend::Rest {
-            http: reqwest::Client::new(),
+            http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
             base_url: Arc::from("http://localhost:54321"),
             api_key: Arc::from("test-api-key"),
             access_token: None,
@@ -105,7 +108,7 @@ mod tests {
     #[test]
     fn test_query_backend_debug_rest() {
         let backend = QueryBackend::Rest {
-            http: reqwest::Client::new(),
+            http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
             base_url: Arc::from("http://localhost:54321"),
             api_key: Arc::from("secret-key"),
             access_token: None,
@@ -123,7 +126,7 @@ mod tests {
     #[test]
     fn test_query_backend_clone() {
         let backend = QueryBackend::Rest {
-            http: reqwest::Client::new(),
+            http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
             base_url: Arc::from("http://localhost"),
             api_key: Arc::from("key"),
             access_token: None,

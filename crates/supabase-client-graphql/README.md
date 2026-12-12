@@ -8,7 +8,8 @@ GraphQL client for supabase-client, powered by the `pg_graphql` PostgreSQL exten
 
 - **`SupabaseClientGraphqlExt`** extension trait — adds `.graphql()` to `SupabaseClient`
 - **`GraphqlClient`** — HTTP client for the `/graphql/v1` endpoint
-- Raw query execution with variables and operation names
+- Raw query execution with variables and operation names; `execute` returns an error when the response has `errors` (even next to partial `data`), `execute_raw` returns both
+- Nested selections with **`Field`**, and `json_scalar` to encode a value for a `JSON` column
 - Fluent **`QueryBuilder`** for Relay-style collection queries with filtering, ordering, pagination, and total count
 - Fluent **`MutationBuilder`** for insert, update, and delete mutations
 - Rich filter support: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `is`, `like`, `ilike`, `startsWith`, and composable `and`/`or`/`not`

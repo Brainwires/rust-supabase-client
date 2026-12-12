@@ -1,16 +1,16 @@
-use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
 use supabase_client_core::http::{
-    bearer_header, read_body_limited, read_error_body, sensitive_header, BodyReadError,
+    bearer_header, read_body_limited, read_error_body, sensitive_header, BodyReadError, HttpClient,
 };
 use supabase_client_core::AccessToken;
 use tracing::debug;
 use url::Url;
 
-use crate::error::{FunctionsApiErrorResponse, FunctionsError};
+use crate::error::{FunctionsApiErrorResponse, FunctionsError, FunctionsErrorContext};
+use crate::stream::{FunctionStream, SseStream};
 use crate::types::*;
 
 /// HTTP client for Supabase Edge Functions.
@@ -38,7 +38,7 @@ use crate::types::*;
 /// ```
 #[derive(Clone)]
 pub struct FunctionsClient {
-    http: reqwest::Client,
+    http: HttpClient,
     base_url: Url,
     api_key: String,
     /// Overridden auth token (if set via `set_auth`). Shared by clones.
@@ -68,6 +68,25 @@ impl FunctionsClient {
     /// `supabase_url` is the project URL (e.g., `https://your-project.supabase.co`).
     /// `api_key` is the Supabase anon or service_role key.
     pub fn new(supabase_url: &str, api_key: &str) -> Result<Self, FunctionsError> {
+        Self::build(supabase_url, api_key, None)
+    }
+
+    /// Create a functions client that sends its requests through `http`, the
+    /// configured transport of a `SupabaseClient` (connection pool, global
+    /// headers, timeout). `SupabaseClient::functions()` uses this.
+    pub fn with_http_client(
+        supabase_url: &str,
+        api_key: &str,
+        http: HttpClient,
+    ) -> Result<Self, FunctionsError> {
+        Self::build(supabase_url, api_key, Some(http))
+    }
+
+    fn build(
+        supabase_url: &str,
+        api_key: &str,
+        http: Option<HttpClient>,
+    ) -> Result<Self, FunctionsError> {
         let base = supabase_url.trim_end_matches('/');
         let base_url = Url::parse(&format!("{}/functions/v1", base))?;
         if base_url.cannot_be_a_base() {
@@ -92,11 +111,14 @@ impl FunctionsClient {
             })?,
         );
 
-        let builder = reqwest::Client::builder().default_headers(default_headers);
-        // reqwest's wasm backend has no connect timeout
-        #[cfg(not(target_arch = "wasm32"))]
-        let builder = builder.connect_timeout(std::time::Duration::from_secs(10));
-        let http = builder.build().map_err(FunctionsError::Http)?;
+        // Standalone: the crate family's defaults (same-origin redirects only,
+        // so the `apikey` header is never sent to another origin, and a
+        // connect timeout on native targets). Shared: the SupabaseClient's
+        // transport with these headers layered over its global ones.
+        let http = match http {
+            Some(shared) => shared.with_default_headers(default_headers),
+            None => HttpClient::standalone(default_headers).map_err(FunctionsError::Http)?,
+        };
 
         Ok(Self {
             http,
@@ -123,9 +145,11 @@ impl FunctionsClient {
         self
     }
 
-    /// Set a total timeout for each invocation (native targets only; ignored
-    /// on wasm32). There is no total timeout by default, only a 10 s connect
-    /// timeout.
+    /// Set a total timeout for each invocation, overriding the
+    /// `SupabaseClient`'s (`ClientBuilder::timeout`); [`InvokeOptions::timeout`]
+    /// overrides both per call. Without any there is no total timeout, only a
+    /// 10 s connect timeout (native targets). On wasm32 the request is
+    /// aborted through an `AbortController`.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
@@ -195,14 +219,99 @@ impl FunctionsClient {
     /// * [`FunctionsError::RelayError`] if Supabase infrastructure returned an error (x-relay-error: true).
     /// * [`FunctionsError::HttpError`] if the function returned a non-2xx status.
     /// * [`FunctionsError::ResponseTooLarge`] if a size limit is set and exceeded.
-    /// * [`FunctionsError::Http`] on network failure.
+    /// * [`FunctionsError::Http`] on network failure or timeout.
     pub async fn invoke(
         &self,
         function_name: &str,
         options: InvokeOptions,
     ) -> Result<FunctionResponse, FunctionsError> {
-        let url = self.function_url(function_name)?;
+        let response = self.send(function_name, options).await?;
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let body = read_body_limited(response, self.max_response_bytes)
+            .await
+            .map_err(|e| match e {
+                BodyReadError::Http(e) => FunctionsError::Http(e),
+                BodyReadError::TooLarge { limit } => FunctionsError::ResponseTooLarge { limit },
+                // `BodyReadError` is `#[non_exhaustive]`.
+                other => {
+                    FunctionsError::InvalidConfig(format!("unexpected body read error: {other}"))
+                }
+            })?;
+
+        Ok(FunctionResponse::new(status, headers, body))
+    }
+
+    /// Invoke an Edge Function and stream the response body.
+    ///
+    /// Errors are the same as [`invoke`](Self::invoke): a relay error or
+    /// non-2xx status fails before any of the body is streamed. The client's
+    /// response size limit does not apply to the stream; a timeout (from
+    /// [`InvokeOptions::timeout`] or [`with_timeout`](Self::with_timeout))
+    /// covers the whole stream.
+    pub async fn invoke_stream(
+        &self,
+        function_name: &str,
+        options: InvokeOptions,
+    ) -> Result<FunctionStream, FunctionsError> {
+        let response = self.send(function_name, options).await?;
+        Ok(FunctionStream::new(response))
+    }
+
+    /// Invoke an Edge Function that responds with Server-Sent Events
+    /// (`text/event-stream`) and parse the body into [`SseEvent`](crate::SseEvent)s.
+    ///
+    /// Sends `Accept: text/event-stream` unless the options set an `Accept`
+    /// header. See [`invoke_stream`](Self::invoke_stream) for errors and limits.
+    pub async fn invoke_sse(
+        &self,
+        function_name: &str,
+        mut options: InvokeOptions,
+    ) -> Result<SseStream, FunctionsError> {
+        if !options
+            .headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("accept"))
+        {
+            options
+                .headers
+                .insert("accept".to_string(), "text/event-stream".to_string());
+        }
+        Ok(self.invoke_stream(function_name, options).await?.into_sse())
+    }
+
+    /// Build and send the request; turn relay and HTTP errors into
+    /// [`FunctionsError`]s carrying the response context.
+    #[tracing::instrument(name = "functions.invoke", skip_all, fields(function = %function_name, method = %options.method, status = tracing::field::Empty))]
+    async fn send(
+        &self,
+        function_name: &str,
+        options: InvokeOptions,
+    ) -> Result<reqwest::Response, FunctionsError> {
+        let mut url = self.function_url(function_name)?;
         debug!(function = function_name, method = %options.method, "Invoking edge function");
+
+        // Collect the per-request headers in one map so each name has exactly
+        // one value: defaults first, then user headers replace them
+        // (functions-js semantics). reqwest only adds the client's default
+        // headers (apikey, Authorization) for names not set here.
+        let mut headers = HeaderMap::new();
+
+        // Region: `any` sends neither the header nor the query parameter
+        // (functions-js).
+        if let Some(ref region) = options.region {
+            let region = region.to_string();
+            if region != "any" {
+                headers.insert(
+                    "x-region",
+                    HeaderValue::from_str(&region).map_err(|e| {
+                        FunctionsError::InvalidConfig(format!("Invalid region header: {}", e))
+                    })?,
+                );
+                url.query_pairs_mut()
+                    .append_pair("forceFunctionRegion", &region);
+            }
+        }
 
         // Build the request with the correct HTTP method
         let method = match options.method {
@@ -215,15 +324,14 @@ impl FunctionsClient {
             HttpMethod::Head => reqwest::Method::HEAD,
         };
         let mut request = self.http.request(method, url);
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(t) = self.timeout {
+        if let Some(t) = options.timeout.or(self.timeout) {
             request = request.timeout(t);
         }
 
-        // Override Authorization: per-request first, then client-level set_auth,
+        // Authorization: per-request first, then client-level set_auth,
         // then the shared session token, then default (from reqwest default headers)
         if let Some(ref auth) = options.authorization {
-            request = request.header(
+            headers.insert(
                 AUTHORIZATION,
                 sensitive_header(auth).map_err(|e| {
                     FunctionsError::InvalidConfig(format!("Invalid authorization header: {}", e))
@@ -234,7 +342,7 @@ impl FunctionsClient {
             .get()
             .or_else(|| self.session_token.as_ref().and_then(|t| t.get()))
         {
-            request = request.header(
+            headers.insert(
                 AUTHORIZATION,
                 bearer_header(&token).map_err(|e| {
                     FunctionsError::InvalidConfig(format!("Invalid auth override header: {}", e))
@@ -242,57 +350,87 @@ impl FunctionsClient {
             );
         }
 
-        // Set region header if specified
-        if let Some(ref region) = options.region {
-            request = request.header("x-region", region.to_string());
+        // Content-Type and body. A multipart body sets its own Content-Type
+        // (with the boundary) on the request; an explicit override below
+        // still replaces it.
+        let (content_type, body): (Option<String>, Option<reqwest::Body>) = match options.body {
+            InvokeBody::Json(value) => (
+                Some(
+                    options
+                        .content_type
+                        .unwrap_or_else(|| "application/json".to_string()),
+                ),
+                Some(serde_json::to_vec(&value)?.into()),
+            ),
+            InvokeBody::Bytes(bytes) => (
+                Some(
+                    options
+                        .content_type
+                        .unwrap_or_else(|| "application/octet-stream".to_string()),
+                ),
+                Some(bytes.into()),
+            ),
+            InvokeBody::Text(text) => (
+                Some(
+                    options
+                        .content_type
+                        .unwrap_or_else(|| "text/plain".to_string()),
+                ),
+                Some(text.into()),
+            ),
+            InvokeBody::Multipart(form) => {
+                let form = form.into_reqwest()?;
+                request = request.map(|r| r.multipart(form));
+                (options.content_type, None)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            InvokeBody::Stream(stream) => (
+                Some(
+                    options
+                        .content_type
+                        .unwrap_or_else(|| "application/octet-stream".to_string()),
+                ),
+                Some(stream.take().ok_or_else(|| {
+                    FunctionsError::InvalidConfig(
+                        "Streaming request body was already sent".to_string(),
+                    )
+                })?),
+            ),
+            InvokeBody::None => (options.content_type, None),
+        };
+        if let Some(ct) = content_type {
+            headers.insert(
+                reqwest::header::CONTENT_TYPE,
+                HeaderValue::from_str(&ct).map_err(|e| {
+                    FunctionsError::InvalidConfig(format!("Invalid content type: {}", e))
+                })?,
+            );
         }
 
-        // Add custom headers
+        // Custom headers override the defaults above
         for (key, value) in &options.headers {
             let header_name = HeaderName::from_bytes(key.as_bytes()).map_err(|e| {
                 FunctionsError::InvalidConfig(format!("Invalid header name '{}': {}", key, e))
             })?;
-            let header_value = HeaderValue::from_str(value).map_err(|e| {
+            let mut header_value = HeaderValue::from_str(value).map_err(|e| {
                 FunctionsError::InvalidConfig(format!("Invalid header value for '{}': {}", key, e))
             })?;
-            request = request.header(header_name, header_value);
+            if header_name == AUTHORIZATION || header_name == "apikey" {
+                header_value.set_sensitive(true);
+            }
+            headers.insert(header_name, header_value);
         }
 
-        // Set Content-Type and body
-        match options.body {
-            InvokeBody::Json(value) => {
-                let ct = options
-                    .content_type
-                    .as_deref()
-                    .unwrap_or("application/json");
-                request = request
-                    .header(reqwest::header::CONTENT_TYPE, ct)
-                    .body(serde_json::to_vec(&value)?);
-            }
-            InvokeBody::Bytes(bytes) => {
-                let ct = options
-                    .content_type
-                    .as_deref()
-                    .unwrap_or("application/octet-stream");
-                request = request
-                    .header(reqwest::header::CONTENT_TYPE, ct)
-                    .body(bytes);
-            }
-            InvokeBody::Text(text) => {
-                let ct = options.content_type.as_deref().unwrap_or("text/plain");
-                request = request.header(reqwest::header::CONTENT_TYPE, ct).body(text);
-            }
-            InvokeBody::None => {
-                if let Some(ct) = options.content_type {
-                    request = request.header(reqwest::header::CONTENT_TYPE, ct);
-                }
-            }
+        // `headers` replaces same-named headers already on the request
+        // (e.g. a multipart Content-Type).
+        request = request.headers(headers);
+        if let Some(body) = body {
+            request = request.body(body);
         }
 
         // Send the request
         let response = request.send().await?;
 
-        // Collect response headers (lowercased keys)
         let status = response.status().as_u16();
         let is_relay_error = response
             .headers()
@@ -301,33 +439,29 @@ impl FunctionsClient {
             .map(|v| v == "true")
             .unwrap_or(false);
 
-        let mut resp_headers = HashMap::new();
-        for (name, value) in response.headers() {
-            if let Ok(v) = value.to_str() {
-                resp_headers.insert(name.as_str().to_string(), v.to_string());
-            }
-        }
-
         // Check for errors (error bodies are truncated to 64 KiB)
         if is_relay_error || status >= 400 {
+            let resp_headers = response.headers().clone();
             let body = read_error_body(response).await;
             let message = parse_error_message(&body);
+            let context = Box::new(FunctionsErrorContext::new(status, resp_headers, body));
             if is_relay_error {
-                debug!(status, message = %message, "Relay error from edge function");
-                return Err(FunctionsError::RelayError { status, message });
+                debug!(status, "Relay error from edge function");
+                return Err(FunctionsError::RelayError {
+                    status,
+                    message,
+                    context,
+                });
             }
-            debug!(status, message = %message, "HTTP error from edge function");
-            return Err(FunctionsError::HttpError { status, message });
+            debug!(status, "HTTP error from edge function");
+            return Err(FunctionsError::HttpError {
+                status,
+                message,
+                context,
+            });
         }
 
-        let body = read_body_limited(response, self.max_response_bytes)
-            .await
-            .map_err(|e| match e {
-                BodyReadError::Http(e) => FunctionsError::Http(e),
-                BodyReadError::TooLarge { limit } => FunctionsError::ResponseTooLarge { limit },
-            })?;
-
-        Ok(FunctionResponse::new(status, resp_headers, body))
+        Ok(response)
     }
 }
 
@@ -445,7 +579,9 @@ mod tests {
             .await
             .unwrap_err();
         match err {
-            FunctionsError::RelayError { status, message } => {
+            FunctionsError::RelayError {
+                status, message, ..
+            } => {
                 assert_eq!(status, 500);
                 assert_eq!(message, "Function not found");
             }
@@ -471,7 +607,9 @@ mod tests {
             .await
             .unwrap_err();
         match err {
-            FunctionsError::HttpError { status, message } => {
+            FunctionsError::HttpError {
+                status, message, ..
+            } => {
                 assert_eq!(status, 404);
                 assert_eq!(message, "Not Found");
             }
@@ -528,6 +666,62 @@ mod tests {
             .header("x-custom-two", "beta");
         let resp = client.invoke("custom", opts).await.unwrap();
         assert_eq!(resp.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn wiremock_custom_headers_override_defaults_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/functions/v1/custom"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server);
+        // set_auth and the JSON body both set defaults the user overrides.
+        client.set_auth("override-token");
+        let opts = InvokeOptions::new()
+            .body(serde_json::json!({"a": 1}))
+            .header("Content-Type", "application/vnd.custom+json")
+            .header("Authorization", "Bearer user-token")
+            .header("apikey", "user-key");
+        client.invoke("custom", opts).await.unwrap();
+
+        let reqs = server.received_requests().await.unwrap();
+        let values = |name: &str| -> Vec<String> {
+            reqs[0]
+                .headers
+                .get_all(name)
+                .iter()
+                .map(|v| v.to_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(values("content-type"), ["application/vnd.custom+json"]);
+        assert_eq!(values("authorization"), ["Bearer user-token"]);
+        assert_eq!(values("apikey"), ["user-key"]);
+    }
+
+    #[tokio::test]
+    async fn wiremock_per_request_authorization_sent_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/functions/v1/custom"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server);
+        client.set_auth("override-token");
+        let opts = InvokeOptions::new()
+            .authorization("Bearer per-request")
+            .body(serde_json::json!({"a": 1}));
+        client.invoke("custom", opts).await.unwrap();
+
+        let reqs = server.received_requests().await.unwrap();
+        let auth: Vec<_> = reqs[0].headers.get_all("authorization").iter().collect();
+        assert_eq!(auth, ["Bearer per-request"]);
+        let ct: Vec<_> = reqs[0].headers.get_all("content-type").iter().collect();
+        assert_eq!(ct, ["application/json"]);
     }
 
     #[tokio::test]
@@ -787,7 +981,9 @@ mod tests {
             .await
             .unwrap_err();
         match err {
-            FunctionsError::HttpError { status, message } => {
+            FunctionsError::HttpError {
+                status, message, ..
+            } => {
                 assert_eq!(status, 500);
                 assert_eq!(
                     message.len(),
@@ -796,5 +992,300 @@ mod tests {
             }
             other => panic!("{:?}", other),
         }
+    }
+
+    // ─── Error context, regions, bodies, streaming, timeouts ─
+
+    #[tokio::test]
+    async fn http_error_keeps_context() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/functions/v1/fail"))
+            .respond_with(
+                ResponseTemplate::new(422)
+                    .append_header("set-cookie", "a=1")
+                    .append_header("set-cookie", "b=2")
+                    .append_header("x-request-id", "req-1")
+                    .set_body_json(serde_json::json!({"message": "Invalid", "code": "E42"})),
+            )
+            .mount(&server)
+            .await;
+        let err = mock_client(&server)
+            .invoke("fail", InvokeOptions::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), Some(422));
+        assert!(!err.is_fetch_error());
+        let FunctionsError::HttpError {
+            message, context, ..
+        } = &err
+        else {
+            panic!("{:?}", err)
+        };
+        assert_eq!(message, "Invalid");
+        assert_eq!(context.status(), 422);
+        assert_eq!(context.header("X-Request-Id"), Some("req-1"));
+        assert_eq!(context.header_all("set-cookie"), ["a=1", "b=2"]);
+        let body: serde_json::Value = context.json().unwrap();
+        assert_eq!(body["code"], "E42");
+        assert!(context.text().contains("E42"));
+    }
+
+    #[tokio::test]
+    async fn relay_error_keeps_context() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/functions/v1/relay"))
+            .respond_with(
+                ResponseTemplate::new(502)
+                    .insert_header("x-relay-error", "true")
+                    .set_body_string("upstream down"),
+            )
+            .mount(&server)
+            .await;
+        let err = mock_client(&server)
+            .invoke("relay", InvokeOptions::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, FunctionsError::RelayError { .. }),
+            "{:?}",
+            err
+        );
+        let ctx = err.context().unwrap();
+        assert_eq!(ctx.header("x-relay-error"), Some("true"));
+        assert_eq!(ctx.text(), "upstream down");
+    }
+
+    #[tokio::test]
+    async fn error_context_body_is_truncated() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("e".repeat(1 << 20)))
+            .mount(&server)
+            .await;
+        let err = mock_client(&server)
+            .invoke("big-error", InvokeOptions::new())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.context().unwrap().body().len(),
+            supabase_client_core::http::MAX_ERROR_BODY_BYTES
+        );
+    }
+
+    #[tokio::test]
+    async fn transport_failure_is_fetch_error() {
+        // Bind then drop a listener so the port is (very likely) closed.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let f = FunctionsClient::new(&format!("http://127.0.0.1:{}", port), "k").unwrap();
+        let err = f.invoke("x", InvokeOptions::new()).await.unwrap_err();
+        assert!(err.is_fetch_error(), "{:?}", err);
+        assert!(err.context().is_none());
+        assert_eq!(err.status(), None);
+    }
+
+    #[tokio::test]
+    async fn region_sets_header_and_query_param() {
+        let s = catch_all().await;
+        let f = mock_client(&s);
+        f.invoke("r", InvokeOptions::new().region(FunctionRegion::EuWest2))
+            .await
+            .unwrap();
+        f.invoke("r", InvokeOptions::new().region(FunctionRegion::Any))
+            .await
+            .unwrap();
+        f.invoke("r", InvokeOptions::new()).await.unwrap();
+        let reqs = s.received_requests().await.unwrap();
+        assert_eq!(reqs[0].headers.get("x-region").unwrap(), "eu-west-2");
+        assert_eq!(reqs[0].url.query(), Some("forceFunctionRegion=eu-west-2"));
+        assert_eq!(reqs[0].url.path(), "/functions/v1/r");
+        for r in &reqs[1..] {
+            assert!(r.headers.get("x-region").is_none());
+            assert!(r.url.query().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn response_keeps_repeated_headers() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .append_header("set-cookie", "a=1")
+                    .append_header("set-cookie", "b=2"),
+            )
+            .mount(&server)
+            .await;
+        let resp = mock_client(&server)
+            .invoke("cookies", InvokeOptions::new())
+            .await
+            .unwrap();
+        assert_eq!(resp.header_all("set-cookie"), ["a=1", "b=2"]);
+        assert_eq!(resp.header_map().get_all("set-cookie").iter().count(), 2);
+        assert!(resp.headers().contains_key("set-cookie"));
+    }
+
+    #[tokio::test]
+    async fn multipart_body() {
+        let s = catch_all().await;
+        let f = mock_client(&s);
+        let form = MultipartForm::new().text("name", "avatar").part(
+            "file",
+            MultipartPart::bytes(b"PNGDATA".to_vec())
+                .file_name("a.png")
+                .mime("image/png"),
+        );
+        f.invoke("up", InvokeOptions::new().body_multipart(form.clone()))
+            .await
+            .unwrap();
+        f.invoke(
+            "up",
+            InvokeOptions::new()
+                .body_multipart(form)
+                .header("Content-Type", "multipart/form-data; boundary=custom"),
+        )
+        .await
+        .unwrap();
+        let reqs = s.received_requests().await.unwrap();
+        let ct: Vec<_> = reqs[0].headers.get_all("content-type").iter().collect();
+        assert_eq!(ct.len(), 1);
+        let ct = ct[0].to_str().unwrap();
+        let boundary = ct
+            .strip_prefix("multipart/form-data; boundary=")
+            .unwrap_or_else(|| panic!("{}", ct));
+        let body = String::from_utf8_lossy(&reqs[0].body);
+        assert!(body.contains(boundary));
+        assert!(body.contains("name=\"name\""), "{}", body);
+        assert!(body.contains("avatar"));
+        assert!(body.contains("filename=\"a.png\""), "{}", body);
+        assert!(body.contains("Content-Type: image/png"), "{}", body);
+        assert!(body.contains("PNGDATA"));
+        let ct: Vec<_> = reqs[1].headers.get_all("content-type").iter().collect();
+        assert_eq!(ct, ["multipart/form-data; boundary=custom"]);
+    }
+
+    #[tokio::test]
+    async fn streaming_request_body() {
+        let s = catch_all().await;
+        let f = mock_client(&s);
+        let chunks: Vec<Result<Vec<u8>, std::io::Error>> = vec![
+            Ok(b"hello ".to_vec()),
+            Ok(b"streamed ".to_vec()),
+            Ok(b"world".to_vec()),
+        ];
+        let opts =
+            InvokeOptions::new().body_stream(StreamBody::new(futures_util::stream::iter(chunks)));
+        let clone = opts.clone();
+        f.invoke("s", opts).await.unwrap();
+        let reqs = s.received_requests().await.unwrap();
+        assert_eq!(reqs[0].body, b"hello streamed world");
+        assert_eq!(
+            reqs[0].headers.get("content-type").unwrap(),
+            "application/octet-stream"
+        );
+        // The stream is one-shot; a clone cannot send it again.
+        let err = f.invoke("s", clone).await.unwrap_err();
+        assert!(matches!(err, FunctionsError::InvalidConfig(_)), "{:?}", err);
+    }
+
+    #[tokio::test]
+    async fn invoke_stream_yields_body() {
+        use futures_util::StreamExt;
+        let server = MockServer::start().await;
+        let payload = vec![7u8; 200_000];
+        Mock::given(method("POST"))
+            .and(path("/functions/v1/dl"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-a", "1")
+                    .set_body_bytes(payload.clone()),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/functions/v1/nope"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("missing"))
+            .mount(&server)
+            .await;
+        // The size cap does not apply to streams.
+        let f = mock_client(&server).with_max_response_size(Some(10));
+        let mut stream = f.invoke_stream("dl", InvokeOptions::new()).await.unwrap();
+        assert_eq!(stream.status(), 200);
+        assert_eq!(stream.header("X-A"), Some("1"));
+        let mut got = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            got.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(got, payload);
+
+        let err = f
+            .invoke_stream("nope", InvokeOptions::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), Some(404));
+        assert_eq!(err.context().unwrap().text(), "missing");
+    }
+
+    #[tokio::test]
+    async fn invoke_sse_parses_events() {
+        use futures_util::StreamExt;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/functions/v1/events"))
+            .and(header("accept", "text/event-stream"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(
+                        ": hi\n\ndata: {\"n\":1}\n\nevent: done\nid: 2\ndata: bye\ndata: now\n\n",
+                    ),
+            )
+            .mount(&server)
+            .await;
+        let events: Vec<crate::SseEvent> = mock_client(&server)
+            .invoke_sse("events", InvokeOptions::new())
+            .await
+            .unwrap()
+            .map(|e| e.unwrap())
+            .collect()
+            .await;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event, "message");
+        let v: serde_json::Value = events[0].json().unwrap();
+        assert_eq!(v["n"], 1);
+        assert_eq!(events[1].event, "done");
+        assert_eq!(events[1].data, "bye\nnow");
+        assert_eq!(events[1].id.as_deref(), Some("2"));
+    }
+
+    #[tokio::test]
+    async fn per_invoke_timeout() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(400)))
+            .mount(&server)
+            .await;
+        let f = mock_client(&server).with_timeout(Duration::from_millis(50));
+        let err = f.invoke("slow", InvokeOptions::new()).await.unwrap_err();
+        assert!(err.is_timeout() && err.is_fetch_error(), "{:?}", err);
+        let err = mock_client(&server)
+            .invoke(
+                "slow",
+                InvokeOptions::new().timeout(Duration::from_millis(50)),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.is_timeout(), "{:?}", err);
+        // The per-invoke timeout overrides the client's.
+        let resp = f
+            .invoke("slow", InvokeOptions::new().timeout(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
     }
 }

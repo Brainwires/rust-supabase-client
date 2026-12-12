@@ -30,7 +30,7 @@ struct City {
 
 fn unreachable_backend() -> QueryBackend {
     QueryBackend::Rest {
-        http: reqwest::Client::new(),
+        http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
         // Port 9 (discard): if a request were sent it would fail with a
         // connection error, not the primary key error checked below.
         base_url: Arc::from("http://127.0.0.1:9"),
@@ -62,4 +62,102 @@ async fn update_without_primary_key_is_rejected() {
         .await;
     let err = resp.error.expect("update without a primary key must fail");
     assert!(err.to_string().contains("primary key"), "{err}");
+}
+
+#[allow(dead_code)] // generated/skipped columns are only read by the database
+#[derive(Debug, Clone, serde::Deserialize, Table)]
+#[table(name = "posts")]
+struct Post {
+    #[primary_key(auto_generate)]
+    id: i64,
+    title: String,
+    #[column(auto_generate)]
+    created_at: String,
+    #[column(read_only)]
+    comment_count: i64,
+    #[column(skip)]
+    #[serde(skip)]
+    cached: Option<String>,
+}
+
+#[test]
+fn auto_generate_and_read_only_columns_are_not_written() {
+    assert_eq!(
+        Post::column_names(),
+        &["id", "title", "created_at", "comment_count"]
+    );
+    assert_eq!(Post::insertable_columns(), &["title"]);
+    assert_eq!(Post::updatable_columns(), vec!["title"]);
+    let post = Post {
+        id: 1,
+        title: "t".into(),
+        created_at: "now".into(),
+        comment_count: 3,
+        cached: None,
+    };
+    assert_eq!(post.bind_update().len(), 1);
+    assert_eq!(post.bind_insert().len(), 1);
+    assert_eq!(post.bind_primary_key().len(), 1);
+}
+
+#[derive(Debug, Clone, serde::Deserialize, Table)]
+#[serde(rename_all = "camelCase")]
+struct HTTPLog {
+    #[primary_key]
+    request_id: String,
+    #[serde(rename = "Status")]
+    status_code: i32,
+}
+
+#[test]
+fn names_follow_serde_and_acronyms() {
+    assert_eq!(HTTPLog::table_name(), "http_log");
+    assert_eq!(HTTPLog::column_names(), &["requestId", "Status"]);
+    assert_eq!(HTTPLog::field_to_column("status_code"), Some("Status"));
+    assert_eq!(HTTPLog::column_to_field("requestId"), Some("request_id"));
+}
+
+#[derive(Debug, Clone, serde::Deserialize, Table)]
+#[table(name = "tagged")]
+// The bounds the Table impl needs go in the struct's where clause (the
+// derive copies it); `bound = ""` stops serde from adding a second,
+// ambiguous `T: Deserialize` bound.
+#[serde(bound = "")]
+struct Tagged<T>
+where
+    T: Clone + Send + supabase_client_query::IntoSqlParam + serde::de::DeserializeOwned,
+{
+    #[primary_key]
+    id: i32,
+    value: T,
+}
+
+#[test]
+fn generic_structs_are_supported() {
+    assert_eq!(Tagged::<String>::table_name(), "tagged");
+    let row = Tagged {
+        id: 1,
+        value: "x".to_string(),
+    };
+    assert_eq!(row.bind_update().len(), 1);
+}
+
+/// Typed update sets only the updatable columns.
+#[tokio::test]
+async fn typed_update_skips_generated_columns() {
+    let post = Post {
+        id: 1,
+        title: "t".into(),
+        created_at: "now".into(),
+        comment_count: 3,
+        cached: None,
+    };
+    // A closed port: the request fails, but building it must not. Only the
+    // error kind tells us the builder accepted the update.
+    let resp = TypedQueryBuilder::<Post>::new(unreachable_backend(), "public".into())
+        .update(&post)
+        .execute()
+        .await;
+    let err = resp.error.expect("the request cannot succeed");
+    assert!(!err.to_string().contains("primary key"), "{err}");
 }

@@ -41,7 +41,8 @@ impl<T> SelectBuilder<T> {
         self
     }
 
-    /// Wrap the SELECT in `EXPLAIN (ANALYZE, FORMAT JSON)`.
+    /// Return the query plan instead of rows, with the default
+    /// [`ExplainOptions`] (`EXPLAIN (FORMAT JSON)`, no `ANALYZE`).
     pub fn explain(mut self) -> Self {
         self.parts.explain = Some(ExplainOptions::default());
         self
@@ -53,7 +54,9 @@ impl<T> SelectBuilder<T> {
         self
     }
 
-    /// Switch to head/count-only mode.
+    /// Switch to head/count-only mode (`HEAD` request, no rows). The count
+    /// uses the strategy chosen with
+    /// [`count_option`](Modifiable::count_option), exact when none was set.
     pub fn head(mut self) -> Self {
         self.parts.head = true;
         self
@@ -146,7 +149,7 @@ mod tests {
     fn make_select_builder() -> SelectBuilder<JsonValue> {
         SelectBuilder {
             backend: QueryBackend::Rest {
-                http: reqwest::Client::new(),
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
                 base_url: Arc::from("http://localhost"),
                 api_key: Arc::from("test-key"),
                 access_token: None,
@@ -173,7 +176,7 @@ mod tests {
     fn test_explain_sets_default_options() {
         let builder = make_select_builder().explain();
         let opts = builder.parts.explain.as_ref().unwrap();
-        assert!(opts.analyze);
+        assert!(!opts.analyze);
         assert!(!opts.verbose);
         assert_eq!(opts.format, ExplainFormat::Json);
     }
@@ -184,6 +187,7 @@ mod tests {
             analyze: false,
             verbose: true,
             format: ExplainFormat::Text,
+            ..Default::default()
         };
         let builder = make_select_builder().explain_with(opts);
         let actual = builder.parts.explain.as_ref().unwrap();
@@ -228,7 +232,7 @@ mod tests {
 
         let builder: SelectBuilder<JsonValue> = SelectBuilder {
             backend: QueryBackend::Rest {
-                http: reqwest::Client::new(),
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
                 base_url: Arc::from(mock_server.uri().as_str()),
                 api_key: Arc::from("test-key"),
                 access_token: None,
@@ -257,7 +261,7 @@ mod tests {
 
         let builder: SelectBuilder<JsonValue> = SelectBuilder {
             backend: QueryBackend::Rest {
-                http: reqwest::Client::new(),
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
                 base_url: Arc::from(mock_server.uri().as_str()),
                 api_key: Arc::from("test-key"),
                 access_token: None,
@@ -287,7 +291,7 @@ mod tests {
 
         let builder: SelectBuilder<JsonValue> = SelectBuilder {
             backend: QueryBackend::Rest {
-                http: reqwest::Client::new(),
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
                 base_url: Arc::from(mock_server.uri().as_str()),
                 api_key: Arc::from("test-key"),
                 access_token: None,
@@ -325,7 +329,7 @@ mod tests {
 
         let builder: SelectBuilder<JsonValue> = SelectBuilder {
             backend: QueryBackend::Rest {
-                http: reqwest::Client::new(),
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
                 base_url: Arc::from(mock_server.uri().as_str()),
                 api_key: Arc::from("test-key"),
                 access_token: None,

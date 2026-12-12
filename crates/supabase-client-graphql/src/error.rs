@@ -1,5 +1,4 @@
 use serde::Deserialize;
-use supabase_client_core::SupabaseError;
 
 /// A single error entry from the GraphQL `errors` array.
 #[derive(Debug, Clone, Deserialize)]
@@ -28,6 +27,7 @@ impl std::fmt::Display for GraphqlApiError {
 
 /// GraphQL-specific errors.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum GraphqlError {
     /// HTTP transport error from reqwest.
     #[error("HTTP error: {0}")]
@@ -65,12 +65,6 @@ fn format_errors(errors: &[GraphqlApiError]) -> String {
         .map(|e| e.message.as_str())
         .collect::<Vec<_>>()
         .join("; ")
-}
-
-impl From<GraphqlError> for SupabaseError {
-    fn from(err: GraphqlError) -> Self {
-        SupabaseError::GraphQL(err.to_string())
-    }
 }
 
 #[cfg(test)]
@@ -115,19 +109,6 @@ mod tests {
             err.to_string(),
             "GraphQL errors: field not found; type mismatch"
         );
-    }
-
-    #[test]
-    fn error_converts_to_supabase_error() {
-        let err = GraphqlError::HttpError {
-            status: 500,
-            message: "Internal".into(),
-        };
-        let supa: SupabaseError = err.into();
-        match supa {
-            SupabaseError::GraphQL(msg) => assert!(msg.contains("Internal")),
-            other => panic!("Expected GraphQL variant, got: {:?}", other),
-        }
     }
 
     #[test]

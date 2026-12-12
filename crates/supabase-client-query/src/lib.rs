@@ -10,10 +10,20 @@
 //! instead** and enable the `query` feature (on by default), which re-exports
 //! this crate.
 //!
+//! ## Transport
+//!
+//! Queries made through a `SupabaseClient` use its configured transport
+//! (`client.http()`: connection pool, global headers, timeout) and its
+//! `RetryConfig`: `GET` / `HEAD` requests are retried on `503` / `520` and
+//! connect / timeout errors unless the query calls `.no_retry()`. Mutations
+//! are sent once.
+//!
 //! ## Features
 //!
 //! - `direct-sql` — Execute queries directly against PostgreSQL via sqlx
 //!   instead of going through PostgREST.
+
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod backend;
 pub mod builder;
@@ -45,15 +55,23 @@ pub use filter::{FilterCollector, Filterable};
 pub use geojson_select::GeoJsonSelectBuilder;
 pub use insert::InsertBuilder;
 pub use modifier::Modifiable;
-pub use rpc::{RpcBuilder, TypedRpcBuilder};
+pub use rpc::{RpcBuilder, RpcMethod, TypedRpcBuilder};
 pub use select::SelectBuilder;
-pub use sql::*;
 pub use table::Table;
 pub use update::UpdateBuilder;
 pub use upsert::UpsertBuilder;
 
-// Re-export Phase 10 types for convenience
-pub use sql::{CountOption, ExplainFormat, ExplainOptions};
+/// The `time` crate used by [`SqlParam`]'s date/time variants and their
+/// [`IntoSqlParam`] impls, re-exported so callers need not match its version.
+pub use time;
+
+// User-facing value and option types of the query builder. The rest of
+// `sql` (`SqlParts`, `ParamStore`, the filter enums, the validators) is an
+// implementation detail: reachable through `sql::` for tests, `#[doc(hidden)]`.
+pub use sql::{
+    CountOption, ExplainFormat, ExplainOptions, IntoSqlParam, IsValue, NullsPosition,
+    OrderDirection, PatternQuantifier, SqlParam, TextSearchType,
+};
 
 use serde::de::DeserializeOwned;
 use serde_json::Value as JsonValue;
@@ -76,6 +94,17 @@ pub trait SupabaseClientQueryExt {
         function: &str,
         args: JsonValue,
     ) -> Result<RpcBuilder, supabase_client_core::SupabaseError>;
+
+    /// Call a stored procedure/function with `GET`, sending the arguments as
+    /// query parameters (for `STABLE` / `IMMUTABLE` functions). Same as
+    /// `rpc(function, args)?.get()`.
+    fn rpc_get(
+        &self,
+        function: &str,
+        args: JsonValue,
+    ) -> Result<RpcBuilder, supabase_client_core::SupabaseError> {
+        self.rpc(function, args).map(RpcBuilder::get)
+    }
 
     /// Call a stored procedure/function with typed return.
     fn rpc_typed<T>(
@@ -138,10 +167,11 @@ impl SupabaseClientQueryExt for SupabaseClient {
 /// Create a QueryBackend from a SupabaseClient.
 ///
 /// If the `direct-sql` feature is enabled and a pool is available, uses DirectSql.
-/// Otherwise, uses the REST backend (PostgREST), carrying the client's user
-/// access token (set by `client.auth()` on sign-in/refresh, or by
-/// [`SupabaseClient::set_access_token`]) as of when the builder is created.
-/// A builder's own `.access_token(jwt)` overrides it.
+/// Otherwise, uses the REST backend (PostgREST) on the client's configured
+/// transport (connection pool, global headers, timeout, retry policy),
+/// carrying the client's user access token (set by `client.auth()` on
+/// sign-in/refresh, or by [`SupabaseClient::set_access_token`]) as of when
+/// the builder is created. A builder's own `.access_token(jwt)` overrides it.
 fn make_backend(client: &SupabaseClient) -> QueryBackend {
     #[cfg(feature = "direct-sql")]
     {
@@ -165,16 +195,7 @@ mod tests {
     use supabase_client_core::SupabaseConfig;
 
     fn make_client() -> SupabaseClient {
-        let config = SupabaseConfig {
-            supabase_url: "http://localhost:54321".to_string(),
-            supabase_key: "test-key".to_string(),
-            schema: "public".to_string(),
-            #[cfg(feature = "direct-sql")]
-            database_url: None,
-            #[cfg(feature = "direct-sql")]
-            pool: Default::default(),
-        };
-        SupabaseClient::new(config).unwrap()
+        SupabaseClient::new(SupabaseConfig::new("http://localhost:54321", "test-key")).unwrap()
     }
 
     #[test]

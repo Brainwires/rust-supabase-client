@@ -11,20 +11,18 @@ const DEFAULT_KEY: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
 const ANON_KEY: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6ImFub24iLCJleHAiOjE5ODM4MTI5OTZ9.CRXP1A7WOeoJeXxjNni43kdQwgnWNReilDMblYTn_I0";
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), supabase_client_sdk::Error> {
     // Create a client with the anon key (for user-facing auth)
     let url = std::env::var("SUPABASE_URL").unwrap_or_else(|_| DEFAULT_URL.to_string());
     let anon = std::env::var("SUPABASE_ANON_KEY").unwrap_or_else(|_| ANON_KEY.to_string());
     let service =
         std::env::var("SUPABASE_SERVICE_ROLE_KEY").unwrap_or_else(|_| DEFAULT_KEY.to_string());
 
-    let config = SupabaseConfig::new(&url, &anon);
-    let client = SupabaseClient::new(config)?;
+    let client = SupabaseClient::builder(&url, &anon).build()?;
     let auth = client.auth()?;
 
     // Use admin client to clean up any existing test user
-    let service_config = SupabaseConfig::new(&url, &service);
-    let service_client = SupabaseClient::new(service_config)?;
+    let service_client = SupabaseClient::builder(&url, &service).build()?;
     let service_auth = service_client.auth()?;
     let admin = service_auth.admin();
 
@@ -57,12 +55,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── Session management ──
     println!("\n=== Session state ===");
-    let stored = auth.get_session().await;
-    println!("  Session stored: {}", stored.is_some(),);
+    let stored = auth.get_session().await?;
+    println!("  Session stored: {}", stored.is_some());
 
     // ── JWT claims extraction ──
     println!("\n=== JWT claims ===");
-    let claims = AuthClient::get_claims(&session.access_token)?;
+    let claims = auth.get_claims(Some(&session.access_token)).await?.claims;
     println!(
         "  Role: {}",
         claims.get("role").unwrap_or(&serde_json::Value::Null)

@@ -16,6 +16,10 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
+# Third-party actions are pinned by commit SHA (comment = the release it
+# resolves to). dtolnay/rust-toolchain has no release tags, only branches, so
+# it is pinned to a master commit and given `toolchain:` explicitly.
+
 jobs:
   runners:
     name: pick runners
@@ -31,7 +35,7 @@ jobs:
       - id: pick
         uses: Brainwires/.github/actions/pick-runners@8a0cb356b969132668442f9539b75d3173d59b3e # pick-runners (ETA overflow)
         with:
-          jobs: test=linux-x64 clippy=linux-x64 msrv=linux-x64 features_1=linux-x64 features_2=linux-x64 features_3=linux-x64 features_4=linux-x64 features_5=linux-x64 features_6=linux-x64 features_7=linux-x64 wasm=linux-x64 fmt=linux-x64
+          jobs: test=linux-x64 clippy=linux-x64 msrv=linux-x64 features_1=linux-x64 features_2=linux-x64 features_3=linux-x64 features_4=linux-x64 features_5=linux-x64 features_6=linux-x64 features_7=linux-x64 wasm=linux-x64 fmt=linux-x64 clippy_wasm=linux-x64 wasm_node=linux-x64 coverage=linux-x64 semver=linux-x64 native_tls_macos=macos-arm64 native_tls_windows=windows-x64
           vars: ${{ toJSON(vars) }}
 
   fmt:
@@ -40,9 +44,10 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').fmt || 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
         with:
+          toolchain: stable
           components: rustfmt
       - run: cargo fmt --all --check
 
@@ -52,12 +57,32 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').clippy || 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
         with:
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+  clippy_wasm:
+    name: Clippy (wasm32)
+    needs: runners
+    if: ${{ !cancelled() }}
+    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').clippy_wasm || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: stable
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: clippy-wasm32
+      # Library targets only: the test/dev-dependency graph (tokio rt,
+      # wiremock) is native-only. Same command as `make clippy-wasm`.
+      - run: make clippy-wasm
 
   test:
     name: Tests and docs
@@ -65,13 +90,16 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').test || 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Unit tests
         # Integration tests under crates/*/tests need a live Supabase
-        # instance; only the offline (wiremock) ones run here.
+        # instance; only the offline (wiremock) ones run here. The live
+        # suites run in the `live_integration` job.
         run: cargo test --workspace --all-features --locked --lib
 
       - name: Offline integration tests
@@ -98,11 +126,11 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').msrv || 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
         with:
           toolchain: "1.89"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: msrv
       # Libraries only: dev-dependencies (e.g. serial_test 4) may need a
@@ -140,9 +168,11 @@ jobs:
             pick: features_7
             args: --workspace
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: features-${{ matrix.name }}
       - run: cargo check --locked ${{ matrix.args }}
@@ -153,17 +183,56 @@ jobs:
             echo "native-tls build still pulls in rustls"; exit 1
           fi
 
+  native_tls:
+    # The Linux native-tls build (OpenSSL) is the `features` entry above; here
+    # native-tls is Security.framework / SChannel, so check and test it there.
+    name: native-tls (${{ matrix.label }})
+    needs: runners
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, pick: native_tls_macos, label: macos }
+          - { os: windows-latest, pick: native_tls_windows, label: windows }
+    # The runners job's pick (`macos-arm64` / `windows-x64`): our runner while it has a free slot,
+    # else the GitHub image at once; always the GitHub image on a fork's pull request.
+    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}')[matrix.pick] || matrix.os }}
+    env:
+      NATIVE_TLS_ARGS: -p supabase-client-sdk --no-default-features --features full,direct-sql,native-tls
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: native-tls
+      - name: Check
+        run: cargo check --locked ${{ env.NATIVE_TLS_ARGS }}
+      - name: No rustls/aws-lc-rs in the native-tls build
+        run: |
+          if cargo tree --locked -e normal ${{ env.NATIVE_TLS_ARGS }} | grep -E '\b(rustls|aws-lc-rs|ring) v'; then
+            echo "native-tls build still pulls in rustls"; exit 1
+          fi
+      - name: Unit and offline tests
+        run: cargo test --locked ${{ env.NATIVE_TLS_ARGS }} --lib --test session_token
+
   wasm:
     name: Build wasm32
     needs: runners
     if: ${{ !cancelled() }}
     runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').wasm || 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
         with:
+          toolchain: stable
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: wasm32
       - name: Build sdk (full)
@@ -171,12 +240,167 @@ jobs:
       - name: Build wasm bindings crate
         run: cargo build --locked -p supabase-client-wasm --target wasm32-unknown-unknown
 
+  wasm_node:
+    name: wasm bindings (Node.js)
+    needs: runners
+    if: ${{ !cancelled() }}
+    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').wasm_node || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: wasm-node
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: wasm-pack
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      # `make wasm-test`: wasm-pack builds pkg/node (nodejs target), then
+      # node:test runs tests/wasm-node/*.test.js against in-process mock
+      # servers (no Supabase stack).
+      - run: make wasm-test
+
+  live_integration:
+    name: Live integration (supabase start)
+    # runners-first: `supabase start` runs ~10 Docker containers on fixed ports with a fixed project_id, so two jobs sharing one self-hosted Docker host would collide
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: live
+      - uses: supabase/setup-cli@689adcfb80d947100a1eab127289b97d1fb07b13 # v3.2.0
+        with:
+          version: latest
+
+      - name: Build the live test binaries
+        # Compile before starting the stack so a build error fails fast.
+        run: make live-build
+
+      - name: Start local Supabase
+        # supabase/config.toml: API on 64321, DB on 64322; supabase/migrations
+        # creates the test tables and supabase/functions are served by the
+        # edge runtime. Studio and the analytics stack are not used by any test.
+        run: supabase start -x studio,logflare,vector
+
+      - name: Export connection settings
+        # The suites read SUPABASE_URL / SUPABASE_ANON_KEY /
+        # SUPABASE_SERVICE_ROLE_KEY / DATABASE_URL and otherwise fall back to
+        # the local defaults. Keys are only exported when the CLI reports them,
+        # so the fallbacks still apply if a CLI version stops emitting them.
+        run: |
+          eval "$(supabase status -o env)"
+          {
+            echo "SUPABASE_URL=${API_URL}"
+            echo "DATABASE_URL=${DB_URL}"
+            if [ -n "${ANON_KEY:-}" ]; then echo "SUPABASE_ANON_KEY=${ANON_KEY}"; fi
+            if [ -n "${SERVICE_ROLE_KEY:-}" ]; then echo "SUPABASE_SERVICE_ROLE_KEY=${SERVICE_ROLE_KEY}"; fi
+          } >> "$GITHUB_ENV"
+
+      # One step per suite (the same commands as `make live-test`), each run
+      # even if an earlier one failed, so one red run shows every broken suite.
+      - name: auth
+        if: ${{ !cancelled() }}
+        run: make live-auth
+      - name: functions
+        if: ${{ !cancelled() }}
+        run: make live-functions
+      - name: realtime
+        if: ${{ !cancelled() }}
+        run: make live-realtime
+      - name: storage
+        if: ${{ !cancelled() }}
+        run: make live-storage
+      - name: query (PostgREST)
+        if: ${{ !cancelled() }}
+        run: make live-query
+      - name: sdk (direct-sql)
+        if: ${{ !cancelled() }}
+        run: make live-sdk
+
+      - name: Supabase container logs
+        if: ${{ failure() }}
+        run: |
+          supabase status || true
+          for c in $(docker ps -a --format '{{.Names}}' | grep supabase); do
+            echo "::group::$c"; docker logs --tail 200 "$c" 2>&1 || true; echo "::endgroup::"
+          done
+
+  coverage:
+    name: Coverage
+    needs: runners
+    if: ${{ !cancelled() }}
+    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').coverage || 'ubuntu-latest' }}
+    env:
+      # Secrets cannot be read in `if:`; expose it as an env var instead.
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: coverage
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: cargo-llvm-cov
+      # Offline tests only (unit + wiremock); the live suites need the
+      # Supabase stack and run in `live_integration`.
+      - run: make coverage-ci
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-lcov
+          path: coverage/lcov.info
+          if-no-files-found: error
+      - name: Upload to Codecov
+        if: ${{ env.CODECOV_TOKEN != '' }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          files: coverage/lcov.info
+          token: ${{ env.CODECOV_TOKEN }}
+          fail_ci_if_error: false
+
+  semver:
+    name: semver-checks
+    # Informational, pull requests only (continue-on-error). Baseline: each
+    # crate's latest release on crates.io. The allowed change level comes from
+    # the version in Cargo.toml: for 0.x, cargo treats 0.3.z -> 0.4.0 as the
+    # breaking bump, so a breaking change passes once the workspace version
+    # is 0.4.0 and is flagged while it is still 0.3.z. release-plz release PRs
+    # carry the bump (release-plz runs the same checks to pick it).
+    needs: runners
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').semver || 'ubuntu-latest' }}
+    continue-on-error: true
+    env:
+      # The baseline is a crates.io build; new compiler warnings must not fail it.
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2.10
+        with:
+          # A proc-macro crate has no Rust API for rustdoc to compare.
+          exclude: supabase-client-derive
+
   deny:
     name: cargo-deny
     # Stays on GitHub-hosted: docker (cargo-deny-action is a Docker container action; no docker on the self-hosted pool).
+    # Runs on push/PR only, so an advisory published between pushes only shows
+    # on the next push; .github/workflows/audit.yml re-checks weekly.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check

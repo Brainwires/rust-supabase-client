@@ -5,12 +5,15 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 description = "Realtime WebSocket client for supabase-client"
 readme = "README.md"
 keywords = ["supabase", "realtime", "websocket", "phoenix-channels", "pubsub"]
 categories = ["network-programming", "web-programming::websocket"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["rustls"]
@@ -35,7 +38,10 @@ tracing.workspace = true
 tokio = { workspace = true }
 futures-util.workspace = true
 url.workspace = true
-chrono.workspace = true
+# HTTP broadcast fallback (POST /realtime/v1/api/broadcast when the channel
+# is not joined). TLS comes from this crate's `rustls` / `native-tls`
+# features through supabase-client-core, as for every other service client.
+reqwest.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true, features = ["rt", "time", "net", "macros"] }
@@ -50,8 +56,6 @@ rustls-platform-verifier = { version = "0.7", optional = true }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 web-sys = { workspace = true, features = ["WebSocket", "MessageEvent", "ErrorEvent", "CloseEvent", "BinaryType"] }
 wasm-bindgen.workspace = true
-wasm-bindgen-futures.workspace = true
-gloo-timers.workspace = true
 js-sys.workspace = true
 
 [dev-dependencies]

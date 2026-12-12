@@ -77,10 +77,10 @@ describe('OAuth URL generation', () => {
   const providers = ['google', 'github', 'apple', 'facebook', 'twitter', 'discord'];
 
   for (const provider of providers) {
-    it(`get_oauth_url returns URL for ${provider}`, () => {
+    it(`getOAuthUrl returns URL for ${provider}`, async () => {
       const client = new WasmSupabaseClient(TEST_URL, TEST_KEY);
       const auth = client.auth();
-      const url = auth.get_oauth_url(provider);
+      const url = await auth.getOAuthUrl(provider);
       assert.equal(typeof url, 'string');
       assert.ok(url.includes('/auth/v1/authorize'));
       assert.ok(url.includes(`provider=${provider}`));
@@ -89,10 +89,10 @@ describe('OAuth URL generation', () => {
     });
   }
 
-  it('get_oauth_url returns URL for custom provider', () => {
+  it('getOAuthUrl returns URL for custom provider', async () => {
     const client = new WasmSupabaseClient(TEST_URL, TEST_KEY);
     const auth = client.auth();
-    const url = auth.get_oauth_url('myidp');
+    const url = await auth.getOAuthUrl('myidp');
     assert.equal(typeof url, 'string');
     assert.ok(url.includes('provider=myidp'));
     auth.free();
@@ -100,12 +100,42 @@ describe('OAuth URL generation', () => {
   });
 });
 
-describe('GraphQL set_auth', () => {
-  it('set_auth does not throw', () => {
+describe('GraphQL setAuth', () => {
+  it('setAuth / clearAuth do not throw', () => {
     const client = new WasmSupabaseClient(TEST_URL, TEST_KEY);
     const graphql = client.graphql();
-    assert.doesNotThrow(() => graphql.set_auth('some-token'));
+    assert.doesNotThrow(() => graphql.setAuth('some-token'));
+    assert.doesNotThrow(() => graphql.clearAuth());
     graphql.free();
+    client.free();
+  });
+});
+
+describe('setAccessToken / getAccessToken', () => {
+  it('starts with no access token', () => {
+    const client = new WasmSupabaseClient(TEST_URL, TEST_KEY);
+    assert.equal(client.getAccessToken(), undefined);
+    client.free();
+  });
+
+  it('sets and clears the shared access token', () => {
+    const client = new WasmSupabaseClient(TEST_URL, TEST_KEY);
+    client.setAccessToken('user-jwt');
+    assert.equal(client.getAccessToken(), 'user-jwt');
+    client.setAccessToken(null);
+    assert.equal(client.getAccessToken(), undefined);
+    client.free();
+  });
+});
+
+describe('Sub-client handles are independent of the parent wrapper', () => {
+  it('freeing a handle does not break later calls', async () => {
+    const client = new WasmSupabaseClient(TEST_URL, TEST_KEY);
+    const a = client.auth();
+    a.free();
+    const b = client.auth();
+    assert.equal(typeof (await b.getOAuthUrl('github')), 'string');
+    b.free();
     client.free();
   });
 });

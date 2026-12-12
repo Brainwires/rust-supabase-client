@@ -1,0 +1,868 @@
+//! Vector buckets, indexes and vectors (storage-js `storage.vectors`).
+//!
+//! Every operation is a `POST` of a JSON body to
+//! `/storage/v1/vector/<Operation>` (S3 Vectors style), e.g.
+//! `/vector/CreateVectorBucket` with `{"vectorBucketName": "..."}`.
+
+use reqwest::Method;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::client::StorageClient;
+use crate::error::StorageError;
+
+/// Maximum vectors / keys per `put_vectors` / `delete_vectors` call.
+pub const MAX_VECTOR_BATCH: usize = 500;
+
+// ─── Types ───────────────────────────────────────────────────
+
+/// Server-side encryption settings of a vector bucket.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EncryptionConfiguration {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kms_key_arn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sse_type: Option<String>,
+}
+
+/// A vector bucket.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VectorBucket {
+    pub vector_bucket_name: String,
+    /// Creation time (Unix seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_time: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption_configuration: Option<EncryptionConfiguration>,
+}
+
+/// Options for [`StorageVectorsClient::list_buckets`].
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListVectorBucketsOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_results: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_token: Option<String>,
+}
+
+/// A bucket name in a [`ListVectorBucketsResponse`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VectorBucketName {
+    pub vector_bucket_name: String,
+}
+
+/// Response of [`StorageVectorsClient::list_buckets`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListVectorBucketsResponse {
+    #[serde(default)]
+    pub vector_buckets: Vec<VectorBucketName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_token: Option<String>,
+}
+
+/// Metadata settings of a vector index.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetadataConfiguration {
+    /// Metadata keys stored with vectors but not usable in filters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_filterable_metadata_keys: Option<Vec<String>>,
+}
+
+/// A vector index.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VectorIndex {
+    pub index_name: String,
+    pub vector_bucket_name: String,
+    /// `"float32"`.
+    pub data_type: String,
+    pub dimension: u32,
+    /// `"cosine"`, `"euclidean"` or `"dotproduct"`.
+    pub distance_metric: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_configuration: Option<MetadataConfiguration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_time: Option<i64>,
+}
+
+/// Options for [`VectorBucketScope::create_index`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateIndexOptions {
+    pub index_name: String,
+    /// `"float32"`.
+    pub data_type: String,
+    pub dimension: u32,
+    /// `"cosine"`, `"euclidean"` or `"dotproduct"`.
+    pub distance_metric: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata_configuration: Option<MetadataConfiguration>,
+}
+
+impl CreateIndexOptions {
+    /// A `float32` index of `dimension` with the given distance metric.
+    pub fn new(index_name: &str, dimension: u32, distance_metric: &str) -> Self {
+        Self {
+            index_name: index_name.to_string(),
+            data_type: "float32".to_string(),
+            dimension,
+            distance_metric: distance_metric.to_string(),
+            metadata_configuration: None,
+        }
+    }
+
+    /// Metadata keys that are stored but cannot be used in query filters.
+    pub fn non_filterable_metadata_keys(mut self, keys: Vec<String>) -> Self {
+        self.metadata_configuration = Some(MetadataConfiguration {
+            non_filterable_metadata_keys: Some(keys),
+        });
+        self
+    }
+}
+
+/// Options for [`VectorBucketScope::list_indexes`].
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListIndexesOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_results: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_token: Option<String>,
+}
+
+/// An index name in a [`ListIndexesResponse`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VectorIndexName {
+    pub index_name: String,
+}
+
+/// Response of [`VectorBucketScope::list_indexes`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListIndexesResponse {
+    #[serde(default)]
+    pub indexes: Vec<VectorIndexName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_token: Option<String>,
+}
+
+/// Vector values.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct VectorData {
+    pub float32: Vec<f32>,
+}
+
+impl VectorData {
+    pub fn new(values: Vec<f32>) -> Self {
+        Self { float32: values }
+    }
+}
+
+/// A vector to store with [`VectorIndexScope::put_vectors`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VectorObject {
+    pub key: String,
+    pub data: VectorData,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+}
+
+impl VectorObject {
+    pub fn new(key: &str, values: Vec<f32>) -> Self {
+        Self {
+            key: key.to_string(),
+            data: VectorData::new(values),
+            metadata: None,
+        }
+    }
+
+    pub fn metadata(mut self, metadata: Value) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
+}
+
+/// A vector returned by get/list/query operations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VectorMatch {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<VectorData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+    /// Distance to the query vector (query results only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance: Option<f64>,
+}
+
+/// Options for [`VectorIndexScope::get_vectors`].
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetVectorsOptions {
+    pub keys: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub return_data: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub return_metadata: Option<bool>,
+}
+
+/// Response of [`VectorIndexScope::get_vectors`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GetVectorsResponse {
+    #[serde(default)]
+    pub vectors: Vec<VectorMatch>,
+}
+
+/// Options for [`VectorIndexScope::list_vectors`].
+///
+/// `segment_count` (1–16) and `segment_index` (`0..segment_count`) split a
+/// listing so it can be scanned in parallel.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListVectorsOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_results: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub return_data: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub return_metadata: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub segment_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub segment_index: Option<u32>,
+}
+
+/// Response of [`VectorIndexScope::list_vectors`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListVectorsResponse {
+    #[serde(default)]
+    pub vectors: Vec<VectorMatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_token: Option<String>,
+}
+
+/// Options for [`VectorIndexScope::query_vectors`].
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryVectorsOptions {
+    pub query_vector: VectorData,
+    pub top_k: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_token: Option<String>,
+    /// Metadata filter (JSON).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub return_distance: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub return_metadata: Option<bool>,
+}
+
+impl QueryVectorsOptions {
+    /// Find the `top_k` nearest neighbours of `query`.
+    pub fn new(query: Vec<f32>, top_k: u32) -> Self {
+        Self {
+            query_vector: VectorData::new(query),
+            top_k,
+            next_token: None,
+            filter: None,
+            return_distance: None,
+            return_metadata: None,
+        }
+    }
+
+    pub fn filter(mut self, filter: Value) -> Self {
+        self.filter = Some(filter);
+        self
+    }
+
+    pub fn return_distance(mut self, value: bool) -> Self {
+        self.return_distance = Some(value);
+        self
+    }
+
+    pub fn return_metadata(mut self, value: bool) -> Self {
+        self.return_metadata = Some(value);
+        self
+    }
+}
+
+/// Response of [`VectorIndexScope::query_vectors`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryVectorsResponse {
+    #[serde(default)]
+    pub vectors: Vec<VectorMatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance_metric: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GetVectorBucketResponse {
+    vector_bucket: VectorBucket,
+}
+
+#[derive(Deserialize)]
+struct GetIndexResponse {
+    index: VectorIndex,
+}
+
+// ─── Clients ─────────────────────────────────────────────────
+
+/// Vector bucket operations. Created with [`StorageClient::vectors`].
+///
+/// Mirrors storage-js `supabase.storage.vectors`.
+#[derive(Debug, Clone)]
+pub struct StorageVectorsClient {
+    client: StorageClient,
+}
+
+/// Index operations within one vector bucket. Created with
+/// [`StorageVectorsClient::from`].
+#[derive(Debug, Clone)]
+pub struct VectorBucketScope {
+    vectors: StorageVectorsClient,
+    bucket: String,
+}
+
+/// Vector data operations within one index. Created with
+/// [`VectorBucketScope::index`].
+#[derive(Debug, Clone)]
+pub struct VectorIndexScope {
+    vectors: StorageVectorsClient,
+    bucket: String,
+    index: String,
+}
+
+impl StorageClient {
+    /// Vector bucket, index and data operations (`/storage/v1/vector`).
+    ///
+    /// Mirrors `supabase.storage.vectors`.
+    pub fn vectors(&self) -> StorageVectorsClient {
+        StorageVectorsClient {
+            client: self.clone(),
+        }
+    }
+}
+
+impl StorageVectorsClient {
+    /// `POST /vector/<operation>` with a JSON body; returns the response
+    /// JSON, or `null` for an empty or non-JSON success body (the vectors
+    /// API answers mutations with an empty 200).
+    async fn call(&self, operation: &str, body: Value) -> Result<Value, StorageError> {
+        let url = self.client.endpoint(&["vector", operation]);
+        let resp = self
+            .client
+            .request(Method::POST, url)
+            .json(&body)
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        if status >= 400 {
+            return Err(self.client.parse_error(status, resp).await);
+        }
+        let is_json = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("application/json"));
+        let bytes = resp.bytes().await?;
+        if status == 204 || bytes.is_empty() || !is_json {
+            return Ok(Value::Null);
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    async fn call_as<T: DeserializeOwned>(
+        &self,
+        operation: &str,
+        body: Value,
+    ) -> Result<T, StorageError> {
+        let value = self.call(operation, body).await?;
+        let value = if value.is_null() { json!({}) } else { value };
+        Ok(serde_json::from_value(value)?)
+    }
+
+    /// Create a vector bucket.
+    pub async fn create_bucket(&self, vector_bucket_name: &str) -> Result<(), StorageError> {
+        self.call(
+            "CreateVectorBucket",
+            json!({ "vectorBucketName": vector_bucket_name }),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Get a vector bucket.
+    pub async fn get_bucket(&self, vector_bucket_name: &str) -> Result<VectorBucket, StorageError> {
+        let resp: GetVectorBucketResponse = self
+            .call_as(
+                "GetVectorBucket",
+                json!({ "vectorBucketName": vector_bucket_name }),
+            )
+            .await?;
+        Ok(resp.vector_bucket)
+    }
+
+    /// List vector buckets (paginated with `next_token`).
+    pub async fn list_buckets(
+        &self,
+        options: Option<ListVectorBucketsOptions>,
+    ) -> Result<ListVectorBucketsResponse, StorageError> {
+        let body = serde_json::to_value(options.unwrap_or_default())?;
+        self.call_as("ListVectorBuckets", body).await
+    }
+
+    /// Delete a vector bucket. It must have no indexes.
+    pub async fn delete_bucket(&self, vector_bucket_name: &str) -> Result<(), StorageError> {
+        self.call(
+            "DeleteVectorBucket",
+            json!({ "vectorBucketName": vector_bucket_name }),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Index operations scoped to a vector bucket.
+    ///
+    /// Mirrors `supabase.storage.vectors.from(bucket)`.
+    pub fn from(&self, vector_bucket_name: &str) -> VectorBucketScope {
+        VectorBucketScope {
+            vectors: self.clone(),
+            bucket: vector_bucket_name.to_string(),
+        }
+    }
+}
+
+/// Serialize `options` and add the scope's names to the object.
+fn with_names<T: Serialize>(options: &T, names: &[(&str, &str)]) -> Result<Value, StorageError> {
+    let mut value = serde_json::to_value(options)?;
+    if let Value::Object(map) = &mut value {
+        for (k, v) in names {
+            map.insert((*k).to_string(), json!(v));
+        }
+    }
+    Ok(value)
+}
+
+impl VectorBucketScope {
+    /// The vector bucket name.
+    pub fn bucket_name(&self) -> &str {
+        &self.bucket
+    }
+
+    /// Create an index in this bucket.
+    pub async fn create_index(&self, options: CreateIndexOptions) -> Result<(), StorageError> {
+        let body = with_names(&options, &[("vectorBucketName", &self.bucket)])?;
+        self.vectors.call("CreateIndex", body).await.map(drop)
+    }
+
+    /// Get an index.
+    pub async fn get_index(&self, index_name: &str) -> Result<VectorIndex, StorageError> {
+        let resp: GetIndexResponse = self
+            .vectors
+            .call_as(
+                "GetIndex",
+                json!({ "vectorBucketName": self.bucket, "indexName": index_name }),
+            )
+            .await?;
+        Ok(resp.index)
+    }
+
+    /// List indexes in this bucket (paginated with `next_token`).
+    pub async fn list_indexes(
+        &self,
+        options: Option<ListIndexesOptions>,
+    ) -> Result<ListIndexesResponse, StorageError> {
+        let body = with_names(
+            &options.unwrap_or_default(),
+            &[("vectorBucketName", &self.bucket)],
+        )?;
+        self.vectors.call_as("ListIndexes", body).await
+    }
+
+    /// Delete an index and all its vectors.
+    pub async fn delete_index(&self, index_name: &str) -> Result<(), StorageError> {
+        self.vectors
+            .call(
+                "DeleteIndex",
+                json!({ "vectorBucketName": self.bucket, "indexName": index_name }),
+            )
+            .await
+            .map(drop)
+    }
+
+    /// Vector data operations scoped to an index.
+    ///
+    /// Mirrors `supabase.storage.vectors.from(bucket).index(name)`.
+    pub fn index(&self, index_name: &str) -> VectorIndexScope {
+        VectorIndexScope {
+            vectors: self.vectors.clone(),
+            bucket: self.bucket.clone(),
+            index: index_name.to_string(),
+        }
+    }
+}
+
+impl VectorIndexScope {
+    /// The index name.
+    pub fn index_name(&self) -> &str {
+        &self.index
+    }
+
+    fn body<T: Serialize>(&self, options: &T) -> Result<Value, StorageError> {
+        with_names(
+            options,
+            &[
+                ("vectorBucketName", &self.bucket),
+                ("indexName", &self.index),
+            ],
+        )
+    }
+
+    /// Insert or replace up to [`MAX_VECTOR_BATCH`] vectors.
+    pub async fn put_vectors(&self, vectors: Vec<VectorObject>) -> Result<(), StorageError> {
+        if vectors.is_empty() || vectors.len() > MAX_VECTOR_BATCH {
+            return Err(StorageError::InvalidConfig(format!(
+                "Vector batch size must be between 1 and {} items",
+                MAX_VECTOR_BATCH
+            )));
+        }
+        let body = self.body(&json!({ "vectors": vectors }))?;
+        self.vectors.call("PutVectors", body).await.map(drop)
+    }
+
+    /// Fetch vectors by key.
+    pub async fn get_vectors(
+        &self,
+        options: GetVectorsOptions,
+    ) -> Result<GetVectorsResponse, StorageError> {
+        let body = self.body(&options)?;
+        self.vectors.call_as("GetVectors", body).await
+    }
+
+    /// List vectors (paginated with `next_token`, optionally segmented).
+    pub async fn list_vectors(
+        &self,
+        options: Option<ListVectorsOptions>,
+    ) -> Result<ListVectorsResponse, StorageError> {
+        let options = options.unwrap_or_default();
+        if let Some(count) = options.segment_count {
+            if !(1..=16).contains(&count) {
+                return Err(StorageError::InvalidConfig(
+                    "segmentCount must be between 1 and 16".into(),
+                ));
+            }
+            if let Some(index) = options.segment_index {
+                if index >= count {
+                    return Err(StorageError::InvalidConfig(format!(
+                        "segmentIndex must be between 0 and {}",
+                        count - 1
+                    )));
+                }
+            }
+        }
+        let body = self.body(&options)?;
+        self.vectors.call_as("ListVectors", body).await
+    }
+
+    /// Nearest-neighbour search.
+    pub async fn query_vectors(
+        &self,
+        options: QueryVectorsOptions,
+    ) -> Result<QueryVectorsResponse, StorageError> {
+        let body = self.body(&options)?;
+        self.vectors.call_as("QueryVectors", body).await
+    }
+
+    /// Delete up to [`MAX_VECTOR_BATCH`] vectors by key.
+    pub async fn delete_vectors(&self, keys: Vec<String>) -> Result<(), StorageError> {
+        if keys.is_empty() || keys.len() > MAX_VECTOR_BATCH {
+            return Err(StorageError::InvalidConfig(format!(
+                "Keys batch size must be between 1 and {} items",
+                MAX_VECTOR_BATCH
+            )));
+        }
+        let body = self.body(&json!({ "keys": keys }))?;
+        self.vectors.call("DeleteVectors", body).await.map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{body_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn mock(server: &MockServer, op: &str, body: Value, resp: ResponseTemplate) {
+        Mock::given(method("POST"))
+            .and(path(format!("/storage/v1/vector/{}", op)))
+            .and(body_json(body))
+            .respond_with(resp)
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn bucket_operations() {
+        let server = MockServer::start().await;
+        let name = json!({"vectorBucketName": "emb"});
+        // Empty 200 like the S3 Vectors API.
+        mock(
+            &server,
+            "CreateVectorBucket",
+            name.clone(),
+            ResponseTemplate::new(200),
+        )
+        .await;
+        mock(
+            &server,
+            "GetVectorBucket",
+            name.clone(),
+            ResponseTemplate::new(200).set_body_json(json!({
+                "vectorBucket": {"vectorBucketName": "emb", "creationTime": 1700000000,
+                                 "encryptionConfiguration": {"sseType": "AES256"}}
+            })),
+        )
+        .await;
+        mock(
+            &server,
+            "ListVectorBuckets",
+            json!({"prefix": "e", "maxResults": 5}),
+            ResponseTemplate::new(200).set_body_json(json!({
+                "vectorBuckets": [{"vectorBucketName": "emb"}], "nextToken": "t"
+            })),
+        )
+        .await;
+        mock(
+            &server,
+            "DeleteVectorBucket",
+            name,
+            ResponseTemplate::new(204),
+        )
+        .await;
+
+        let v = StorageClient::new(&server.uri(), "k").unwrap().vectors();
+        v.create_bucket("emb").await.unwrap();
+        let b = v.get_bucket("emb").await.unwrap();
+        assert_eq!(b.creation_time, Some(1700000000));
+        assert_eq!(
+            b.encryption_configuration.unwrap().sse_type.as_deref(),
+            Some("AES256")
+        );
+        let list = v
+            .list_buckets(Some(ListVectorBucketsOptions {
+                prefix: Some("e".into()),
+                max_results: Some(5),
+                next_token: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(list.vector_buckets[0].vector_bucket_name, "emb");
+        assert_eq!(list.next_token.as_deref(), Some("t"));
+        v.delete_bucket("emb").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn index_operations() {
+        let server = MockServer::start().await;
+        mock(
+            &server,
+            "CreateIndex",
+            json!({
+                "vectorBucketName": "emb", "indexName": "docs", "dataType": "float32",
+                "dimension": 3, "distanceMetric": "cosine",
+                "metadataConfiguration": {"nonFilterableMetadataKeys": ["raw"]}
+            }),
+            ResponseTemplate::new(200),
+        )
+        .await;
+        mock(
+            &server,
+            "GetIndex",
+            json!({"vectorBucketName": "emb", "indexName": "docs"}),
+            ResponseTemplate::new(200).set_body_json(json!({"index": {
+                "indexName": "docs", "vectorBucketName": "emb", "dataType": "float32",
+                "dimension": 3, "distanceMetric": "cosine"
+            }})),
+        )
+        .await;
+        mock(
+            &server,
+            "ListIndexes",
+            json!({"vectorBucketName": "emb"}),
+            ResponseTemplate::new(200).set_body_json(json!({"indexes": [{"indexName": "docs"}]})),
+        )
+        .await;
+        mock(
+            &server,
+            "DeleteIndex",
+            json!({"vectorBucketName": "emb", "indexName": "docs"}),
+            ResponseTemplate::new(200),
+        )
+        .await;
+
+        let b = StorageClient::new(&server.uri(), "k")
+            .unwrap()
+            .vectors()
+            .from("emb");
+        b.create_index(
+            CreateIndexOptions::new("docs", 3, "cosine")
+                .non_filterable_metadata_keys(vec!["raw".into()]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(b.get_index("docs").await.unwrap().dimension, 3);
+        assert_eq!(
+            b.list_indexes(None).await.unwrap().indexes[0].index_name,
+            "docs"
+        );
+        b.delete_index("docs").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn vector_data_operations() {
+        let server = MockServer::start().await;
+        let names = |extra: Value| {
+            let mut v = json!({"vectorBucketName": "emb", "indexName": "docs"});
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            v
+        };
+        mock(
+            &server,
+            "PutVectors",
+            names(json!({"vectors": [
+                {"key": "a", "data": {"float32": [1.0, 0.5]}, "metadata": {"t": "x"}}
+            ]})),
+            ResponseTemplate::new(200),
+        )
+        .await;
+        mock(
+            &server,
+            "QueryVectors",
+            names(json!({
+                "queryVector": {"float32": [1.0, 0.5]}, "topK": 2,
+                "filter": {"t": "x"}, "returnDistance": true
+            })),
+            ResponseTemplate::new(200).set_body_json(json!({
+                "vectors": [{"key": "a", "distance": 0.25}], "distanceMetric": "cosine"
+            })),
+        )
+        .await;
+        mock(
+            &server,
+            "GetVectors",
+            names(json!({"keys": ["a"], "returnData": true})),
+            ResponseTemplate::new(200).set_body_json(json!({
+                "vectors": [{"key": "a", "data": {"float32": [1.0, 0.5]}}]
+            })),
+        )
+        .await;
+        mock(
+            &server,
+            "ListVectors",
+            names(json!({"maxResults": 10, "segmentCount": 2, "segmentIndex": 1})),
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"vectors": [{"key": "a"}], "nextToken": "n"})),
+        )
+        .await;
+        mock(
+            &server,
+            "DeleteVectors",
+            names(json!({"keys": ["a"]})),
+            ResponseTemplate::new(200),
+        )
+        .await;
+
+        let idx = StorageClient::new(&server.uri(), "k")
+            .unwrap()
+            .vectors()
+            .from("emb")
+            .index("docs");
+        idx.put_vectors(vec![
+            VectorObject::new("a", vec![1.0, 0.5]).metadata(json!({"t": "x"}))
+        ])
+        .await
+        .unwrap();
+        let q = idx
+            .query_vectors(
+                QueryVectorsOptions::new(vec![1.0, 0.5], 2)
+                    .filter(json!({"t": "x"}))
+                    .return_distance(true),
+            )
+            .await
+            .unwrap();
+        assert_eq!(q.vectors[0].distance, Some(0.25));
+        assert_eq!(q.distance_metric.as_deref(), Some("cosine"));
+        let g = idx
+            .get_vectors(GetVectorsOptions {
+                keys: vec!["a".into()],
+                return_data: Some(true),
+                return_metadata: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(g.vectors[0].data.as_ref().unwrap().float32, vec![1.0, 0.5]);
+        let l = idx
+            .list_vectors(Some(ListVectorsOptions {
+                max_results: Some(10),
+                segment_count: Some(2),
+                segment_index: Some(1),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        assert_eq!(l.next_token.as_deref(), Some("n"));
+        idx.delete_vectors(vec!["a".into()]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn validation_and_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/vector/GetVectorBucket"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+                "statusCode": "404", "error": "NotFoundException", "message": "Bucket not found"
+            })))
+            .mount(&server)
+            .await;
+        let v = StorageClient::new(&server.uri(), "k").unwrap().vectors();
+        let err = v.get_bucket("nope").await.unwrap_err();
+        assert_eq!(err.status(), Some(404));
+        assert_eq!(err.code(), Some("NotFoundException"));
+
+        let idx = v.from("emb").index("docs");
+        assert!(idx.put_vectors(vec![]).await.is_err());
+        let too_many = (0..=MAX_VECTOR_BATCH).map(|i| i.to_string()).collect();
+        assert!(idx.delete_vectors(too_many).await.is_err());
+        let bad = ListVectorsOptions {
+            segment_count: Some(2),
+            segment_index: Some(2),
+            ..Default::default()
+        };
+        assert!(idx.list_vectors(Some(bad)).await.is_err());
+        // Only the GetVectorBucket call reached the server.
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}

@@ -9,10 +9,10 @@ Auth (GoTrue) client for supabase-client.
 - **`SupabaseClientAuthExt`** extension trait — adds `.auth()` to `SupabaseClient`
 - **`AuthClient`** — full GoTrue HTTP client via reqwest
 - Sign-in methods: email/password, phone, OAuth, magic link, OTP, anonymous, Web3 (Ethereum/Solana), SSO (SAML), ID token (external OIDC)
-- Session management: `get_session()`, `set_session()`, `on_auth_state_change()`
+- Session management: `get_session()` (refreshes an expiring session; returns `Result<Option<Session>, _>`), `set_session(access_token, refresh_token)` (validates the tokens like supabase-js; `set_session_unchecked` stores a `Session` as is), `on_auth_state_change()`
 - Auto-refresh with configurable intervals via `start_auto_refresh()` (single-flight; never undoes a sign-out)
 - The session's access token is shared with the `SupabaseClient`, so other clients built from it act as the user
-- JWT claims extraction via `get_claims()` (no network call)
+- Verified JWT claims via `get_claims(jwt)`: RS256/ES256/EdDSA tokens are verified locally against the project's JWKS (cached) with the `jwt-verify` feature, other tokens through `GET /user`; `decode_claims_unverified()` decodes without checking
 - MFA: TOTP enroll/challenge/verify, phone factors, AAL detection
 - **Admin API**: list/create/update/delete users, MFA factor management
 - **OAuth Server**: consent management, grant listing/revocation, client CRUD
@@ -22,7 +22,7 @@ Auth (GoTrue) client for supabase-client.
 
 ```rust
 use supabase_client_core::{SupabaseClient, SupabaseConfig};
-use supabase_client_auth::SupabaseClientAuthExt;
+use supabase_client_auth::{Session, SupabaseClientAuthExt};
 
 let client = SupabaseClient::new(SupabaseConfig::new("https://your-project.supabase.co", "your-anon-key"))?;
 
@@ -34,7 +34,25 @@ println!("Access token: {}", session.access_token);
 
 // Get current user
 let user = auth.get_user(&session.access_token).await?;
+
+// Current session (refreshed first if it is about to expire)
+let current: Option<Session> = auth.get_session().await?;
+
+// Verified claims of the current session's access token
+let claims = auth.get_claims(None).await?.claims;
 ```
+
+## Cargo features
+
+| Feature | Default | Description |
+|---------|---------|-------------|
+| `rustls` | Yes | TLS via rustls (aws-lc-rs) |
+| `native-tls` | No | TLS via the platform library |
+| `jwt-verify` | Yes | Local RS256 / ES256 / EdDSA verification in `get_claims` (pure Rust, builds on wasm32); without it `get_claims` always uses `GET /user` |
+| `file-store` | No | `FileStore`, a JSON-file `SessionStore` (native only) |
+
+Without `rustls` or `native-tls` a native build has no TLS and can only reach
+`http://` URLs.
 
 ## License
 

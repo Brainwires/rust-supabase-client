@@ -7,10 +7,10 @@ const TEST_URL = 'http://127.0.0.1:9999';
 const TEST_KEY = 'test-anon-key';
 
 describe('Realtime client', () => {
-  it('is_connected returns false before connect', () => {
+  it('isConnected returns false before connect', () => {
     const client = new WasmSupabaseClient(TEST_URL, TEST_KEY);
     const realtime = client.realtime();
-    assert.equal(realtime.is_connected(), false);
+    assert.equal(realtime.isConnected(), false);
     realtime.free();
     client.free();
   });
@@ -19,8 +19,23 @@ describe('Realtime client', () => {
     // Use a URL where no WebSocket server is running
     const client = new WasmSupabaseClient('http://127.0.0.1:1', TEST_KEY);
     const realtime = client.realtime();
-    await assert.rejects(async () => await realtime.connect());
+    await assert.rejects(realtime.connect(), (err) => {
+      assert.ok(err instanceof Error, 'rejects with an Error object');
+      assert.equal(err.name, 'RealtimeError');
+      return true;
+    });
     realtime.free();
+    client.free();
+  });
+
+  it('realtime() returns handles to the same client', () => {
+    const client = new WasmSupabaseClient(TEST_URL, TEST_KEY);
+    const a = client.realtime();
+    const b = client.realtime();
+    assert.equal(a.isConnected(), false);
+    assert.equal(b.isConnected(), false);
+    a.free();
+    b.free();
     client.free();
   });
 });

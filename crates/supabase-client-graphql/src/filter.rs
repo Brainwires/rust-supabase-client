@@ -217,17 +217,18 @@ impl GqlFilter {
 
     /// Convert this filter to a `serde_json::Value`.
     ///
-    /// The `is` values appear as plain strings here; query rendering does not
-    /// use this method (it renders them as GraphQL enum values and validates
-    /// column names), so this is for inspection only.
+    /// This is the value sent as the `$filter` variable (after the builders
+    /// check that every column is a valid GraphQL name). In variables, enum
+    /// values are plain strings, so `is` values appear as `"NULL"` etc. and
+    /// a string operand compared against an enum column needs no special
+    /// handling.
     pub fn to_value(&self) -> Value {
         match self {
             GqlFilter::Field { column, op, value } => {
                 json!({ column.as_str(): { op.as_str(): value } })
             }
             GqlFilter::Is { column, value } => {
-                // Is values are GraphQL enums — they'll be rendered as unquoted literals
-                // by the render module. Store them as strings here.
+                // `FilterIs` enum value, spelled as a string in variables.
                 json!({ column.as_str(): { "is": value.as_graphql_literal() } })
             }
             GqlFilter::And(filters) => {

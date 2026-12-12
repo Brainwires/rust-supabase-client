@@ -2,9 +2,11 @@ use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde_json::Value as JsonValue;
 
+use crate::rpc::RpcMethod;
 use crate::sql::{
-    ArrayRangeOperator, CountOption, ExplainOptions, FilterCondition, FilterOperator, IsValue,
-    OrderDirection, ParamStore, PatternOperator, SqlParam, SqlParts, TextSearchType,
+    is_plain_identifier, ArrayRangeOperator, CountOption, ExplainOptions, FilterCondition,
+    FilterOperator, IsValue, OrderClause, OrderDirection, ParamStore, PatternOperator,
+    SqlOperation, SqlParam, SqlParts, TextSearchType,
 };
 
 /// Percent-encode set for user-controlled values, column names, table and
@@ -82,6 +84,193 @@ fn range_header(offset: Option<i64>, limit: Option<i64>) -> Result<Option<String
     }
 }
 
+/// Render one `order` item: `column.asc[.nullsfirst]`.
+fn render_order(o: &OrderClause) -> String {
+    let dir = match o.direction {
+        OrderDirection::Ascending => "asc",
+        OrderDirection::Descending => "desc",
+    };
+    let nulls = match &o.nulls {
+        Some(crate::sql::NullsPosition::First) => ".nullsfirst",
+        Some(crate::sql::NullsPosition::Last) => ".nullslast",
+        None => "",
+    };
+    format!("{}.{}{}", encode_value(&o.column), dir, nulls)
+}
+
+/// Push the `order` and `limit` query parameters. Shared by SELECT and the
+/// UPDATE/DELETE builders (PostgREST applies both to limited mutations).
+fn push_order_limit_params(parts: &SqlParts, query_params: &mut Vec<String>) {
+    if !parts.orders.is_empty() {
+        let order_parts: Vec<String> = parts.orders.iter().map(render_order).collect();
+        query_params.push(format!("order={}", order_parts.join(",")));
+    }
+
+    if let Some(limit) = parts.limit {
+        query_params.push(format!("limit={}", limit));
+    }
+}
+
+/// Push the modifiers on referenced (embedded) tables:
+/// `<table>.order=...`, `<table>.limit=...`, `<table>.offset=...`.
+fn push_referenced_params(parts: &SqlParts, query_params: &mut Vec<String>) {
+    let mut tables: Vec<&str> = Vec::new();
+    for (table, _) in &parts.referenced_orders {
+        if !tables.contains(&table.as_str()) {
+            tables.push(table);
+        }
+    }
+    for table in tables {
+        let items: Vec<String> = parts
+            .referenced_orders
+            .iter()
+            .filter(|(t, _)| t == table)
+            .map(|(_, o)| render_order(o))
+            .collect();
+        query_params.push(format!("{}.order={}", encode_value(table), items.join(",")));
+    }
+    for (table, limit) in &parts.referenced_limits {
+        query_params.push(format!("{}.limit={}", encode_value(table), limit));
+    }
+    for (table, offset) in &parts.referenced_offsets {
+        query_params.push(format!("{}.offset={}", encode_value(table), offset));
+    }
+}
+
+/// Clean a `select` column list for PostgREST, like postgrest-js: remove
+/// whitespace outside double-quoted segments. A quoted segment that is a
+/// plain identifier (`"name"`, as the builders used to produce) is unquoted;
+/// any other quoted identifier (`"first name"`, `"a,b"`) is kept quoted.
+pub(crate) fn clean_select(columns: &str) -> String {
+    let mut out = String::with_capacity(columns.len());
+    let mut chars = columns.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            // Collect the quoted segment; `""` inside is an escaped quote.
+            let mut inner = String::new();
+            let mut closed = false;
+            while let Some(q) = chars.next() {
+                if q == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        inner.push_str("\"\"");
+                        continue;
+                    }
+                    closed = true;
+                    break;
+                }
+                inner.push(q);
+            }
+            if closed && is_plain_identifier(&inner) {
+                out.push_str(&inner);
+            } else {
+                out.push('"');
+                out.push_str(&inner);
+                if closed {
+                    out.push('"');
+                }
+            }
+        } else if !c.is_whitespace() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Push `select=<columns>` for a mutation's `select_columns(...)` so the
+/// returned representation is projected (and may embed resources).
+/// Nothing is sent for `*` (the PostgREST default).
+fn push_returning_select(parts: &SqlParts, query_params: &mut Vec<String>) {
+    if let Some(ref returning) = parts.returning {
+        let cleaned = clean_select(returning);
+        if !cleaned.is_empty() && cleaned != "*" {
+            query_params.push(format!("select={}", encode_select(&cleaned)));
+        }
+    }
+}
+
+/// Prefer header for INSERT/UPDATE/DELETE (and the return/count part of UPSERT).
+fn mutation_prefer(parts: &SqlParts, prefer_parts: &mut Vec<&'static str>) {
+    if parts.returning.is_some() {
+        prefer_parts.push("return=representation");
+    } else {
+        prefer_parts.push("return=minimal");
+    }
+    if let Some(count_val) = count_option_prefer(parts.count) {
+        prefer_parts.push(count_val);
+    }
+}
+
+/// `columns=` for a bulk insert/upsert (the union of the keys of every row),
+/// and `missing=default` when `default_to_null(false)` was requested.
+fn push_insert_columns(
+    parts: &SqlParts,
+    query_params: &mut Vec<String>,
+    prefer_parts: &mut Vec<&'static str>,
+) {
+    if !parts.default_to_null {
+        prefer_parts.push("missing=default");
+    }
+    if !parts.many_rows.is_empty() {
+        // PostgREST decodes the query string before splitting `columns=` on
+        // `,`, so a key containing list syntax is double-quoted first (as
+        // postgrest-js does) or it would turn into several columns.
+        let columns: Vec<String> = parts
+            .insert_columns()
+            .into_iter()
+            .map(|c| encode_value(&quote_list_value(c)))
+            .collect();
+        if !columns.is_empty() {
+            query_params.push(format!("columns={}", columns.join(",")));
+        }
+    }
+}
+
+/// Append `?a&b...` to `url` when there are query parameters.
+fn append_query(url: &mut String, query_params: &[String]) {
+    if !query_params.is_empty() {
+        url.push(if url.contains('?') { '&' } else { '?' });
+        url.push_str(&query_params.join("&"));
+    }
+}
+
+/// Fail instead of silently dropping row modifiers a mutation cannot honour:
+/// `offset`/`range()` on UPDATE/DELETE, and any of `order`/`limit`/`offset`
+/// on INSERT/UPSERT.
+fn check_mutation_modifiers(parts: &SqlParts, operation: SqlOperation) -> Result<(), String> {
+    let name = match operation {
+        SqlOperation::Update => "UPDATE",
+        SqlOperation::Delete => "DELETE",
+        SqlOperation::Insert => "INSERT",
+        SqlOperation::Upsert => "UPSERT",
+        SqlOperation::Select => return Ok(()),
+    };
+    if matches!(operation, SqlOperation::Update | SqlOperation::Delete) {
+        if parts.offset.is_some() {
+            return Err(format!(
+                "offset/range() is not supported on {name}; use order() + limit()"
+            ));
+        }
+    } else if !parts.orders.is_empty() || parts.limit.is_some() || parts.offset.is_some() {
+        return Err(format!(
+            "order()/limit()/range() are not supported on {name}"
+        ));
+    }
+    Ok(())
+}
+
+/// `single()` / `maybe_single()` on a mutation: ask PostgREST for a single
+/// object. PostgREST then rolls the mutation back unless exactly one row is
+/// affected. No `limit` is sent, so the set of mutated rows is unchanged.
+fn apply_mutation_single(parts: &SqlParts, headers: &mut HeaderMap) {
+    if parts.single || parts.maybe_single {
+        headers.insert(
+            "Accept",
+            HeaderValue::from_static("application/vnd.pgrst.object+json"),
+        );
+    }
+}
+
 /// Build PostgREST URL and headers for a SELECT query.
 pub fn build_postgrest_select(
     base_url: &str,
@@ -100,48 +289,25 @@ pub fn build_postgrest_select(
 
     // Select columns
     if let Some(ref cols) = parts.select_columns {
-        // Strip double-quotes from column names for PostgREST
-        let cleaned = cols
-            .split(',')
-            .map(|c| c.trim().trim_matches('"'))
-            .collect::<Vec<_>>()
-            .join(",");
-        query_params.push(format!("select={}", encode_select(&cleaned)));
+        let cleaned = clean_select(cols);
+        if !cleaned.is_empty() {
+            query_params.push(format!("select={}", encode_select(&cleaned)));
+        }
     }
 
     // Filters
     render_filters_to_params(&parts.filters, params, &mut query_params)?;
 
-    // Order
-    if !parts.orders.is_empty() {
-        let order_parts: Vec<String> = parts
-            .orders
-            .iter()
-            .map(|o| {
-                let dir = match o.direction {
-                    OrderDirection::Ascending => "asc",
-                    OrderDirection::Descending => "desc",
-                };
-                let nulls = match &o.nulls {
-                    Some(crate::sql::NullsPosition::First) => ".nullsfirst",
-                    Some(crate::sql::NullsPosition::Last) => ".nullslast",
-                    None => "",
-                };
-                format!("{}.{}{}", encode_value(&o.column), dir, nulls)
-            })
-            .collect();
-        query_params.push(format!("order={}", order_parts.join(",")));
-    }
-
-    // Limit
-    if let Some(limit) = parts.limit {
-        query_params.push(format!("limit={}", limit));
-    }
+    // Order + limit
+    push_order_limit_params(parts, &mut query_params);
 
     // Offset
     if let Some(offset) = parts.offset {
         query_params.push(format!("offset={}", offset));
     }
+
+    // Modifiers on referenced (embedded) tables
+    push_referenced_params(parts, &mut query_params);
 
     // Range header
     if let Some(range) = range_header(parts.offset, parts.limit)? {
@@ -160,20 +326,26 @@ pub fn build_postgrest_select(
     // Prefer header (compose count + head)
     {
         let mut prefer_parts = Vec::new();
-        if parts.head {
-            // Head mode always implies count=exact
-            prefer_parts.push("count=exact".to_string());
-        } else if let Some(count_val) = count_option_prefer(parts.count) {
+        if let Some(count_val) = count_option_prefer(parts.count) {
             prefer_parts.push(count_val.to_string());
+        } else if parts.head {
+            // Head mode without an explicit count option counts exactly
+            prefer_parts.push("count=exact".to_string());
         }
         if !prefer_parts.is_empty() {
             headers.insert("Prefer", header_value("Prefer", &prefer_parts.join(","))?);
         }
     }
 
-    // Explain
+    // Explain: the plan is requested for the media type the query would
+    // otherwise return.
     if let Some(ref opts) = parts.explain {
-        headers.insert("Accept", build_explain_accept(opts));
+        let for_media = if parts.single {
+            "application/vnd.pgrst.object+json"
+        } else {
+            "application/json"
+        };
+        headers.insert("Accept", build_explain_accept(opts, for_media)?);
     }
 
     // Schema override
@@ -182,10 +354,7 @@ pub fn build_postgrest_select(
     }
 
     // Build URL
-    if !query_params.is_empty() {
-        url.push('?');
-        url.push_str(&query_params.join("&"));
-    }
+    append_query(&mut url, &query_params);
 
     Ok((url, headers))
 }
@@ -197,34 +366,33 @@ pub fn build_postgrest_insert(
     params: &ParamStore,
 ) -> Result<(String, HeaderMap, JsonValue), String> {
     check_valid(parts)?;
+    check_mutation_modifiers(parts, SqlOperation::Insert)?;
     let table = &parts.table;
-    let url = format!(
+    let mut url = format!(
         "{}/rest/v1/{}",
         base_url.trim_end_matches('/'),
         encode_value(table)
     );
     let mut headers = HeaderMap::new();
+    let mut query_params = Vec::new();
 
     headers.insert("Content-Type", HeaderValue::from_static("application/json"));
+    apply_mutation_single(parts, &mut headers);
 
-    // Prefer header (compose return + count)
-    {
-        let mut prefer_parts = Vec::new();
-        if parts.returning.is_some() {
-            prefer_parts.push("return=representation");
-        } else {
-            prefer_parts.push("return=minimal");
-        }
-        if let Some(count_val) = count_option_prefer(parts.count) {
-            prefer_parts.push(count_val);
-        }
-        headers.insert("Prefer", header_value("Prefer", &prefer_parts.join(","))?);
-    }
+    // Prefer header (compose return + count + missing)
+    let mut prefer_parts = Vec::new();
+    mutation_prefer(parts, &mut prefer_parts);
+    push_insert_columns(parts, &mut query_params, &mut prefer_parts);
+    headers.insert("Prefer", header_value("Prefer", &prefer_parts.join(","))?);
 
     // Schema override
     if let Some(ref schema) = parts.schema_override {
         headers.insert("Content-Profile", header_value("Content-Profile", schema)?);
     }
+
+    push_returning_select(parts, &mut query_params);
+    push_referenced_params(parts, &mut query_params);
+    append_query(&mut url, &query_params);
 
     // Build body
     let body = build_insert_body(parts, params)?;
@@ -239,6 +407,7 @@ pub fn build_postgrest_update(
     params: &ParamStore,
 ) -> Result<(String, HeaderMap, JsonValue), String> {
     check_valid(parts)?;
+    check_mutation_modifiers(parts, SqlOperation::Update)?;
     let table = &parts.table;
     let mut url = format!(
         "{}/rest/v1/{}",
@@ -249,33 +418,29 @@ pub fn build_postgrest_update(
     let mut query_params = Vec::new();
 
     headers.insert("Content-Type", HeaderValue::from_static("application/json"));
+    apply_mutation_single(parts, &mut headers);
 
     // Prefer header (compose return + count)
-    {
-        let mut prefer_parts = Vec::new();
-        if parts.returning.is_some() {
-            prefer_parts.push("return=representation");
-        } else {
-            prefer_parts.push("return=minimal");
-        }
-        if let Some(count_val) = count_option_prefer(parts.count) {
-            prefer_parts.push(count_val);
-        }
-        headers.insert("Prefer", header_value("Prefer", &prefer_parts.join(","))?);
-    }
+    let mut prefer_parts = Vec::new();
+    mutation_prefer(parts, &mut prefer_parts);
+    headers.insert("Prefer", header_value("Prefer", &prefer_parts.join(","))?);
 
     // Schema override
     if let Some(ref schema) = parts.schema_override {
         headers.insert("Content-Profile", header_value("Content-Profile", schema)?);
     }
 
+    // Returned columns
+    push_returning_select(parts, &mut query_params);
+
     // Filters
     render_filters_to_params(&parts.filters, params, &mut query_params)?;
 
-    if !query_params.is_empty() {
-        url.push('?');
-        url.push_str(&query_params.join("&"));
-    }
+    // Order + limit (limited update)
+    push_order_limit_params(parts, &mut query_params);
+    push_referenced_params(parts, &mut query_params);
+
+    append_query(&mut url, &query_params);
 
     // Build SET body
     let body = build_set_body(&parts.set_clauses, params)?;
@@ -290,6 +455,7 @@ pub fn build_postgrest_delete(
     params: &ParamStore,
 ) -> Result<(String, HeaderMap), String> {
     check_valid(parts)?;
+    check_mutation_modifiers(parts, SqlOperation::Delete)?;
     let table = &parts.table;
     let mut url = format!(
         "{}/rest/v1/{}",
@@ -298,33 +464,29 @@ pub fn build_postgrest_delete(
     );
     let mut headers = HeaderMap::new();
     let mut query_params = Vec::new();
+    apply_mutation_single(parts, &mut headers);
 
     // Prefer header (compose return + count)
-    {
-        let mut prefer_parts = Vec::new();
-        if parts.returning.is_some() {
-            prefer_parts.push("return=representation");
-        } else {
-            prefer_parts.push("return=minimal");
-        }
-        if let Some(count_val) = count_option_prefer(parts.count) {
-            prefer_parts.push(count_val);
-        }
-        headers.insert("Prefer", header_value("Prefer", &prefer_parts.join(","))?);
-    }
+    let mut prefer_parts = Vec::new();
+    mutation_prefer(parts, &mut prefer_parts);
+    headers.insert("Prefer", header_value("Prefer", &prefer_parts.join(","))?);
 
     // Schema override
     if let Some(ref schema) = parts.schema_override {
         headers.insert("Content-Profile", header_value("Content-Profile", schema)?);
     }
 
+    // Returned columns
+    push_returning_select(parts, &mut query_params);
+
     // Filters
     render_filters_to_params(&parts.filters, params, &mut query_params)?;
 
-    if !query_params.is_empty() {
-        url.push('?');
-        url.push_str(&query_params.join("&"));
-    }
+    // Order + limit (limited delete)
+    push_order_limit_params(parts, &mut query_params);
+    push_referenced_params(parts, &mut query_params);
+
+    append_query(&mut url, &query_params);
 
     Ok((url, headers))
 }
@@ -336,6 +498,7 @@ pub fn build_postgrest_upsert(
     params: &ParamStore,
 ) -> Result<(String, HeaderMap, JsonValue), String> {
     check_valid(parts)?;
+    check_mutation_modifiers(parts, SqlOperation::Upsert)?;
     let table = &parts.table;
     let mut url = format!(
         "{}/rest/v1/{}",
@@ -345,27 +508,19 @@ pub fn build_postgrest_upsert(
     let mut headers = HeaderMap::new();
 
     headers.insert("Content-Type", HeaderValue::from_static("application/json"));
+    apply_mutation_single(parts, &mut headers);
 
-    // Upsert resolution preference (compose resolution + return + count)
+    // Upsert resolution preference (compose resolution + return + count + missing)
     let mut prefer_parts: Vec<&str> = Vec::new();
+    let mut query_params = Vec::new();
 
     if parts.ignore_duplicates {
         prefer_parts.push("resolution=ignore-duplicates");
     } else {
         prefer_parts.push("resolution=merge-duplicates");
     }
-
-    if parts.returning.is_some() {
-        prefer_parts.push("return=representation");
-    } else {
-        prefer_parts.push("return=minimal");
-    }
-
-    // We need to handle count separately since count_option_prefer returns &'static str
-    let count_str = count_option_prefer(parts.count);
-    if let Some(cv) = count_str {
-        prefer_parts.push(cv);
-    }
+    mutation_prefer(parts, &mut prefer_parts);
+    push_insert_columns(parts, &mut query_params, &mut prefer_parts);
 
     headers.insert("Prefer", header_value("Prefer", &prefer_parts.join(","))?);
 
@@ -377,12 +532,11 @@ pub fn build_postgrest_upsert(
             .map(|c| encode_value(c))
             .collect::<Vec<_>>()
             .join(",");
-        url.push_str(&format!(
-            "{}on_conflict={}",
-            if url.contains('?') { "&" } else { "?" },
-            conflict
-        ));
+        query_params.push(format!("on_conflict={}", conflict));
     }
+    push_returning_select(parts, &mut query_params);
+    push_referenced_params(parts, &mut query_params);
+    append_query(&mut url, &query_params);
 
     // Schema override
     if let Some(ref schema) = parts.schema_override {
@@ -395,38 +549,122 @@ pub fn build_postgrest_upsert(
     Ok((url, headers, body))
 }
 
-/// Build PostgREST URL and headers for an RPC call.
-pub fn build_postgrest_rpc(
+/// Build PostgREST URL, headers and (for POST) body for an RPC call with
+/// filters and modifiers (for set-returning functions).
+///
+/// With [`RpcMethod::Get`] / [`RpcMethod::Head`] the arguments are sent as
+/// query parameters (the function must be `STABLE` or `IMMUTABLE`); `null`
+/// arguments are left out so the function's default applies. Arrays are
+/// sent as Postgres array literals, objects as JSON. With
+/// [`RpcMethod::Post`] they are the JSON body.
+#[allow(clippy::too_many_arguments)]
+pub fn build_postgrest_rpc_request(
     base_url: &str,
     function: &str,
     args: &JsonValue,
     rollback: bool,
-) -> (String, HeaderMap, JsonValue) {
-    let url = format!(
+    method: RpcMethod,
+    parts: &SqlParts,
+    params: &ParamStore,
+) -> Result<(String, HeaderMap, Option<JsonValue>), String> {
+    check_valid(parts)?;
+    let mut url = format!(
         "{}/rest/v1/rpc/{}",
         base_url.trim_end_matches('/'),
         encode_value(function)
     );
     let mut headers = HeaderMap::new();
-    headers.insert("Content-Type", HeaderValue::from_static("application/json"));
+    let mut query_params = Vec::new();
 
+    if method != RpcMethod::Post {
+        if let JsonValue::Object(map) = args {
+            for (name, value) in map {
+                if value.is_null() {
+                    continue;
+                }
+                query_params.push(format!(
+                    "{}={}",
+                    encode_value(name),
+                    encode_value(&rpc_arg_value(value))
+                ));
+            }
+        }
+    }
+
+    if let Some(ref cols) = parts.select_columns {
+        let cleaned = clean_select(cols);
+        if !cleaned.is_empty() && cleaned != "*" {
+            query_params.push(format!("select={}", encode_select(&cleaned)));
+        }
+    }
+    render_filters_to_params(&parts.filters, params, &mut query_params)?;
+    push_order_limit_params(parts, &mut query_params);
+    if let Some(offset) = parts.offset {
+        if offset < 0 {
+            return Err(format!("Invalid range: offset {offset} is negative"));
+        }
+        query_params.push(format!("offset={}", offset));
+    }
+    push_referenced_params(parts, &mut query_params);
+    append_query(&mut url, &query_params);
+
+    let mut prefer_parts: Vec<&str> = Vec::new();
     if rollback {
         // handling=strict makes PostgREST reject the request when it is not
         // allowed to honour tx=rollback (db-tx-end not set to *-allow-override)
         // instead of silently committing.
+        prefer_parts.push("tx=rollback");
+        prefer_parts.push("handling=strict");
+    }
+    if let Some(count_val) = count_option_prefer(parts.count) {
+        prefer_parts.push(count_val);
+    } else if method == RpcMethod::Head || parts.head {
+        prefer_parts.push("count=exact");
+    }
+    if !prefer_parts.is_empty() {
+        headers.insert("Prefer", header_value("Prefer", &prefer_parts.join(","))?);
+    }
+
+    if parts.single {
         headers.insert(
-            "Prefer",
-            HeaderValue::from_static("tx=rollback,handling=strict"),
+            "Accept",
+            HeaderValue::from_static("application/vnd.pgrst.object+json"),
         );
     }
 
-    let body = if args.is_null() {
-        JsonValue::Object(serde_json::Map::new())
+    let body = if method == RpcMethod::Post {
+        headers.insert("Content-Type", HeaderValue::from_static("application/json"));
+        Some(if args.is_null() {
+            JsonValue::Object(serde_json::Map::new())
+        } else {
+            args.clone()
+        })
     } else {
-        args.clone()
+        None
     };
 
-    (url, headers, body)
+    Ok((url, headers, body))
+}
+
+/// Render an RPC argument as a query-string value (GET/HEAD calls).
+fn rpc_arg_value(value: &JsonValue) -> String {
+    match value {
+        JsonValue::String(s) => s.clone(),
+        JsonValue::Array(items) => format!(
+            "{{{}}}",
+            items
+                .iter()
+                .map(|item| match item {
+                    JsonValue::String(s) => backslash_quote(s),
+                    JsonValue::Null => "NULL".to_string(),
+                    JsonValue::Object(_) => backslash_quote(&item.to_string()),
+                    other => rpc_arg_value(other),
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        other => other.to_string(),
+    }
 }
 
 // ─── Internal Helpers ──────────────────────────────────────
@@ -453,14 +691,14 @@ pub fn render_param_value(param: &SqlParam) -> String {
         SqlParam::I16(n) => n.to_string(),
         SqlParam::I32(n) => n.to_string(),
         SqlParam::I64(n) => n.to_string(),
-        SqlParam::F32(n) => n.to_string(),
-        SqlParam::F64(n) => n.to_string(),
+        SqlParam::F32(n) => render_float(*n as f64),
+        SqlParam::F64(n) => render_float(*n),
         SqlParam::Text(s) => s.clone(),
         SqlParam::Uuid(u) => u.to_string(),
-        SqlParam::Timestamp(t) => t.to_string(),
-        SqlParam::TimestampTz(t) => t.to_rfc3339(),
-        SqlParam::Date(d) => d.to_string(),
-        SqlParam::Time(t) => t.to_string(),
+        SqlParam::Timestamp(t) => crate::sql::format_timestamp(*t),
+        SqlParam::TimestampTz(t) => crate::sql::format_timestamptz(*t),
+        SqlParam::Date(d) => crate::sql::format_date(*d),
+        SqlParam::Time(t) => crate::sql::format_time(*t),
         SqlParam::Json(v) => v.to_string(),
         SqlParam::ByteArray(b) => format!("\\x{}", hex_encode(b)),
         SqlParam::TextArray(arr) => format!(
@@ -487,26 +725,49 @@ pub fn render_param_value(param: &SqlParam) -> String {
     }
 }
 
+/// Render a float the way Postgres spells it: `Infinity`, `-Infinity` and
+/// `NaN` for the non-finite values (Rust would print `inf` / `NaN`).
+fn render_float(n: f64) -> String {
+    if n.is_nan() {
+        "NaN".to_string()
+    } else if n == f64::INFINITY {
+        "Infinity".to_string()
+    } else if n == f64::NEG_INFINITY {
+        "-Infinity".to_string()
+    } else {
+        n.to_string()
+    }
+}
+
+/// JSON number for a float, or an error for a non-finite value (JSON has no
+/// representation for it; sending `null` instead would silently write NULL).
+fn float_to_json(n: f64) -> Result<JsonValue, String> {
+    serde_json::Number::from_f64(n)
+        .map(JsonValue::Number)
+        .ok_or_else(|| {
+            format!(
+                "Cannot send the non-finite float {} in a JSON request body",
+                render_float(n)
+            )
+        })
+}
+
 /// Render a SqlParam value as a JSON value (for request bodies).
-fn param_to_json(param: &SqlParam) -> JsonValue {
-    match param {
+fn param_to_json(param: &SqlParam) -> Result<JsonValue, String> {
+    Ok(match param {
         SqlParam::Null => JsonValue::Null,
         SqlParam::Bool(b) => JsonValue::Bool(*b),
         SqlParam::I16(n) => JsonValue::Number((*n as i64).into()),
         SqlParam::I32(n) => JsonValue::Number((*n as i64).into()),
         SqlParam::I64(n) => JsonValue::Number((*n).into()),
-        SqlParam::F32(n) => serde_json::Number::from_f64(*n as f64)
-            .map(JsonValue::Number)
-            .unwrap_or(JsonValue::Null),
-        SqlParam::F64(n) => serde_json::Number::from_f64(*n)
-            .map(JsonValue::Number)
-            .unwrap_or(JsonValue::Null),
+        SqlParam::F32(n) => float_to_json(*n as f64)?,
+        SqlParam::F64(n) => float_to_json(*n)?,
         SqlParam::Text(s) => JsonValue::String(s.clone()),
         SqlParam::Uuid(u) => JsonValue::String(u.to_string()),
-        SqlParam::Timestamp(t) => JsonValue::String(t.to_string()),
-        SqlParam::TimestampTz(t) => JsonValue::String(t.to_rfc3339()),
-        SqlParam::Date(d) => JsonValue::String(d.to_string()),
-        SqlParam::Time(t) => JsonValue::String(t.to_string()),
+        SqlParam::Timestamp(t) => JsonValue::String(crate::sql::format_timestamp(*t)),
+        SqlParam::TimestampTz(t) => JsonValue::String(crate::sql::format_timestamptz(*t)),
+        SqlParam::Date(d) => JsonValue::String(crate::sql::format_date(*d)),
+        SqlParam::Time(t) => JsonValue::String(crate::sql::format_time(*t)),
         SqlParam::Json(v) => v.clone(),
         SqlParam::ByteArray(b) => JsonValue::String(format!("\\x{}", hex_encode(b))),
         SqlParam::TextArray(arr) => {
@@ -520,7 +781,7 @@ fn param_to_json(param: &SqlParam) -> JsonValue {
         SqlParam::I64Array(arr) => {
             JsonValue::Array(arr.iter().map(|n| JsonValue::Number((*n).into())).collect())
         }
-    }
+    })
 }
 
 /// Wrap `s` in double quotes, backslash-escaping `\` and `"`. Used for
@@ -617,6 +878,22 @@ fn render_logic_tree(
     Ok(format!("({})", items.join(",")))
 }
 
+/// PostgREST operator for an array/range operator. Each one is the
+/// PostgREST spelling of the SQL operator returned by
+/// [`ArrayRangeOperator::as_sql`].
+fn array_range_operator(operator: ArrayRangeOperator) -> &'static str {
+    match operator {
+        ArrayRangeOperator::Contains => "cs",       // @>
+        ArrayRangeOperator::ContainedBy => "cd",    // <@
+        ArrayRangeOperator::Overlaps => "ov",       // &&
+        ArrayRangeOperator::RangeGt => "sr",        // >>  strictly right of
+        ArrayRangeOperator::RangeGte => "nxl",      // &>  does not extend to the left of
+        ArrayRangeOperator::RangeLt => "sl",        // <<  strictly left of
+        ArrayRangeOperator::RangeLte => "nxr",      // &<  does not extend to the right of
+        ArrayRangeOperator::RangeAdjacent => "adj", // -|-
+    }
+}
+
 /// Render a single filter condition as `(key, value)` query-parameter pairs.
 ///
 /// Both halves are returned already percent-encoded. `key` is the column
@@ -640,6 +917,7 @@ fn render_filter(
                 FilterOperator::Gte => "gte",
                 FilterOperator::Lt => "lt",
                 FilterOperator::Lte => "lte",
+                FilterOperator::IsDistinct => "isdistinct",
             };
             let param = params
                 .get(*param_index - 1)
@@ -694,6 +972,7 @@ fn render_filter(
             search_type,
         } => {
             let op = match search_type {
+                TextSearchType::Tsquery => "fts",
                 TextSearchType::Plain => "plfts",
                 TextSearchType::Phrase => "phfts",
                 TextSearchType::Websearch => "wfts",
@@ -716,16 +995,7 @@ fn render_filter(
             operator,
             param_index,
         } => {
-            let op = match operator {
-                ArrayRangeOperator::Contains => "cs",
-                ArrayRangeOperator::ContainedBy => "cd",
-                ArrayRangeOperator::Overlaps => "ov",
-                ArrayRangeOperator::RangeGt => "sl", // strictly left → right of
-                ArrayRangeOperator::RangeGte => "nxl",
-                ArrayRangeOperator::RangeLt => "sr", // strictly right → left of
-                ArrayRangeOperator::RangeLte => "nxr",
-                ArrayRangeOperator::RangeAdjacent => "adj",
-            };
+            let op = array_range_operator(*operator);
             let param = params
                 .get(*param_index - 1)
                 .ok_or_else(|| format!("Missing param at index {}", param_index))?;
@@ -737,9 +1007,16 @@ fn render_filter(
             let mut inner_pairs = Vec::new();
             render_filter(inner, params, ctx, &mut inner_pairs)?;
             for (key, rhs) in inner_pairs {
-                if is_logic_key(&key) {
+                if let Some(tree) = key.strip_prefix("not.").filter(|k| is_logic_key(k)) {
+                    // not(not.or(...)) is or(...)
+                    output.push((tree.to_string(), rhs));
+                } else if is_logic_key(&key) {
                     // A whole tree is negated as not.or=(...) / not.and=(...)
                     output.push((format!("not.{}", key), rhs));
+                } else if let Some(plain) = rhs.strip_prefix("not.") {
+                    // Double negation: NOT (col IS NOT NULL) is `is.null`,
+                    // not the invalid `not.not.is.null`.
+                    output.push((key, plain.to_string()));
                 } else {
                     output.push((key, format!("not.{}", rhs)));
                 }
@@ -751,6 +1028,56 @@ fn render_filter(
         }
         FilterCondition::And(conditions) => {
             output.push(("and".to_string(), render_logic_tree(conditions, params)?));
+        }
+        FilterCondition::PatternList {
+            column,
+            operator,
+            quantifier,
+            param_index,
+        } => {
+            let op = match operator {
+                PatternOperator::Like => "like",
+                PatternOperator::ILike => "ilike",
+            };
+            let param = params
+                .get(*param_index - 1)
+                .ok_or_else(|| format!("Missing param at index {}", param_index))?;
+            // A Postgres array literal: `{"a","b"}` (elements are quoted).
+            let val = encode_value(&render_param_value(param));
+            output.push((
+                render_column(column, ctx),
+                format!("{}({}).{}", op, quantifier.as_postgrest(), val),
+            ));
+        }
+        FilterCondition::Postgrest {
+            column,
+            operator,
+            value,
+            ..
+        } => {
+            // The operator was validated against the allowlist when the
+            // filter was added; the value is raw PostgREST syntax.
+            output.push((
+                render_column(column, ctx),
+                format!("{}.{}", encode_value(operator), encode_value(value)),
+            ));
+        }
+        FilterCondition::OrRaw {
+            filters,
+            referenced_table,
+        } => {
+            let key = match referenced_table {
+                Some(table) if ctx == FilterContext::TopLevel => {
+                    format!("{}.or", encode_value(table))
+                }
+                Some(_) => {
+                    return Err(
+                        "or_raw_referenced cannot be nested inside another filter".to_string()
+                    )
+                }
+                None => "or".to_string(),
+            };
+            output.push((key, format!("({})", encode_value(filters))));
         }
         FilterCondition::Invalid(msg) => return Err(msg.clone()),
         FilterCondition::Raw(sql) => {
@@ -794,26 +1121,22 @@ fn render_filters_to_params(
 fn build_insert_body(parts: &SqlParts, params: &ParamStore) -> Result<JsonValue, String> {
     if parts.many_rows.is_empty() {
         // Single row from set_clauses
-        let mut obj = serde_json::Map::new();
-        for (col, idx) in &parts.set_clauses {
-            let param = params
-                .get(*idx - 1)
-                .ok_or_else(|| format!("Missing param at index {}", idx))?;
-            obj.insert(col.clone(), param_to_json(param));
-        }
-        Ok(JsonValue::Object(obj))
+        build_set_body(&parts.set_clauses, params)
     } else {
-        // Multiple rows
+        // Multiple rows. With default_to_null (the default) a column missing
+        // from a row is sent as null; otherwise it is left out and, with
+        // `Prefer: missing=default` and `columns=`, PostgREST uses the
+        // column default.
+        let columns = parts.insert_columns();
         let rows: Result<Vec<JsonValue>, String> = parts
             .many_rows
             .iter()
             .map(|row| {
-                let mut obj = serde_json::Map::new();
-                for (col, idx) in row {
-                    let param = params
-                        .get(*idx - 1)
-                        .ok_or_else(|| format!("Missing param at index {}", idx))?;
-                    obj.insert(col.clone(), param_to_json(param));
+                let mut obj = build_set_map(row, params)?;
+                if parts.default_to_null {
+                    for col in &columns {
+                        obj.entry(col.to_string()).or_insert(JsonValue::Null);
+                    }
                 }
                 Ok(JsonValue::Object(obj))
             })
@@ -822,28 +1145,47 @@ fn build_insert_body(parts: &SqlParts, params: &ParamStore) -> Result<JsonValue,
     }
 }
 
+/// Build a JSON object from `(column, param_index)` pairs.
+fn build_set_map(
+    pairs: &[(String, usize)],
+    params: &ParamStore,
+) -> Result<serde_json::Map<String, JsonValue>, String> {
+    let mut obj = serde_json::Map::new();
+    for (col, idx) in pairs {
+        let param = params
+            .get(*idx - 1)
+            .ok_or_else(|| format!("Missing param at index {}", idx))?;
+        obj.insert(col.clone(), param_to_json(param)?);
+    }
+    Ok(obj)
+}
+
 /// Build the SET body for UPDATE operations.
 fn build_set_body(
     set_clauses: &[(String, usize)],
     params: &ParamStore,
 ) -> Result<JsonValue, String> {
-    let mut obj = serde_json::Map::new();
-    for (col, idx) in set_clauses {
-        let param = params
-            .get(*idx - 1)
-            .ok_or_else(|| format!("Missing param at index {}", idx))?;
-        obj.insert(col.clone(), param_to_json(param));
-    }
-    Ok(JsonValue::Object(obj))
+    Ok(JsonValue::Object(build_set_map(set_clauses, params)?))
 }
 
-fn build_explain_accept(opts: &ExplainOptions) -> HeaderValue {
-    let mut parts = vec!["application/vnd.pgrst.plan"];
-    if opts.analyze {
-        parts.push("+json; for=\"application/vnd.pgrst.plan+analyze\"");
+/// The `Accept` header asking PostgREST for the execution plan:
+/// `application/vnd.pgrst.plan+<format>; for="<media type>"; options=<a|b>`.
+/// `for_media` is the media type the query would return without explain.
+pub(crate) fn build_explain_accept(
+    opts: &ExplainOptions,
+    for_media: &str,
+) -> Result<HeaderValue, String> {
+    let mut value = format!(
+        "application/vnd.pgrst.plan+{}; for=\"{}\"",
+        opts.format.as_postgrest(),
+        for_media
+    );
+    let options = opts.postgrest_options();
+    if !options.is_empty() {
+        value.push_str("; options=");
+        value.push_str(&options);
     }
-    // Simplify: PostgREST uses Accept header for plan format
-    HeaderValue::from_static("application/vnd.pgrst.plan+json")
+    header_value("Accept", &value)
 }
 
 #[cfg(test)]
@@ -1263,43 +1605,6 @@ mod tests {
     }
 
     // ─── RPC Tests ──────────────────────────────────────────
-
-    #[test]
-    fn test_rpc_simple() {
-        let args = serde_json::json!({"name": "Auckland"});
-        let (url, headers, body) =
-            build_postgrest_rpc("http://localhost:64321", "get_city", &args, false);
-        assert_eq!(url, "http://localhost:64321/rest/v1/rpc/get_city");
-        assert_eq!(headers.get("Content-Type").unwrap(), "application/json");
-        assert_eq!(body["name"], "Auckland");
-    }
-
-    #[test]
-    fn test_rpc_no_args() {
-        let args = serde_json::json!(null);
-        let (_, _, body) = build_postgrest_rpc("http://localhost:64321", "get_all", &args, false);
-        assert!(body.is_object());
-        assert!(body.as_object().unwrap().is_empty());
-    }
-
-    #[test]
-    fn test_rpc_rollback() {
-        let args = serde_json::json!({"name": "Auckland"});
-        let (_, headers, _) =
-            build_postgrest_rpc("http://localhost:64321", "get_city", &args, true);
-        assert_eq!(
-            headers.get("Prefer").unwrap(),
-            "tx=rollback,handling=strict"
-        );
-    }
-
-    #[test]
-    fn test_rpc_no_rollback_no_prefer() {
-        let args = serde_json::json!({"name": "Auckland"});
-        let (_, headers, _) =
-            build_postgrest_rpc("http://localhost:64321", "get_city", &args, false);
-        assert!(headers.get("Prefer").is_none());
-    }
 
     // ─── Param Value Rendering ──────────────────────────────
 
@@ -1846,7 +2151,17 @@ mod tests {
     #[test]
     fn test_encode_rpc_function_name() {
         let args = serde_json::json!(null);
-        let (url, _, _) = build_postgrest_rpc("http://localhost:64321", "get city?x", &args, false);
+        let parts = SqlParts::new(SqlOperation::Select, "public", "get city?x");
+        let (url, _, _) = build_postgrest_rpc_request(
+            "http://localhost:64321",
+            "get city?x",
+            &args,
+            false,
+            RpcMethod::Post,
+            &parts,
+            &ParamStore::new(),
+        )
+        .unwrap();
         assert_eq!(url, "http://localhost:64321/rest/v1/rpc/get%20city%3Fx");
     }
 
@@ -2015,5 +2330,444 @@ mod tests {
             decoded(&url),
             r#"http://x/rest/v1/t?or=("a,b.eq.1,c".eq.2,plain.is.null)"#
         );
+    }
+
+    #[test]
+    fn test_array_range_operators_match_sql() {
+        // Every PostgREST operator must be the spelling of the SQL operator
+        // the direct-SQL backend emits for the same variant.
+        let pairs = [
+            (ArrayRangeOperator::Contains, "cs", "@>"),
+            (ArrayRangeOperator::ContainedBy, "cd", "<@"),
+            (ArrayRangeOperator::Overlaps, "ov", "&&"),
+            (ArrayRangeOperator::RangeGt, "sr", ">>"),
+            (ArrayRangeOperator::RangeGte, "nxl", "&>"),
+            (ArrayRangeOperator::RangeLt, "sl", "<<"),
+            (ArrayRangeOperator::RangeLte, "nxr", "&<"),
+            (ArrayRangeOperator::RangeAdjacent, "adj", "-|-"),
+        ];
+        for (op, pgrst, sql) in pairs {
+            assert_eq!(array_range_operator(op), pgrst, "{op:?}");
+            assert_eq!(op.as_sql(), sql, "{op:?}");
+        }
+    }
+
+    #[test]
+    fn test_range_gt_renders_sr() {
+        let mut parts = SqlParts::new(SqlOperation::Select, "public", "t");
+        parts.filters.push(FilterCondition::ArrayRange {
+            column: "period".into(),
+            operator: ArrayRangeOperator::RangeGt,
+            param_index: 1,
+        });
+        let params = make_params(vec![SqlParam::Text("[1,5)".into())]);
+        let (url, _) = build_postgrest_select("http://x", &parts, &params).unwrap();
+        assert_eq!(decoded(&url), "http://x/rest/v1/t?period=sr.[1,5)");
+    }
+
+    fn gt_id(parts: &mut SqlParts) -> ParamStore {
+        parts.filters.push(FilterCondition::Comparison {
+            column: "id".into(),
+            operator: FilterOperator::Gt,
+            param_index: 1,
+        });
+        make_params(vec![SqlParam::I32(0)])
+    }
+
+    #[test]
+    fn test_delete_emits_order_and_limit() {
+        let mut parts = SqlParts::new(SqlOperation::Delete, "public", "t");
+        let params = gt_id(&mut parts);
+        parts.orders.push(OrderClause {
+            column: "created_at".into(),
+            direction: OrderDirection::Descending,
+            nulls: None,
+        });
+        parts.limit = Some(1);
+        let (url, headers) = build_postgrest_delete("http://x", &parts, &params).unwrap();
+        assert_eq!(
+            url,
+            "http://x/rest/v1/t?id=gt.0&order=created_at.desc&limit=1"
+        );
+        assert!(!headers.contains_key("Range"));
+    }
+
+    #[test]
+    fn test_update_emits_order_and_limit() {
+        let mut parts = SqlParts::new(SqlOperation::Update, "public", "t");
+        let params = gt_id(&mut parts);
+        parts.orders.push(OrderClause {
+            column: "id".into(),
+            direction: OrderDirection::Ascending,
+            nulls: None,
+        });
+        parts.limit = Some(5);
+        let (url, _, _) = build_postgrest_update("http://x", &parts, &params).unwrap();
+        assert_eq!(url, "http://x/rest/v1/t?id=gt.0&order=id.asc&limit=5");
+    }
+
+    #[test]
+    fn test_update_delete_reject_offset() {
+        for op in [SqlOperation::Update, SqlOperation::Delete] {
+            let mut parts = SqlParts::new(op, "public", "t");
+            let params = gt_id(&mut parts);
+            parts.limit = Some(1);
+            parts.offset = Some(3);
+            let err = if op == SqlOperation::Update {
+                build_postgrest_update("http://x", &parts, &params).map(|_| ())
+            } else {
+                build_postgrest_delete("http://x", &parts, &params).map(|_| ())
+            }
+            .unwrap_err();
+            assert!(err.contains("offset"), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_insert_upsert_reject_row_modifiers() {
+        let params = make_params(vec![SqlParam::I32(1)]);
+        let modifiers: [fn(&mut SqlParts); 3] = [
+            |p| p.limit = Some(1),
+            |p| p.offset = Some(1),
+            |p| {
+                p.orders.push(OrderClause {
+                    column: "id".into(),
+                    direction: OrderDirection::Ascending,
+                    nulls: None,
+                })
+            },
+        ];
+        for modify in modifiers {
+            let mut parts = SqlParts::new(SqlOperation::Insert, "public", "t");
+            parts.set_clauses = vec![("id".into(), 1)];
+            modify(&mut parts);
+            assert!(build_postgrest_insert("http://x", &parts, &params).is_err());
+
+            parts.operation = SqlOperation::Upsert;
+            assert!(build_postgrest_upsert("http://x", &parts, &params).is_err());
+        }
+    }
+
+    #[test]
+    fn test_mutation_single_sends_object_accept() {
+        let mut parts = SqlParts::new(SqlOperation::Update, "public", "t");
+        parts.set_clauses = vec![("name".into(), 2)];
+        let mut params = gt_id(&mut parts);
+        params.push(SqlParam::Text("x".into()));
+        parts.single = true;
+        let (url, headers, _) = build_postgrest_update("http://x", &parts, &params).unwrap();
+        assert_eq!(url, "http://x/rest/v1/t?id=gt.0");
+        assert_eq!(
+            headers.get("Accept").unwrap(),
+            "application/vnd.pgrst.object+json"
+        );
+
+        let mut parts = SqlParts::new(SqlOperation::Delete, "public", "t");
+        let params = gt_id(&mut parts);
+        parts.maybe_single = true;
+        let (url, headers) = build_postgrest_delete("http://x", &parts, &params).unwrap();
+        assert_eq!(url, "http://x/rest/v1/t?id=gt.0");
+        assert_eq!(
+            headers.get("Accept").unwrap(),
+            "application/vnd.pgrst.object+json"
+        );
+    }
+
+    // ─── Audit wave 2 ───────────────────────────────────────
+
+    #[test]
+    fn test_clean_select_keeps_quoted_identifiers() {
+        assert_eq!(clean_select("\"name\", \"country_id\""), "name,country_id");
+        assert_eq!(
+            clean_select("id, author:users ( name, email )"),
+            "id,author:users(name,email)"
+        );
+        assert_eq!(clean_select("\"first name\", id"), "\"first name\",id");
+        assert_eq!(clean_select("\"a,b\""), "\"a,b\"");
+        assert_eq!(clean_select("\"Mixed\"\"q\""), "\"Mixed\"\"q\"");
+    }
+
+    #[test]
+    fn test_select_embed_with_multiple_columns() {
+        let mut parts = SqlParts::new(SqlOperation::Select, "public", "posts");
+        parts.select_columns = Some("id, author(name, email)".into());
+        let (url, _) = build_postgrest_select("http://x", &parts, &ParamStore::new()).unwrap();
+        assert_eq!(url, "http://x/rest/v1/posts?select=id,author(name,email)");
+    }
+
+    #[test]
+    fn test_explain_accept_header() {
+        let mut parts = SqlParts::new(SqlOperation::Select, "public", "t");
+        parts.explain = Some(ExplainOptions::default());
+        let (_, headers) = build_postgrest_select("http://x", &parts, &ParamStore::new()).unwrap();
+        assert_eq!(
+            headers.get("Accept").unwrap(),
+            "application/vnd.pgrst.plan+json; for=\"application/json\""
+        );
+
+        parts.explain = Some(ExplainOptions {
+            analyze: true,
+            verbose: true,
+            buffers: true,
+            format: ExplainFormat::Text,
+            ..Default::default()
+        });
+        parts.single = true;
+        let (_, headers) = build_postgrest_select("http://x", &parts, &ParamStore::new()).unwrap();
+        assert_eq!(
+            headers.get("Accept").unwrap(),
+            "application/vnd.pgrst.plan+text; for=\"application/vnd.pgrst.object+json\"; \
+             options=analyze|verbose|buffers"
+        );
+    }
+
+    #[test]
+    fn test_head_honours_count_option() {
+        let mut parts = SqlParts::new(SqlOperation::Select, "public", "t");
+        parts.head = true;
+        parts.count = CountOption::Estimated;
+        let (_, headers) = build_postgrest_select("http://x", &parts, &ParamStore::new()).unwrap();
+        assert_eq!(headers.get("Prefer").unwrap(), "count=estimated");
+    }
+
+    #[test]
+    fn test_not_is_not_null_is_not_double_negated() {
+        let mut parts = SqlParts::new(SqlOperation::Select, "public", "t");
+        parts
+            .filters
+            .push(FilterCondition::Not(Box::new(FilterCondition::Is {
+                column: "deleted_at".into(),
+                value: IsValue::NotNull,
+            })));
+        let (url, _) = build_postgrest_select("http://x", &parts, &ParamStore::new()).unwrap();
+        assert_eq!(url, "http://x/rest/v1/t?deleted_at=is.null");
+    }
+
+    #[test]
+    fn test_mutations_send_select_for_returning_columns() {
+        let params = make_params(vec![SqlParam::I32(1)]);
+        let mut parts = SqlParts::new(SqlOperation::Insert, "public", "t");
+        parts.set_clauses = vec![("a".into(), 1)];
+        parts.returning = Some("id, author(name)".into());
+        let (url, _, _) = build_postgrest_insert("http://x", &parts, &params).unwrap();
+        assert_eq!(url, "http://x/rest/v1/t?select=id,author(name)");
+
+        parts.operation = SqlOperation::Upsert;
+        parts.conflict_columns = vec!["id".into()];
+        let (url, _, _) = build_postgrest_upsert("http://x", &parts, &params).unwrap();
+        assert_eq!(
+            url,
+            "http://x/rest/v1/t?on_conflict=id&select=id,author(name)"
+        );
+
+        let mut parts = SqlParts::new(SqlOperation::Update, "public", "t");
+        parts.set_clauses = vec![("a".into(), 1)];
+        parts.returning = Some("id".into());
+        let (url, _, _) = build_postgrest_update("http://x", &parts, &params).unwrap();
+        assert_eq!(url, "http://x/rest/v1/t?select=id");
+
+        let mut parts = SqlParts::new(SqlOperation::Delete, "public", "t");
+        parts.returning = Some("*".into());
+        let (url, _) = build_postgrest_delete("http://x", &parts, &params).unwrap();
+        assert_eq!(url, "http://x/rest/v1/t");
+    }
+
+    #[test]
+    fn test_insert_many_columns_and_missing_default() {
+        let params = make_params(vec![SqlParam::I32(1), SqlParam::I32(2), SqlParam::I32(3)]);
+        let mut parts = SqlParts::new(SqlOperation::Insert, "public", "t");
+        parts.many_rows = vec![
+            vec![("a".into(), 1), ("b".into(), 2)],
+            vec![("c".into(), 3)],
+        ];
+        let (url, headers, body) = build_postgrest_insert("http://x", &parts, &params).unwrap();
+        assert_eq!(url, "http://x/rest/v1/t?columns=a,b,c");
+        assert_eq!(headers.get("Prefer").unwrap(), "return=minimal");
+        assert_eq!(
+            body,
+            serde_json::json!([{"a": 1, "b": 2, "c": null}, {"a": null, "b": null, "c": 3}])
+        );
+
+        parts.default_to_null = false;
+        let (_, headers, body) = build_postgrest_insert("http://x", &parts, &params).unwrap();
+        assert_eq!(
+            headers.get("Prefer").unwrap(),
+            "return=minimal,missing=default"
+        );
+        assert_eq!(body, serde_json::json!([{"a": 1, "b": 2}, {"c": 3}]));
+
+        parts.operation = SqlOperation::Upsert;
+        let (url, headers, _) = build_postgrest_upsert("http://x", &parts, &params).unwrap();
+        assert_eq!(url, "http://x/rest/v1/t?columns=a,b,c");
+        assert_eq!(
+            headers.get("Prefer").unwrap(),
+            "resolution=merge-duplicates,return=minimal,missing=default"
+        );
+    }
+
+    #[test]
+    fn test_insert_many_columns_quotes_keys_with_list_syntax() {
+        let params = make_params(vec![SqlParam::I32(1), SqlParam::I32(2)]);
+        let mut parts = SqlParts::new(SqlOperation::Insert, "public", "t");
+        parts.many_rows = vec![vec![("a,b".into(), 1), ("plain".into(), 2)]];
+        let (url, _, _) = build_postgrest_insert("http://x", &parts, &params).unwrap();
+        // `"a,b"` stays one column after PostgREST decodes the query string.
+        assert_eq!(url, "http://x/rest/v1/t?columns=%22a%2Cb%22,plain");
+        parts.operation = SqlOperation::Upsert;
+        let (url, _, _) = build_postgrest_upsert("http://x", &parts, &params).unwrap();
+        assert_eq!(url, "http://x/rest/v1/t?columns=%22a%2Cb%22,plain");
+    }
+
+    #[test]
+    fn test_referenced_table_modifiers() {
+        let mut parts = SqlParts::new(SqlOperation::Select, "public", "countries");
+        parts.referenced_orders.push((
+            "cities".into(),
+            OrderClause {
+                column: "name".into(),
+                direction: OrderDirection::Descending,
+                nulls: None,
+            },
+        ));
+        parts.referenced_orders.push((
+            "cities".into(),
+            OrderClause {
+                column: "id".into(),
+                direction: OrderDirection::Ascending,
+                nulls: Some(NullsPosition::Last),
+            },
+        ));
+        parts.referenced_limits.push(("cities".into(), 2));
+        parts.referenced_offsets.push(("cities".into(), 4));
+        parts.filters.push(FilterCondition::OrRaw {
+            filters: "name.eq.Paris,name.eq.Rome".into(),
+            referenced_table: Some("cities".into()),
+        });
+        let (url, _) = build_postgrest_select("http://x", &parts, &ParamStore::new()).unwrap();
+        assert_eq!(
+            url,
+            "http://x/rest/v1/countries?cities.or=(name.eq.Paris%2Cname.eq.Rome)\
+             &cities.order=name.desc,id.asc.nullslast&cities.limit=2&cities.offset=4"
+        );
+    }
+
+    #[test]
+    fn test_postgrest_filter_and_pattern_list_rendering() {
+        let mut parts = SqlParts::new(SqlOperation::Select, "public", "t");
+        parts.filters.push(FilterCondition::Postgrest {
+            column: "id".into(),
+            operator: "in".into(),
+            value: "(1,2)".into(),
+            sql: Box::new(FilterCondition::Invalid("unused".into())),
+        });
+        parts
+            .filters
+            .push(FilterCondition::Not(Box::new(FilterCondition::Postgrest {
+                column: "tags".into(),
+                operator: "cs".into(),
+                value: "{a,b}".into(),
+                sql: Box::new(FilterCondition::Invalid("unused".into())),
+            })));
+        parts.filters.push(FilterCondition::PatternList {
+            column: "name".into(),
+            operator: PatternOperator::Like,
+            quantifier: crate::sql::PatternQuantifier::All,
+            param_index: 1,
+        });
+        parts.filters.push(FilterCondition::Comparison {
+            column: "x".into(),
+            operator: FilterOperator::IsDistinct,
+            param_index: 2,
+        });
+        parts.filters.push(FilterCondition::OrRaw {
+            filters: "a.eq.1,b.gt.2".into(),
+            referenced_table: None,
+        });
+        let params = make_params(vec![
+            SqlParam::TextArray(vec!["%a%".into(), "b,c".into()]),
+            SqlParam::Null,
+        ]);
+        let (url, _) = build_postgrest_select("http://x", &parts, &params).unwrap();
+        assert_eq!(
+            url,
+            "http://x/rest/v1/t?id=in.%281%2C2%29&tags=not.cs.%7Ba%2Cb%7D\
+             &name=like(all).%7B%22%25a%25%22%2C%22b%2Cc%22%7D&x=isdistinct.null\
+             &or=(a.eq.1%2Cb.gt.2)"
+        );
+    }
+
+    #[test]
+    fn test_non_finite_floats() {
+        assert_eq!(
+            render_param_value(&SqlParam::F64(f64::INFINITY)),
+            "Infinity"
+        );
+        assert_eq!(
+            render_param_value(&SqlParam::F64(f64::NEG_INFINITY)),
+            "-Infinity"
+        );
+        assert_eq!(render_param_value(&SqlParam::F32(f32::NAN)), "NaN");
+        assert_eq!(render_param_value(&SqlParam::F64(1.5)), "1.5");
+
+        let mut parts = SqlParts::new(SqlOperation::Insert, "public", "t");
+        parts.set_clauses = vec![("v".into(), 1)];
+        let params = make_params(vec![SqlParam::F64(f64::NAN)]);
+        let err = build_postgrest_insert("http://x", &parts, &params).unwrap_err();
+        assert!(err.contains("non-finite"), "{err}");
+    }
+
+    // Date/time params reach PostgREST as the same text chrono produced
+    // (`NaiveDateTime`/`NaiveDate`/`NaiveTime` Display, `to_rfc3339()`), in
+    // both filter values and JSON bodies.
+    #[test]
+    fn test_date_time_params_render_like_chrono() {
+        use time::macros::{date, datetime, time};
+        let cases = [
+            (
+                SqlParam::Timestamp(datetime!(2024-01-15 10:30:00)),
+                "2024-01-15 10:30:00",
+            ),
+            (
+                SqlParam::Timestamp(datetime!(2024-01-15 10:30:00.123456)),
+                "2024-01-15 10:30:00.123456",
+            ),
+            (
+                SqlParam::TimestampTz(datetime!(2024-01-15 10:30:00 UTC)),
+                "2024-01-15T10:30:00+00:00",
+            ),
+            (
+                SqlParam::TimestampTz(datetime!(2024-01-15 10:30:00.5 UTC)),
+                "2024-01-15T10:30:00.500+00:00",
+            ),
+            (SqlParam::Date(date!(2024 - 06 - 15)), "2024-06-15"),
+            (SqlParam::Time(time!(14:30:00)), "14:30:00"),
+            (SqlParam::Time(time!(14:30:00.001)), "14:30:00.001"),
+        ];
+        for (param, expected) in cases {
+            assert_eq!(render_param_value(&param), expected);
+            assert_eq!(
+                param_to_json(&param).unwrap(),
+                JsonValue::String(expected.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn test_timestamptz_filter_value_is_encoded_rfc3339() {
+        use time::macros::datetime;
+        let mut parts = SqlParts::new(SqlOperation::Select, "public", "events");
+        parts.filters.push(FilterCondition::Comparison {
+            column: "at".to_string(),
+            operator: FilterOperator::Gte,
+            param_index: 1,
+        });
+        let params = make_params(vec![SqlParam::TimestampTz(
+            datetime!(2024-01-15 10:30:00.25 UTC),
+        )]);
+        let (url, _) = build_postgrest_select("http://x", &parts, &params).unwrap();
+        let expected = format!("at=gte.{}", encode_value("2024-01-15T10:30:00.250+00:00"));
+        assert!(url.ends_with(&expected), "{url}");
+        // `+` must not reach the URL raw (it would decode as a space).
+        assert!(!url.contains('+'), "{url}");
     }
 }

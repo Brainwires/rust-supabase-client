@@ -6,10 +6,12 @@ Query builder, filters, modifiers, and SQL/PostgREST execution for supabase-clie
 
 ## Key Features
 
-- **`SupabaseClientQueryExt`** extension trait — adds `.from()`, `.from_typed()`, `.rpc()`, `.rpc_typed()` to `SupabaseClient`
+- **`SupabaseClientQueryExt`** extension trait — adds `.from()`, `.from_typed()`, `.rpc()`, `.rpc_get()`, `.rpc_typed()` to `SupabaseClient`
 - Fluent builders: `SelectBuilder`, `InsertBuilder`, `UpdateBuilder`, `DeleteBuilder`, `UpsertBuilder`, `RpcBuilder`
-- 20+ filter methods: `eq`, `neq`, `gt`, `lt`, `gte`, `lte`, `like`, `ilike`, `in_`, `is`, `contains`, `overlaps`, `text_search`, `or_`, `not_`, and more
-- Modifiers: `order`, `limit`, `range`, `single`, `count`, `head`, `explain`
+- 20+ filter methods: `eq`, `neq`, `gt`, `lt`, `gte`, `lte`, `like`, `ilike`, `like_all_of`/`like_any_of`, `in_`, `is`, `is_distinct`, `contains`, `overlaps`, `text_search`, `or_filter`, `not_filter`, and more
+- postgrest-js style `filter(column, operator, value)`, `not(column, operator, value)` and `or_raw("a.eq.1,b.gt.2")`
+- Modifiers: `order`, `limit`, `range`, `single`, `count`, `head`, `explain`, plus `order_referenced` / `limit_referenced` / `range_referenced` for embedded tables
+- RPC calls over `POST`, `GET` (`.get()`) or `HEAD` (`.head()`), with filters and modifiers on set-returning functions
 - Response format overrides: `.csv()` and `.geojson()`
 - Count options: `exact`, `planned`, `estimated` via `count_option()`
 - RPC dry-run with `.rollback()`

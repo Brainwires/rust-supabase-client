@@ -17,22 +17,21 @@ describe('PostgREST CRUD', () => {
     await mock.close();
   });
 
-  it('from_select returns array of rows', async () => {
+  it('fromSelect returns array of rows', async () => {
     const client = new WasmSupabaseClient(mock.url, API_KEY);
-    const rows = await client.from_select('users', '*');
+    const rows = await client.fromSelect('users', '*');
     assert.ok(Array.isArray(rows));
     assert.equal(rows.length, MOCK_ROWS.length);
-    // Row is a HashMap → serde_wasm_bindgen serializes as JS Map
-    assert.ok(rows[0] instanceof Map, 'rows are Map objects');
-    assert.equal(rows[0].get('id'), 1);
-    assert.equal(rows[0].get('name'), 'Alice');
+    // Rows are plain objects, like JSON.parse output.
+    assert.ok(!(rows[0] instanceof Map), 'rows are plain objects');
+    assert.deepEqual(rows[0], { id: 1, name: 'Alice' });
     client.free();
   });
 
-  it('from_select sends correct headers', async () => {
+  it('fromSelect sends correct headers', async () => {
     mock.requestLog.length = 0;
     const client = new WasmSupabaseClient(mock.url, API_KEY);
-    await client.from_select('users', '*');
+    await client.fromSelect('users', '*');
 
     const req = mock.requestLog.find((r) => r.path.startsWith('/rest/v1/'));
     assert.ok(req, 'request was logged');
@@ -42,23 +41,23 @@ describe('PostgREST CRUD', () => {
     client.free();
   });
 
-  it('from_insert with JSON object succeeds', async () => {
+  it('fromInsert with JSON object succeeds', async () => {
     const client = new WasmSupabaseClient(mock.url, API_KEY);
-    const result = await client.from_insert('users', { name: 'Charlie', email: 'charlie@test.com' });
+    const result = await client.fromInsert('users', { name: 'Charlie', email: 'charlie@test.com' });
     assert.ok(result);
     client.free();
   });
 
-  it('from_update with eq filter succeeds', async () => {
+  it('fromUpdate with eq filter succeeds', async () => {
     const client = new WasmSupabaseClient(mock.url, API_KEY);
-    const result = await client.from_update('users', { name: 'Updated' }, 'id', '1');
+    const result = await client.fromUpdate('users', { name: 'Updated' }, 'id', '1');
     assert.ok(result);
     client.free();
   });
 
-  it('from_delete with eq filter succeeds', async () => {
+  it('fromDelete with eq filter succeeds', async () => {
     const client = new WasmSupabaseClient(mock.url, API_KEY);
-    const result = await client.from_delete('users', 'id', '1');
+    const result = await client.fromDelete('users', 'id', '1');
     assert.ok(result);
     client.free();
   });
@@ -68,25 +67,55 @@ describe('PostgREST CRUD', () => {
     errorMock.setResponse('GET', '/rest/v1/', { status: 500, body: 'Internal Server Error' });
 
     const client = new WasmSupabaseClient(errorMock.url, API_KEY);
-    await assert.rejects(async () => await client.from_select('users', '*'));
+    await assert.rejects(async () => await client.fromSelect('users', '*'));
     client.free();
     await errorMock.close();
   });
 
   it('server 401 causes rejection on select', async () => {
     const errorMock = await createMockServer(API_KEY);
-    errorMock.setResponse('GET', '/rest/v1/', { status: 401, body: { message: 'Unauthorized' } });
+    errorMock.setResponse('GET', '/rest/v1/', {
+      status: 401,
+      body: { message: 'JWT expired', code: 'PGRST301' },
+    });
 
     const client = new WasmSupabaseClient(errorMock.url, API_KEY);
-    await assert.rejects(async () => await client.from_select('users', '*'));
+    await assert.rejects(client.fromSelect('users', '*'), (err) => {
+      assert.ok(err instanceof Error, 'rejects with an Error object');
+      assert.equal(err.name, 'PostgrestError');
+      assert.equal(err.status, 401);
+      assert.equal(err.code, 'PGRST301');
+      return true;
+    });
     client.free();
     await errorMock.close();
   });
 
-  it('from_select sends request to correct table path', async () => {
+  it('setAccessToken makes queries send the user JWT', async () => {
     mock.requestLog.length = 0;
     const client = new WasmSupabaseClient(mock.url, API_KEY);
-    await client.from_select('cities', 'id,name');
+    client.setAccessToken('user-jwt');
+    await client.fromSelect('users', '*');
+    const req = mock.requestLog.find((r) => r.path.startsWith('/rest/v1/'));
+    assert.equal(req.headers['authorization'], 'Bearer user-jwt');
+    assert.equal(req.headers['apikey'], API_KEY);
+    client.free();
+  });
+
+  it('fromInsert rejects a non-object row with a TypeError-named Error', async () => {
+    const client = new WasmSupabaseClient(mock.url, API_KEY);
+    await assert.rejects(client.fromInsert('users', [1, 2]), (err) => {
+      assert.ok(err instanceof Error);
+      assert.equal(err.name, 'TypeError');
+      return true;
+    });
+    client.free();
+  });
+
+  it('fromSelect sends request to correct table path', async () => {
+    mock.requestLog.length = 0;
+    const client = new WasmSupabaseClient(mock.url, API_KEY);
+    await client.fromSelect('cities', 'id,name');
 
     const req = mock.requestLog.find((r) => r.path === '/rest/v1/cities');
     assert.ok(req, 'request was sent to /rest/v1/cities');

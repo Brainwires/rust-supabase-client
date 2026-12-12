@@ -1,5 +1,5 @@
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use serde_json::Value as JsonValue;
+use time::{Date, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
 use uuid::Uuid;
 
 /// Type-erased SQL parameter for dynamic query building.
@@ -14,10 +14,12 @@ pub enum SqlParam {
     F64(f64),
     Text(String),
     Uuid(Uuid),
-    Timestamp(NaiveDateTime),
-    TimestampTz(chrono::DateTime<chrono::Utc>),
-    Date(NaiveDate),
-    Time(NaiveTime),
+    /// `timestamp` (without time zone).
+    Timestamp(PrimitiveDateTime),
+    /// `timestamptz`. Sent to PostgREST in UTC (`+00:00`).
+    TimestampTz(OffsetDateTime),
+    Date(Date),
+    Time(Time),
     Json(JsonValue),
     ByteArray(Vec<u8>),
     TextArray(Vec<String>),
@@ -92,25 +94,25 @@ impl IntoSqlParam for Uuid {
     }
 }
 
-impl IntoSqlParam for NaiveDateTime {
+impl IntoSqlParam for PrimitiveDateTime {
     fn into_sql_param(self) -> SqlParam {
         SqlParam::Timestamp(self)
     }
 }
 
-impl IntoSqlParam for chrono::DateTime<chrono::Utc> {
+impl IntoSqlParam for OffsetDateTime {
     fn into_sql_param(self) -> SqlParam {
         SqlParam::TimestampTz(self)
     }
 }
 
-impl IntoSqlParam for NaiveDate {
+impl IntoSqlParam for Date {
     fn into_sql_param(self) -> SqlParam {
         SqlParam::Date(self)
     }
 }
 
-impl IntoSqlParam for NaiveTime {
+impl IntoSqlParam for Time {
     fn into_sql_param(self) -> SqlParam {
         SqlParam::Time(self)
     }
@@ -155,7 +157,63 @@ impl<T: IntoSqlParam> IntoSqlParam for Option<T> {
     }
 }
 
+// ---- Date/time text forms ----
+//
+// PostgREST receives date/time parameters as text (filter values and JSON
+// bodies). These keep the exact text the crate sent when it used chrono
+// (`NaiveDate` / `NaiveTime` / `NaiveDateTime` Display and
+// `DateTime<Utc>::to_rfc3339()`); `time`'s own Display differs. See
+// `supabase_client_core::datetime_fmt` for the format rules.
+
+/// `YYYY-MM-DD`.
+pub(crate) fn format_date(d: Date) -> String {
+    supabase_client_core::datetime_fmt::date(d.year(), d.month().into(), d.day())
+}
+
+/// `HH:MM:SS[.fff|.ffffff|.fffffffff]`.
+pub(crate) fn format_time(t: Time) -> String {
+    supabase_client_core::datetime_fmt::time(t.hour(), t.minute(), t.second(), t.nanosecond())
+}
+
+/// `YYYY-MM-DD HH:MM:SS[.fraction]`.
+pub(crate) fn format_timestamp(dt: PrimitiveDateTime) -> String {
+    use supabase_client_core::datetime_fmt::{write_date, write_time};
+    let mut out = String::with_capacity(29);
+    write_date(&mut out, dt.year(), dt.month().into(), dt.day());
+    out.push(' ');
+    write_time(
+        &mut out,
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
+        dt.nanosecond(),
+    );
+    out
+}
+
+/// RFC 3339 in UTC: `YYYY-MM-DDTHH:MM:SS[.fraction]+00:00`. A value whose
+/// UTC form is out of `time`'s range keeps its own offset instead.
+pub(crate) fn format_timestamptz(dt: OffsetDateTime) -> String {
+    use supabase_client_core::datetime_fmt::{write_date, write_offset, write_time};
+    let dt = dt.checked_to_offset(UtcOffset::UTC).unwrap_or(dt);
+    let mut out = String::with_capacity(35);
+    write_date(&mut out, dt.year(), dt.month().into(), dt.day());
+    out.push('T');
+    write_time(
+        &mut out,
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
+        dt.nanosecond(),
+    );
+    write_offset(&mut out, dt.offset().whole_seconds());
+    out
+}
+
 /// Store for collecting parameters during query building.
+/// Not part of the stable API: an internal of the query builder, exposed
+/// for the crate's integration tests and `#[doc(hidden)]`.
+#[doc(hidden)]
 #[derive(Debug, Clone, Default)]
 pub struct ParamStore {
     params: Vec<SqlParam>,
@@ -205,6 +263,9 @@ impl ParamStore {
 // --- Filter types ---
 
 /// A single filter condition in a WHERE clause.
+/// Not part of the stable API: an internal of the query builder, exposed
+/// for the crate's integration tests and `#[doc(hidden)]`.
+#[doc(hidden)]
 #[derive(Debug, Clone)]
 pub enum FilterCondition {
     /// column op $N (e.g. "name" = $1)
@@ -245,7 +306,36 @@ pub enum FilterCondition {
     Or(Vec<FilterCondition>),
     /// (condition AND condition AND ...) - used inside or_filter
     And(Vec<FilterCondition>),
-    /// Raw SQL fragment (escape hatch)
+    /// column LIKE/ILIKE ALL|ANY ($N) where `$N` is a text array of patterns
+    /// (PostgREST `like(all).{a,b}`).
+    PatternList {
+        column: String,
+        operator: PatternOperator,
+        quantifier: PatternQuantifier,
+        param_index: usize,
+    },
+    /// A filter given in PostgREST syntax by
+    /// [`Filterable::filter`](crate::Filterable::filter) /
+    /// [`Filterable::not`](crate::Filterable::not): sent as
+    /// `column=operator.value` over REST (the operator is validated, the
+    /// value is percent-encoded but otherwise passed through). `sql` is the
+    /// direct-SQL equivalent, or [`FilterCondition::Invalid`] when the
+    /// operator or value has no direct-SQL translation (REST is unaffected).
+    Postgrest {
+        column: String,
+        operator: String,
+        value: String,
+        sql: Box<FilterCondition>,
+    },
+    /// A raw PostgREST `or` filter (`a.eq.1,b.gt.2`), optionally on a
+    /// referenced (embedded) table (`<table>.or=(...)`). REST only.
+    OrRaw {
+        filters: String,
+        referenced_table: Option<String>,
+    },
+    /// Raw SQL fragment (escape hatch, direct SQL only). Wrapped in
+    /// parentheses when generated. See
+    /// [`Filterable::raw_sql_filter`](crate::Filterable::raw_sql_filter).
     Raw(String),
     /// Match multiple column=value conditions (AND)
     Match { conditions: Vec<(String, usize)> },
@@ -269,6 +359,9 @@ impl FilterCondition {
     }
 }
 
+/// Not part of the stable API: an internal of the query builder, exposed
+/// for the crate's integration tests and `#[doc(hidden)]`.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterOperator {
     Eq,
@@ -277,6 +370,8 @@ pub enum FilterOperator {
     Gte,
     Lt,
     Lte,
+    /// `IS DISTINCT FROM` (PostgREST `isdistinct`).
+    IsDistinct,
 }
 
 impl FilterOperator {
@@ -288,10 +383,40 @@ impl FilterOperator {
             Self::Gte => ">=",
             Self::Lt => "<",
             Self::Lte => "<=",
+            Self::IsDistinct => "IS DISTINCT FROM",
         }
     }
 }
 
+/// Quantifier of a pattern list filter (`LIKE ALL` / `LIKE ANY`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatternQuantifier {
+    /// Every pattern must match (`like(all)`).
+    All,
+    /// At least one pattern must match (`like(any)`).
+    Any,
+}
+
+impl PatternQuantifier {
+    pub fn as_sql(&self) -> &'static str {
+        match self {
+            Self::All => "ALL",
+            Self::Any => "ANY",
+        }
+    }
+
+    /// The PostgREST spelling (`all` / `any`).
+    pub fn as_postgrest(&self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Any => "any",
+        }
+    }
+}
+
+/// Not part of the stable API: an internal of the query builder, exposed
+/// for the crate's integration tests and `#[doc(hidden)]`.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PatternOperator {
     Like,
@@ -331,11 +456,15 @@ pub enum TextSearchType {
     Plain,
     Phrase,
     Websearch,
+    /// `to_tsquery` (PostgREST `fts`, the postgrest-js default): the query
+    /// uses tsquery syntax (`'fat' & 'rat'`).
+    Tsquery,
 }
 
 impl TextSearchType {
     pub fn function_name(&self) -> &'static str {
         match self {
+            Self::Tsquery => "to_tsquery",
             Self::Plain => "plainto_tsquery",
             Self::Phrase => "phraseto_tsquery",
             Self::Websearch => "websearch_to_tsquery",
@@ -343,6 +472,9 @@ impl TextSearchType {
     }
 }
 
+/// Not part of the stable API: an internal of the query builder, exposed
+/// for the crate's integration tests and `#[doc(hidden)]`.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArrayRangeOperator {
     Contains,
@@ -372,6 +504,9 @@ impl ArrayRangeOperator {
 
 // --- Order / Modifier types ---
 
+/// Not part of the stable API: an internal of the query builder, exposed
+/// for the crate's integration tests and `#[doc(hidden)]`.
+#[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct OrderClause {
     pub column: String,
@@ -425,6 +560,9 @@ pub enum CountOption {
 // --- SQL Parts ---
 
 /// The type of SQL operation.
+/// Not part of the stable API: an internal of the query builder, exposed
+/// for the crate's integration tests and `#[doc(hidden)]`.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SqlOperation {
     Select,
@@ -435,6 +573,9 @@ pub enum SqlOperation {
 }
 
 /// Collects all the components of a SQL query being built.
+/// Not part of the stable API: an internal of the query builder, exposed
+/// for the crate's integration tests and `#[doc(hidden)]`.
+#[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct SqlParts {
     pub operation: SqlOperation,
@@ -474,23 +615,74 @@ pub struct SqlParts {
     pub explain: Option<ExplainOptions>,
     /// Head mode: SELECT count(*) only, no rows
     pub head: bool,
+    /// INSERT/UPSERT: when `false`, columns missing from some rows of a bulk
+    /// insert take their column DEFAULT instead of NULL (REST:
+    /// `Prefer: missing=default`). Defaults to `true`.
+    pub default_to_null: bool,
+    /// `order` on a referenced (embedded) table: `(table, clause)`.
+    /// REST only (`<table>.order=...`).
+    pub referenced_orders: Vec<(String, OrderClause)>,
+    /// `limit` on a referenced (embedded) table: `(table, limit)`.
+    /// REST only (`<table>.limit=...`).
+    pub referenced_limits: Vec<(String, i64)>,
+    /// `offset` on a referenced (embedded) table: `(table, offset)`.
+    /// REST only (`<table>.offset=...`).
+    pub referenced_offsets: Vec<(String, i64)>,
+    /// Whether the client's retry policy applies to this query (REST `GET` /
+    /// `HEAD` only). `false` after `.no_retry()`.
+    pub retry: bool,
 }
 
 /// Options for the EXPLAIN modifier.
+///
+/// The default (like postgrest-js) does not `ANALYZE`, so the query is only
+/// planned, not run. Over REST the options are sent in the
+/// `application/vnd.pgrst.plan` media type (PostgREST must have
+/// `db-plan-enabled`); with direct SQL they become `EXPLAIN (...)` options.
 #[derive(Debug, Clone)]
 pub struct ExplainOptions {
+    /// Run the query and report actual timings (`ANALYZE`).
     pub analyze: bool,
+    /// `VERBOSE` output.
     pub verbose: bool,
+    /// Include modified configuration parameters (`SETTINGS`).
+    pub settings: bool,
+    /// Include buffer usage (`BUFFERS`).
+    pub buffers: bool,
+    /// Include WAL record generation (`WAL`, requires `analyze`).
+    pub wal: bool,
     pub format: ExplainFormat,
 }
 
 impl Default for ExplainOptions {
     fn default() -> Self {
         Self {
-            analyze: true,
+            analyze: false,
             verbose: false,
+            settings: false,
+            buffers: false,
+            wal: false,
             format: ExplainFormat::Json,
         }
+    }
+}
+
+impl ExplainOptions {
+    /// The enabled options in PostgREST spelling, `|`-separated
+    /// (`analyze|verbose`), or an empty string.
+    pub fn postgrest_options(&self) -> String {
+        [
+            (self.analyze, "analyze"),
+            (self.verbose, "verbose"),
+            (self.settings, "settings"),
+            (self.buffers, "buffers"),
+            (self.wal, "wal"),
+        ]
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, name)| *name)
+        .collect::<Vec<_>>()
+        .join("|")
     }
 }
 
@@ -504,6 +696,16 @@ pub enum ExplainFormat {
 }
 
 impl ExplainFormat {
+    /// The PostgREST media type suffix (`application/vnd.pgrst.plan+<suffix>`).
+    pub fn as_postgrest(&self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Json => "json",
+            Self::Xml => "xml",
+            Self::Yaml => "yaml",
+        }
+    }
+
     pub fn as_sql(&self) -> &'static str {
         match self {
             Self::Text => "TEXT",
@@ -541,7 +743,39 @@ impl SqlParts {
             schema_override: None,
             explain: None,
             head: false,
+            default_to_null: true,
+            referenced_orders: Vec::new(),
+            referenced_limits: Vec::new(),
+            referenced_offsets: Vec::new(),
+            retry: true,
         }
+    }
+
+    /// The columns of an INSERT/UPSERT: the union of the keys of every row
+    /// (`set_clauses` for a single row, `many_rows` for a bulk insert), in
+    /// first-seen order.
+    pub fn insert_columns(&self) -> Vec<&str> {
+        let mut columns: Vec<&str> = Vec::new();
+        let rows: Vec<&Vec<(String, usize)>> = if self.many_rows.is_empty() {
+            vec![&self.set_clauses]
+        } else {
+            self.many_rows.iter().collect()
+        };
+        for row in rows {
+            for (col, _) in row {
+                if !columns.contains(&col.as_str()) {
+                    columns.push(col);
+                }
+            }
+        }
+        columns
+    }
+
+    /// Whether any modifier targets a referenced (embedded) table.
+    pub fn has_referenced_modifiers(&self) -> bool {
+        !self.referenced_orders.is_empty()
+            || !self.referenced_limits.is_empty()
+            || !self.referenced_offsets.is_empty()
     }
 
     /// The message of the first validation error recorded by a filter or
@@ -570,6 +804,7 @@ impl SqlParts {
 }
 
 /// Validate that a column name is safe (no SQL injection).
+#[doc(hidden)]
 pub fn validate_column_name(name: &str) -> Result<(), supabase_client_core::SupabaseError> {
     if name.is_empty() {
         return Err(supabase_client_core::SupabaseError::query_builder(
@@ -585,12 +820,14 @@ pub fn validate_column_name(name: &str) -> Result<(), supabase_client_core::Supa
 }
 
 /// Quote an SQL identifier, doubling any embedded double quotes.
+#[doc(hidden)]
 pub fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// Whether `name` is a plain, unquoted SQL identifier
 /// (`[A-Za-z_][A-Za-z0-9_$]*`).
+#[doc(hidden)]
 pub fn is_plain_identifier(name: &str) -> bool {
     let mut chars = name.chars();
     match chars.next() {
@@ -603,6 +840,7 @@ pub fn is_plain_identifier(name: &str) -> bool {
 /// Validate a full-text search configuration name (`english`,
 /// `pg_catalog.english`). Only plain identifiers, optionally schema-qualified,
 /// are accepted.
+#[doc(hidden)]
 pub fn validate_text_search_config(
     config: &str,
 ) -> Result<(), supabase_client_core::SupabaseError> {
@@ -624,6 +862,7 @@ pub fn validate_text_search_config(
 }
 
 /// Validate a table or schema name.
+#[doc(hidden)]
 pub fn validate_identifier(
     name: &str,
     kind: &str,
@@ -645,8 +884,8 @@ pub fn validate_identifier(
 #[allow(clippy::approx_constant)]
 mod tests {
     use super::*;
-    use chrono::{NaiveDate, NaiveTime, Utc};
     use serde_json::json;
+    use time::macros::{date, datetime, time};
     use uuid::Uuid;
 
     // ---- IntoSqlParam conversions ----
@@ -725,31 +964,28 @@ mod tests {
 
     #[test]
     fn test_naive_datetime_into_sql_param() {
-        let dt = NaiveDate::from_ymd_opt(2024, 1, 15)
-            .unwrap()
-            .and_hms_opt(10, 30, 0)
-            .unwrap();
+        let dt = datetime!(2024-01-15 10:30:00);
         let param = dt.into_sql_param();
         assert!(matches!(param, SqlParam::Timestamp(_)));
     }
 
     #[test]
     fn test_datetime_utc_into_sql_param() {
-        let dt = Utc::now();
+        let dt = OffsetDateTime::now_utc();
         let param = dt.into_sql_param();
         assert!(matches!(param, SqlParam::TimestampTz(_)));
     }
 
     #[test]
     fn test_naive_date_into_sql_param() {
-        let d = NaiveDate::from_ymd_opt(2024, 6, 15).unwrap();
+        let d = date!(2024 - 06 - 15);
         let param = d.into_sql_param();
         assert!(matches!(param, SqlParam::Date(_)));
     }
 
     #[test]
     fn test_naive_time_into_sql_param() {
-        let t = NaiveTime::from_hms_opt(14, 30, 0).unwrap();
+        let t = time!(14:30:00);
         let param = t.into_sql_param();
         assert!(matches!(param, SqlParam::Time(_)));
     }
@@ -894,6 +1130,7 @@ mod tests {
         assert_eq!(FilterOperator::Gte.as_sql(), ">=");
         assert_eq!(FilterOperator::Lt.as_sql(), "<");
         assert_eq!(FilterOperator::Lte.as_sql(), "<=");
+        assert_eq!(FilterOperator::IsDistinct.as_sql(), "IS DISTINCT FROM");
     }
 
     // ---- PatternOperator ----
@@ -1040,6 +1277,34 @@ mod tests {
         assert!(parts.schema_override.is_none());
         assert!(parts.explain.is_none());
         assert!(!parts.head);
+        assert!(parts.default_to_null);
+        assert!(!parts.has_referenced_modifiers());
+    }
+
+    #[test]
+    fn test_insert_columns_union_first_seen() {
+        let mut parts = SqlParts::new(SqlOperation::Insert, "public", "t");
+        parts.many_rows = vec![
+            vec![("b".into(), 1), ("a".into(), 2)],
+            vec![("c".into(), 3), ("a".into(), 4)],
+        ];
+        assert_eq!(parts.insert_columns(), vec!["b", "a", "c"]);
+    }
+
+    #[test]
+    fn test_explain_postgrest_options() {
+        let opts = ExplainOptions {
+            analyze: true,
+            verbose: true,
+            settings: true,
+            buffers: true,
+            wal: true,
+            format: ExplainFormat::Text,
+        };
+        assert_eq!(
+            opts.postgrest_options(),
+            "analyze|verbose|settings|buffers|wal"
+        );
     }
 
     #[test]
@@ -1060,7 +1325,9 @@ mod tests {
     #[test]
     fn test_explain_options_default() {
         let opts = ExplainOptions::default();
-        assert!(opts.analyze);
+        assert!(!opts.analyze);
+        assert!(!opts.settings && !opts.buffers && !opts.wal);
+        assert_eq!(opts.postgrest_options(), "");
         assert!(!opts.verbose);
         assert_eq!(opts.format, ExplainFormat::Json);
     }
@@ -1079,5 +1346,70 @@ mod tests {
         assert_eq!(CountOption::Planned, CountOption::Planned);
         assert_eq!(CountOption::Estimated, CountOption::Estimated);
         assert_ne!(CountOption::None, CountOption::Exact);
+    }
+
+    // ---- Date/time text forms (byte-identical to the chrono-based output) ----
+    //
+    // Expected strings are what chrono 0.4 printed for the same values:
+    // `NaiveDate`/`NaiveTime`/`NaiveDateTime` Display and
+    // `DateTime<Utc>::to_rfc3339()`.
+
+    #[test]
+    fn test_format_date_matches_chrono() {
+        assert_eq!(format_date(date!(2024 - 06 - 15)), "2024-06-15");
+        assert_eq!(format_date(date!(0099 - 01 - 02)), "0099-01-02");
+        assert_eq!(format_date(date!(-0001 - 12 - 31)), "-0001-12-31");
+    }
+
+    #[test]
+    fn test_format_time_matches_chrono() {
+        assert_eq!(format_time(time!(14:30:00)), "14:30:00");
+        assert_eq!(format_time(time!(14:30:00.5)), "14:30:00.500");
+        assert_eq!(format_time(time!(14:30:00.123)), "14:30:00.123");
+        assert_eq!(format_time(time!(14:30:00.1234)), "14:30:00.123400");
+        assert_eq!(format_time(time!(14:30:00.123456)), "14:30:00.123456");
+        assert_eq!(format_time(time!(14:30:00.1234567)), "14:30:00.123456700");
+        assert_eq!(format_time(time!(23:59:59.999999999)), "23:59:59.999999999");
+    }
+
+    #[test]
+    fn test_format_timestamp_matches_chrono() {
+        assert_eq!(
+            format_timestamp(datetime!(2024-01-15 10:30:00)),
+            "2024-01-15 10:30:00"
+        );
+        assert_eq!(
+            format_timestamp(datetime!(2024-01-15 10:30:00.000001)),
+            "2024-01-15 10:30:00.000001"
+        );
+        assert_eq!(
+            format_timestamp(datetime!(2024-01-15 10:30:00.25)),
+            "2024-01-15 10:30:00.250"
+        );
+    }
+
+    #[test]
+    fn test_format_timestamptz_matches_chrono_to_rfc3339() {
+        assert_eq!(
+            format_timestamptz(datetime!(2024-01-15 10:30:00 UTC)),
+            "2024-01-15T10:30:00+00:00"
+        );
+        assert_eq!(
+            format_timestamptz(datetime!(2024-01-15 10:30:00.123 UTC)),
+            "2024-01-15T10:30:00.123+00:00"
+        );
+        assert_eq!(
+            format_timestamptz(datetime!(2024-01-15 10:30:00.123456 UTC)),
+            "2024-01-15T10:30:00.123456+00:00"
+        );
+        assert_eq!(
+            format_timestamptz(datetime!(2024-01-15 10:30:00.123456789 UTC)),
+            "2024-01-15T10:30:00.123456789+00:00"
+        );
+        // A non-UTC offset is converted to UTC, as `DateTime<Utc>` always was.
+        assert_eq!(
+            format_timestamptz(datetime!(2024-01-15 05:30:00 -05:00)),
+            "2024-01-15T10:30:00+00:00"
+        );
     }
 }

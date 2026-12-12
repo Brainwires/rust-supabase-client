@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 description = "Rust client for Supabase with fluent API — REST by default, direct SQL opt-in"
 readme = "README.md"
@@ -41,7 +40,7 @@ native-tls = [
 ]
 query = ["dep:supabase-client-query"]
 derive = ["dep:supabase-client-derive"]
-auth = ["dep:supabase-client-auth"]
+auth = ["dep:supabase-client-auth", "supabase-client-auth?/jwt-verify"]
 realtime = ["dep:supabase-client-realtime"]
 storage = ["dep:supabase-client-storage"]
 functions = ["dep:supabase-client-functions"]
@@ -51,6 +50,8 @@ full = ["query", "derive", "auth", "realtime", "storage", "functions", "graphql"
 
 [dependencies]
 supabase-client-core.workspace = true
+thiserror.workspace = true
+serde_json.workspace = true
 supabase-client-query = { workspace = true, optional = true }
 supabase-client-derive = { workspace = true, optional = true }
 supabase-client-auth = { workspace = true, optional = true }
@@ -64,7 +65,7 @@ tokio = { workspace = true, features = ["full"] }
 sqlx = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-chrono = { workspace = true }
+time = { workspace = true }
 uuid = { workspace = true }
 wiremock.workspace = true
 

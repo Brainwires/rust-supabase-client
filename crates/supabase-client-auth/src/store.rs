@@ -1,0 +1,399 @@
+//! Session persistence.
+//!
+//! An [`AuthClient`](crate::AuthClient) keeps its session in memory and
+//! mirrors it into a [`SessionStore`]: a key/value store of strings, the same
+//! shape as the `storage` option of `supabase-js` (`getItem`, `setItem`,
+//! `removeItem`). The session is written on every sign-in, refresh and
+//! sign-out and loaded again by [`AuthClient::initialize`](crate::AuthClient::initialize)
+//! (or lazily by the first `get_session()`), so a process restart, or a page
+//! reload on wasm, resumes the signed-in user.
+//!
+//! [`MemoryStore`] is the default and forgets everything when dropped. On
+//! native targets the `file-store` feature adds [`FileStore`], a JSON file.
+//! Implement the trait yourself to persist into a keychain, a database or
+//! `localStorage`.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use crate::error::AuthError;
+
+/// `Send + Sync` on native targets, nothing on wasm32, where futures and
+/// trait objects are single-threaded. Implemented for every type that
+/// qualifies, so you never name it.
+#[cfg(not(target_arch = "wasm32"))]
+pub trait MaybeSendSync: Send + Sync {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Send + Sync + ?Sized> MaybeSendSync for T {}
+
+/// `Send + Sync` on native targets, nothing on wasm32, where futures and
+/// trait objects are single-threaded. Implemented for every type that
+/// qualifies, so you never name it.
+#[cfg(target_arch = "wasm32")]
+pub trait MaybeSendSync {}
+#[cfg(target_arch = "wasm32")]
+impl<T: ?Sized> MaybeSendSync for T {}
+
+/// The boxed future a [`SessionStore`] method returns (`Send` on native
+/// targets, not on wasm32).
+#[cfg(not(target_arch = "wasm32"))]
+pub type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, AuthError>> + Send + 'a>>;
+/// The boxed future a [`SessionStore`] method returns (`Send` on native
+/// targets, not on wasm32).
+#[cfg(target_arch = "wasm32")]
+pub type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, AuthError>> + 'a>>;
+
+/// Where the auth client persists its session (and the PKCE code verifier).
+///
+/// Keys are plain strings chosen by the client (`<storage_key>` and
+/// `<storage_key>-code-verifier`); values are opaque strings. Failures are
+/// reported as [`AuthError::Storage`]; the client logs write failures and
+/// keeps working from memory.
+///
+/// # Example
+/// ```ignore
+/// use std::sync::Arc;
+/// use supabase_client_auth::{AuthClient, AuthClientOptions, MemoryStore};
+///
+/// let store = Arc::new(MemoryStore::new());
+/// let auth = AuthClient::with_options(
+///     "https://your-project.supabase.co",
+///     "your-anon-key",
+///     AuthClientOptions::new().storage(store),
+/// )?;
+/// ```
+pub trait SessionStore: MaybeSendSync + 'static {
+    /// Return the value stored under `key`, or `None`.
+    fn get_item<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<String>>;
+    /// Store `value` under `key`, replacing any previous value.
+    fn set_item<'a>(&'a self, key: &'a str, value: &'a str) -> StoreFuture<'a, ()>;
+    /// Remove `key`; removing a missing key is not an error.
+    fn remove_item<'a>(&'a self, key: &'a str) -> StoreFuture<'a, ()>;
+}
+
+/// In-memory [`SessionStore`]; the default. Nothing survives the process.
+#[derive(Debug, Default)]
+pub struct MemoryStore {
+    items: Mutex<HashMap<String, String>>,
+}
+
+impl MemoryStore {
+    /// Create an empty store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn items(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+        self.items
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl SessionStore for MemoryStore {
+    fn get_item<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<String>> {
+        Box::pin(async move { Ok(self.items().get(key).cloned()) })
+    }
+
+    fn set_item<'a>(&'a self, key: &'a str, value: &'a str) -> StoreFuture<'a, ()> {
+        Box::pin(async move {
+            self.items().insert(key.to_string(), value.to_string());
+            Ok(())
+        })
+    }
+
+    fn remove_item<'a>(&'a self, key: &'a str) -> StoreFuture<'a, ()> {
+        Box::pin(async move {
+            self.items().remove(key);
+            Ok(())
+        })
+    }
+}
+
+impl<S: SessionStore> SessionStore for Arc<S> {
+    fn get_item<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<String>> {
+        (**self).get_item(key)
+    }
+
+    fn set_item<'a>(&'a self, key: &'a str, value: &'a str) -> StoreFuture<'a, ()> {
+        (**self).set_item(key, value)
+    }
+
+    fn remove_item<'a>(&'a self, key: &'a str) -> StoreFuture<'a, ()> {
+        (**self).remove_item(key)
+    }
+}
+
+/// [`SessionStore`] backed by a JSON file (`{"key": "value", ...}`).
+///
+/// The whole file is rewritten on every change (atomically, via a uniquely
+/// named temporary file in the same directory, created exclusively and
+/// renamed over the target) and has mode `0600` on Unix, even if an older
+/// file had wider permissions, since it holds the refresh token. Suitable for CLIs and desktop apps; not
+/// available on wasm32.
+#[cfg(all(feature = "file-store", not(target_arch = "wasm32")))]
+#[cfg_attr(docsrs, doc(cfg(feature = "file-store")))]
+#[derive(Debug)]
+pub struct FileStore {
+    path: std::path::PathBuf,
+    /// Serializes read-modify-write cycles within this process.
+    lock: Mutex<()>,
+}
+
+#[cfg(all(feature = "file-store", not(target_arch = "wasm32")))]
+impl FileStore {
+    /// Persist into `path`. The file and its parent directories are created
+    /// on the first write.
+    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            lock: Mutex::new(()),
+        }
+    }
+
+    /// The file this store reads and writes.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    fn load(&self) -> Result<HashMap<String, String>, AuthError> {
+        match std::fs::read(&self.path) {
+            Ok(bytes) if bytes.is_empty() => Ok(HashMap::new()),
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+                AuthError::Storage(format!(
+                    "session file {} is not valid JSON: {}",
+                    self.path.display(),
+                    e
+                ))
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+            Err(e) => Err(AuthError::Storage(format!(
+                "cannot read session file {}: {}",
+                self.path.display(),
+                e
+            ))),
+        }
+    }
+
+    fn save(&self, items: &HashMap<String, String>) -> Result<(), AuthError> {
+        use std::io::Write;
+
+        let storage_err = |what: &str, e: std::io::Error| {
+            AuthError::Storage(format!("cannot {} {}: {}", what, self.path.display(), e))
+        };
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| storage_err("create directory for", e))?;
+        }
+        let json = serde_json::to_vec_pretty(items)?;
+        let dir = match self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => parent,
+            None => std::path::Path::new("."),
+        };
+        // `.<name>.<random>.tmp`: always longer than `<name>`, so it can never
+        // be the target itself.
+        let name = self.path.file_name().ok_or_else(|| {
+            AuthError::Storage(format!(
+                "session file path {} has no file name",
+                self.path.display()
+            ))
+        })?;
+        let mut prefix = std::ffi::OsString::from(".");
+        prefix.push(name);
+        prefix.push(".");
+        // A fresh, randomly named file created with O_CREAT | O_EXCL (so an
+        // existing file or symlink at that name is never opened or followed)
+        // and mode 0600; it is removed again if anything below fails.
+        let mut tmp = tempfile::Builder::new()
+            .prefix(&prefix)
+            .suffix(".tmp")
+            .tempfile_in(dir)
+            .map_err(|e| storage_err("create temporary file for", e))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| storage_err("set permissions on temporary file for", e))?;
+        }
+        tmp.write_all(&json)
+            .and_then(|()| tmp.as_file().sync_all())
+            .map_err(|e| storage_err("write session file", e))?;
+        tmp.persist(&self.path)
+            .map(drop)
+            .map_err(|e| storage_err("replace session file", e.error))
+    }
+
+    fn with_items<T>(
+        &self,
+        f: impl FnOnce(&mut HashMap<String, String>) -> T,
+        write: bool,
+    ) -> Result<T, AuthError> {
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut items = self.load()?;
+        let out = f(&mut items);
+        if write {
+            self.save(&items)?;
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(all(feature = "file-store", not(target_arch = "wasm32")))]
+impl SessionStore for FileStore {
+    fn get_item<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<String>> {
+        Box::pin(async move { self.with_items(|items| items.get(key).cloned(), false) })
+    }
+
+    fn set_item<'a>(&'a self, key: &'a str, value: &'a str) -> StoreFuture<'a, ()> {
+        Box::pin(async move {
+            self.with_items(
+                |items| {
+                    items.insert(key.to_string(), value.to_string());
+                },
+                true,
+            )
+        })
+    }
+
+    fn remove_item<'a>(&'a self, key: &'a str) -> StoreFuture<'a, ()> {
+        Box::pin(async move {
+            self.with_items(
+                |items| {
+                    items.remove(key);
+                },
+                true,
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn memory_store_roundtrip() {
+        let store = MemoryStore::new();
+        assert_eq!(store.get_item("k").await.unwrap(), None);
+        store.set_item("k", "v").await.unwrap();
+        assert_eq!(store.get_item("k").await.unwrap().as_deref(), Some("v"));
+        store.set_item("k", "w").await.unwrap();
+        assert_eq!(store.get_item("k").await.unwrap().as_deref(), Some("w"));
+        store.remove_item("k").await.unwrap();
+        store.remove_item("k").await.unwrap();
+        assert_eq!(store.get_item("k").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn store_is_object_safe_behind_arc() {
+        let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+        store.set_item("a", "1").await.unwrap();
+        assert_eq!(store.get_item("a").await.unwrap().as_deref(), Some("1"));
+    }
+
+    #[cfg(all(feature = "file-store", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn file_store_roundtrip_and_permissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "supabase-auth-file-store-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let path = dir.join("nested").join("session.json");
+        let store = FileStore::new(&path);
+        assert_eq!(store.get_item("k").await.unwrap(), None);
+        store.set_item("k", "v").await.unwrap();
+        store.set_item("other", "x").await.unwrap();
+        assert_eq!(store.get_item("k").await.unwrap().as_deref(), Some("v"));
+
+        // A second store on the same file sees the data (process restart).
+        let again = FileStore::new(&path);
+        assert_eq!(again.get_item("k").await.unwrap().as_deref(), Some("v"));
+        again.remove_item("k").await.unwrap();
+        assert_eq!(store.get_item("k").await.unwrap(), None);
+        assert_eq!(store.get_item("other").await.unwrap().as_deref(), Some("x"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "mode {:o}", mode);
+        }
+        assert!(!path.with_extension("tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "file-store", unix))]
+    #[tokio::test]
+    async fn file_store_does_not_follow_a_symlink_at_the_old_tmp_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "supabase-auth-file-store-link-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.json");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"precious").unwrap();
+        // Earlier versions wrote through `session.tmp`, a predictable name.
+        std::os::unix::fs::symlink(&victim, path.with_extension("tmp")).unwrap();
+
+        let store = FileStore::new(&path);
+        store.set_item("k", "v").await.unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        assert!(std::fs::symlink_metadata(path.with_extension("tmp"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(store.get_item("k").await.unwrap().as_deref(), Some("v"));
+        // No temporary files are left behind.
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["session.json", "session.tmp", "victim.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "file-store", unix))]
+    #[tokio::test]
+    async fn file_store_tightens_an_existing_world_readable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "supabase-auth-file-store-mode-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.json");
+        std::fs::write(&path, b"{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        FileStore::new(&path).set_item("k", "v").await.unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode {:o}", mode);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "file-store", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn file_store_rejects_corrupt_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "supabase-auth-file-store-bad-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.json");
+        std::fs::write(&path, b"not json").unwrap();
+        let store = FileStore::new(&path);
+        assert!(matches!(
+            store.get_item("k").await,
+            Err(AuthError::Storage(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

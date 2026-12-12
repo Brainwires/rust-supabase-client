@@ -22,11 +22,13 @@
 
 pub mod client;
 pub mod error;
+pub mod stream;
 pub mod types;
 
 // Re-exports for convenient access
 pub use client::FunctionsClient;
-pub use error::{FunctionsApiErrorResponse, FunctionsError};
+pub use error::{FunctionsApiErrorResponse, FunctionsError, FunctionsErrorContext};
+pub use stream::{FunctionStream, SseEvent, SseStream, MAX_SSE_BUFFER_BYTES};
 pub use types::*;
 
 use supabase_client_core::SupabaseClient;
@@ -54,8 +56,12 @@ impl SupabaseClientFunctionsExt for SupabaseClient {
     /// once the auth client from `client.auth()` has a session, invocations
     /// carry the user's JWT.
     fn functions(&self) -> Result<FunctionsClient, FunctionsError> {
-        Ok(FunctionsClient::new(self.supabase_url(), self.api_key())?
-            .with_session_token(self.access_token_handle()))
+        Ok(FunctionsClient::with_http_client(
+            self.supabase_url(),
+            self.api_key(),
+            self.http().clone(),
+        )?
+        .with_session_token(self.access_token_handle()))
     }
 }
 

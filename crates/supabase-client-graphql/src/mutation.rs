@@ -5,6 +5,7 @@ use crate::client::GraphqlClient;
 use crate::error::GraphqlError;
 use crate::filter::GqlFilter;
 use crate::render;
+use crate::selection::Field;
 use crate::types::MutationResult;
 
 /// The kind of mutation operation.
@@ -56,7 +57,8 @@ pub struct MutationBuilder {
     client: GraphqlClient,
     collection: String,
     kind: MutationKind,
-    returning_fields: Vec<String>,
+    type_name: Option<String>,
+    returning_fields: Vec<Field>,
     filter: Option<GqlFilter>,
     set: Option<Value>,
     objects: Option<Value>,
@@ -69,6 +71,7 @@ impl MutationBuilder {
             client,
             collection,
             kind,
+            type_name: None,
             returning_fields: Vec::new(),
             filter: None,
             set: None,
@@ -79,7 +82,27 @@ impl MutationBuilder {
 
     /// Set the fields to return in the mutation result.
     pub fn returning(mut self, fields: &[&str]) -> Self {
-        self.returning_fields = fields.iter().map(|s| s.to_string()).collect();
+        self.returning_fields = fields.iter().map(|s| Field::new(*s)).collect();
+        self
+    }
+
+    /// Set the fields to return as a [`Field`] tree, which can include nested
+    /// objects and relationship collections.
+    pub fn returning_fields(mut self, fields: impl IntoIterator<Item = Field>) -> Self {
+        self.returning_fields = fields.into_iter().collect();
+        self
+    }
+
+    /// Set the table's GraphQL type name, used for the `<Type>InsertInput`,
+    /// `<Type>UpdateInput` and `<Type>Filter` variable types.
+    ///
+    /// By default it is the collection name without its `Collection` suffix
+    /// (`blogCollection` -> `blog`), which is pg_graphql's naming for a
+    /// lower-case table without inflection. Set it when the type name differs,
+    /// e.g. `type_name("Blog")` for a table created as `"Blog"`, or for
+    /// `inflect_names` and `@graphql({"name": ...})` overrides.
+    pub fn type_name(mut self, type_name: &str) -> Self {
+        self.type_name = Some(type_name.to_string());
         self
     }
 
@@ -91,7 +114,10 @@ impl MutationBuilder {
 
     /// Set the values to update (for update mutations).
     ///
-    /// The value should be a JSON object with field names and new values.
+    /// The value must be a JSON object with field names and new values. It
+    /// is sent as a `<Type>UpdateInput` variable, so enum columns take plain
+    /// strings; `json`/`jsonb` columns take a JSON *string* (see
+    /// [`json_scalar`](crate::json_scalar)).
     pub fn set(mut self, values: Value) -> Self {
         self.set = Some(values);
         self
@@ -99,7 +125,10 @@ impl MutationBuilder {
 
     /// Set the objects to insert (for insert mutations).
     ///
-    /// The value should be a JSON array of objects.
+    /// Each value must be a JSON object. They are sent as a
+    /// `[<Type>InsertInput!]!` variable, so enum columns take plain strings;
+    /// `json`/`jsonb` columns take a JSON *string* (see
+    /// [`json_scalar`](crate::json_scalar)).
     pub fn objects(mut self, objects: Vec<Value>) -> Self {
         self.objects = Some(Value::Array(objects));
         self
@@ -114,11 +143,15 @@ impl MutationBuilder {
     /// Build the mutation string and variables without executing.
     ///
     /// Returns `(query_string, variables)` for inspection or debugging, or
-    /// [`GraphqlError::InvalidInput`] when the collection name, a returning
-    /// field, a filter column or an object key is not a valid GraphQL name.
+    /// [`GraphqlError::InvalidInput`] when the collection name, type name, a
+    /// returning field, a filter column or an object key is not a valid
+    /// GraphQL name, or when `set`/`objects` are not JSON objects. Values are
+    /// sent in `variables` (`$objects`, `$set`, `$filter`, `$atMost`), not
+    /// inlined into the query string.
     pub fn build(&self) -> Result<(String, Value), GraphqlError> {
         render::render_mutation(
             &self.collection,
+            self.type_name.as_deref(),
             self.kind.into(),
             &self.returning_fields,
             self.filter.as_ref(),
@@ -180,9 +213,10 @@ mod tests {
                 .objects(vec![json!({"title": "New", "body": "Content"})])
                 .returning(&["id", "title"]);
 
-        let (query, _) = builder.build().unwrap();
+        let (query, vars) = builder.build().unwrap();
         assert!(query.contains("insertIntoBlogCollection"));
-        assert!(query.contains("objects:"));
+        assert!(query.contains("objects: $objects"));
+        assert_eq!(vars["objects"][0]["title"], "New");
         assert!(query.contains("records { id title }"));
         assert!(query.contains("affectedCount"));
     }
@@ -196,11 +230,12 @@ mod tests {
                 .at_most(1)
                 .returning(&["id", "title"]);
 
-        let (query, _) = builder.build().unwrap();
+        let (query, vars) = builder.build().unwrap();
         assert!(query.contains("updateBlogCollection"));
-        assert!(query.contains("set: {title: \"Updated\"}"));
-        assert!(query.contains("filter: {id: {eq: 1}}"));
-        assert!(query.contains("atMost: 1"));
+        assert!(query.contains("$set: blogUpdateInput!"));
+        assert_eq!(vars["set"], json!({"title": "Updated"}));
+        assert_eq!(vars["filter"], json!({"id": {"eq": 1}}));
+        assert_eq!(vars["atMost"], 1);
     }
 
     #[test]
@@ -211,10 +246,11 @@ mod tests {
                 .at_most(1)
                 .returning(&["id"]);
 
-        let (query, _) = builder.build().unwrap();
+        let (query, vars) = builder.build().unwrap();
         assert!(query.contains("deleteFromBlogCollection"));
-        assert!(query.contains("filter: {id: {eq: 1}}"));
-        assert!(query.contains("atMost: 1"));
+        assert!(query.contains("filter: $filter"));
+        assert_eq!(vars["filter"], json!({"id": {"eq": 1}}));
+        assert_eq!(vars["atMost"], 1);
         assert!(query.contains("records { id }"));
     }
 
@@ -235,8 +271,8 @@ mod tests {
                 .objects(vec![json!({"title": "Post 1"}), json!({"title": "Post 2"})])
                 .returning(&["id"]);
 
-        let (query, _) = builder.build().unwrap();
+        let (query, vars) = builder.build().unwrap();
         assert!(query.contains("insertIntoBlogCollection"));
-        assert!(query.contains("objects: ["));
+        assert_eq!(vars["objects"].as_array().unwrap().len(), 2);
     }
 }

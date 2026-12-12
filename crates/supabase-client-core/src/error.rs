@@ -1,21 +1,43 @@
+use std::error::Error as StdError;
 use std::fmt;
 
-/// All errors that can occur in the supabase-client crate.
-#[derive(Debug, thiserror::Error)]
-pub enum SupabaseError {
-    #[cfg(feature = "direct-sql")]
-    #[error("Database error: {0}")]
-    Database(#[from] sqlx::Error),
+/// A boxed error source, as held by [`SupabaseError::Database`] and
+/// [`SupabaseError::Http`].
+pub type BoxError = Box<dyn StdError + Send + Sync + 'static>;
 
+/// Errors of the core client and the PostgREST query builder.
+///
+/// Service crates have their own error types (`AuthError`, `StorageError`,
+/// ...); `supabase_client_sdk::Error` unifies them. The enum is
+/// `#[non_exhaustive]`: match with a wildcard arm.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum SupabaseError {
+    /// A direct-SQL (sqlx) error. With the `direct-sql` feature the source is
+    /// a boxed `sqlx::Error` (downcast it to inspect); without the feature
+    /// this variant is never produced.
+    #[error("Database error: {0}")]
+    Database(#[source] BoxError),
+
+    /// PostgREST answered with an error status.
     #[error("PostgREST error ({status}): {message}")]
     PostgRest {
         status: u16,
         message: String,
+        /// PostgREST / PostgreSQL error code (e.g. `PGRST116`, `23505`).
         code: Option<String>,
     },
 
-    #[error("HTTP error: {0}")]
-    Http(String),
+    /// The HTTP request failed in transport, or the client could not be
+    /// built. `status` is set when a response was received.
+    #[error("HTTP error{}: {message}", status.map(|s| format!(" ({s})")).unwrap_or_default())]
+    Http {
+        status: Option<u16>,
+        message: String,
+        /// The underlying `reqwest::Error`, when there is one.
+        #[source]
+        source: Option<BoxError>,
+    },
 
     #[error("Query builder error: {0}")]
     QueryBuilder(String),
@@ -31,21 +53,6 @@ pub enum SupabaseError {
 
     #[error("Configuration error: {0}")]
     Config(String),
-
-    #[error("Auth error: {0}")]
-    Auth(String),
-
-    #[error("Storage error: {0}")]
-    Storage(String),
-
-    #[error("Realtime error: {0}")]
-    Realtime(String),
-
-    #[error("Functions error: {0}")]
-    Functions(String),
-
-    #[error("GraphQL error: {0}")]
-    GraphQL(String),
 }
 
 impl SupabaseError {
@@ -68,6 +75,67 @@ impl SupabaseError {
             code,
         }
     }
+
+    /// An [`Http`](Self::Http) error with a message and no source.
+    pub fn http(msg: impl Into<String>) -> Self {
+        Self::Http {
+            status: None,
+            message: msg.into(),
+            source: None,
+        }
+    }
+
+    /// A [`Database`](Self::Database) error wrapping `err`.
+    pub fn database(err: impl StdError + Send + Sync + 'static) -> Self {
+        Self::Database(Box::new(err))
+    }
+
+    /// The HTTP status behind this error, for [`PostgRest`](Self::PostgRest)
+    /// and [`Http`](Self::Http) errors that got a response.
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Self::PostgRest { status, .. } => Some(*status),
+            Self::Http { status, .. } => *status,
+            _ => None,
+        }
+    }
+
+    /// The PostgREST error code of a [`PostgRest`](Self::PostgRest) error.
+    pub fn code(&self) -> Option<&str> {
+        match self {
+            Self::PostgRest { code, .. } => code.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The `reqwest::Error` behind an [`Http`](Self::Http) error, if any.
+    pub fn reqwest_error(&self) -> Option<&reqwest::Error> {
+        match self {
+            Self::Http {
+                source: Some(source),
+                ..
+            } => source.downcast_ref::<reqwest::Error>(),
+            _ => None,
+        }
+    }
+
+    /// `true` if the request timed out (connect or total timeout).
+    pub fn is_timeout(&self) -> bool {
+        self.reqwest_error().is_some_and(|e| e.is_timeout())
+    }
+
+    /// `true` if a connection to the server could not be established (always
+    /// `false` on wasm32, where the browser does not distinguish the cause).
+    pub fn is_connect(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.reqwest_error().is_some_and(|e| e.is_connect())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
 }
 
 impl From<serde_json::Error> for SupabaseError {
@@ -78,7 +146,22 @@ impl From<serde_json::Error> for SupabaseError {
 
 impl From<reqwest::Error> for SupabaseError {
     fn from(e: reqwest::Error) -> Self {
-        Self::Http(e.to_string())
+        // The Display of a reqwest::Error includes the URL (which may hold
+        // query values) only when the `url` is set; keep the message as the
+        // error's own text without it.
+        let e = e.without_url();
+        Self::Http {
+            status: e.status().map(|s| s.as_u16()),
+            message: e.to_string(),
+            source: Some(Box::new(e)),
+        }
+    }
+}
+
+#[cfg(feature = "direct-sql")]
+impl From<sqlx::Error> for SupabaseError {
+    fn from(e: sqlx::Error) -> Self {
+        Self::Database(Box::new(e))
     }
 }
 
@@ -154,6 +237,8 @@ mod tests {
     #[test]
     fn test_postgrest_constructor_with_code() {
         let err = SupabaseError::postgrest(404, "not found", Some("PGRST116".to_string()));
+        assert_eq!(err.status(), Some(404));
+        assert_eq!(err.code(), Some("PGRST116"));
         match err {
             SupabaseError::PostgRest {
                 status,
@@ -171,6 +256,7 @@ mod tests {
     #[test]
     fn test_postgrest_constructor_without_code() {
         let err = SupabaseError::postgrest(500, "server error", None);
+        assert_eq!(err.code(), None);
         match err {
             SupabaseError::PostgRest {
                 status,
@@ -183,6 +269,28 @@ mod tests {
             }
             other => panic!("Expected PostgRest, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_http_constructor_has_no_status_or_source() {
+        let err = SupabaseError::http("connection refused");
+        assert_eq!(err.to_string(), "HTTP error: connection refused");
+        assert_eq!(err.status(), None);
+        assert!(err.reqwest_error().is_none());
+        assert!(!err.is_timeout());
+        assert!(!err.is_connect());
+        assert!(StdError::source(&err).is_none());
+    }
+
+    #[test]
+    fn test_database_constructor_boxes_the_source() {
+        let io = std::io::Error::other("disk on fire");
+        let err = SupabaseError::database(io);
+        assert_eq!(err.to_string(), "Database error: disk on fire");
+        assert!(StdError::source(&err)
+            .unwrap()
+            .downcast_ref::<std::io::Error>()
+            .is_some());
     }
 
     // --- From conversion tests ---
@@ -200,19 +308,42 @@ mod tests {
     }
 
     #[test]
-    fn test_from_reqwest_error() {
+    fn test_from_reqwest_error_keeps_source() {
         // Create a reqwest error by trying to build a request with an invalid URL
         let reqwest_err = reqwest::Client::new()
             .get("://invalid-url")
             .build()
             .unwrap_err();
         let err: SupabaseError = reqwest_err.into();
-        match err {
-            SupabaseError::Http(msg) => {
-                assert!(!msg.is_empty(), "Error message should not be empty");
+        match &err {
+            SupabaseError::Http {
+                status,
+                message,
+                source,
+            } => {
+                assert!(!message.is_empty(), "Error message should not be empty");
+                assert_eq!(*status, None);
+                assert!(source.is_some());
             }
             other => panic!("Expected Http, got {:?}", other),
         }
+        assert!(err.reqwest_error().is_some());
+        assert!(StdError::source(&err).is_some());
+        assert!(!err.is_timeout());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn test_connect_and_timeout_detection() {
+        // Nothing listens on port 9 (discard) of localhost in practice.
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let e = client.get("http://127.0.0.1:9/").send().await.unwrap_err();
+        let err: SupabaseError = e.into();
+        assert!(err.is_connect() || err.is_timeout(), "{err}");
+        assert!(err.to_string().starts_with("HTTP error: "), "{err}");
     }
 
     // --- StatusCode Display tests ---
@@ -253,12 +384,6 @@ mod tests {
     // --- SupabaseError Display tests ---
 
     #[test]
-    fn test_display_graphql() {
-        let err = SupabaseError::GraphQL("query failed".to_string());
-        assert_eq!(err.to_string(), "GraphQL error: query failed");
-    }
-
-    #[test]
     fn test_display_no_rows() {
         let err = SupabaseError::NoRows;
         assert_eq!(err.to_string(), "Expected exactly one row, but got none");
@@ -271,33 +396,14 @@ mod tests {
     }
 
     #[test]
-    fn test_display_auth() {
-        let err = SupabaseError::Auth("invalid token".to_string());
-        assert_eq!(err.to_string(), "Auth error: invalid token");
-    }
-
-    #[test]
-    fn test_display_storage() {
-        let err = SupabaseError::Storage("bucket not found".to_string());
-        assert_eq!(err.to_string(), "Storage error: bucket not found");
-    }
-
-    #[test]
-    fn test_display_realtime() {
-        let err = SupabaseError::Realtime("connection lost".to_string());
-        assert_eq!(err.to_string(), "Realtime error: connection lost");
-    }
-
-    #[test]
-    fn test_display_functions() {
-        let err = SupabaseError::Functions("timeout".to_string());
-        assert_eq!(err.to_string(), "Functions error: timeout");
-    }
-
-    #[test]
-    fn test_display_http() {
-        let err = SupabaseError::Http("connection refused".to_string());
-        assert_eq!(err.to_string(), "HTTP error: connection refused");
+    fn test_display_http_with_status() {
+        let err = SupabaseError::Http {
+            status: Some(502),
+            message: "bad gateway".to_string(),
+            source: None,
+        };
+        assert_eq!(err.to_string(), "HTTP error (502): bad gateway");
+        assert_eq!(err.status(), Some(502));
     }
 
     #[test]

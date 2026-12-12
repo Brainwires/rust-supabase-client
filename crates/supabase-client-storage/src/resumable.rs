@@ -1,0 +1,876 @@
+//! TUS resumable uploads (native targets only).
+//!
+//! Implements the client side of the [TUS 1.0.0](https://tus.io/protocols/resumable-upload)
+//! protocol against Supabase Storage's `/storage/v1/upload/resumable`
+//! endpoint, as described in the Supabase "Resumable uploads" guide:
+//!
+//! 1. `POST /upload/resumable` with `Upload-Length` and `Upload-Metadata`
+//!    (`bucketName`, `objectName`, `contentType`, `cacheControl`,
+//!    `metadata`) creates the upload; the `Location` header is its URL.
+//! 2. `PATCH <upload url>` sends each chunk at `Upload-Offset`.
+//! 3. After a transient failure, `HEAD <upload url>` reads the server's
+//!    `Upload-Offset` and the upload continues from there.
+
+use std::fmt;
+use std::io::SeekFrom;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine;
+use bytes::Bytes;
+use reqwest::Method;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use url::Url;
+
+use crate::bucket_api::{header_value, StorageBucketApi};
+use crate::error::StorageError;
+use crate::path::{bucket_segment, normalize_object_path};
+
+/// Chunk size Supabase Storage expects for TUS uploads (6 MiB).
+pub const TUS_CHUNK_SIZE: usize = 6 * 1024 * 1024;
+
+const TUS_VERSION: &str = "1.0.0";
+
+type ProgressFn = Arc<dyn Fn(u64, u64) + Send + Sync>;
+type UploadUrlFn = Arc<dyn Fn(&str) + Send + Sync>;
+
+enum Source {
+    Bytes(Bytes),
+    File(PathBuf),
+}
+
+/// Builder for a TUS resumable upload. Created with
+/// [`StorageBucketApi::resumable_upload`] or
+/// [`StorageBucketApi::resumable_upload_file`]; run it with
+/// [`send`](Self::send).
+///
+/// Transient failures (connection errors, timeouts, HTTP 409/423/429/5xx
+/// while sending chunks) are retried after each of the
+/// [`retry_delays`](Self::retry_delays); before retrying, the server's
+/// offset is re-read with `HEAD` so no bytes are re-sent or skipped. The
+/// retry budget is reset whenever a chunk is accepted.
+///
+/// To resume an upload in a later process, persist the upload URL (from
+/// [`on_upload_url`](Self::on_upload_url) or
+/// [`ResumableUploadResult::upload_url`]) and pass it to
+/// [`resume_from`](Self::resume_from).
+///
+/// # Example
+/// ```ignore
+/// let result = storage
+///     .from("videos")
+///     .resumable_upload_file("clips/big.mp4", "/tmp/big.mp4")
+///     .content_type("video/mp4")
+///     .upsert(true)
+///     .on_progress(|sent, total| println!("{sent}/{total}"))
+///     .send()
+///     .await?;
+/// ```
+pub struct ResumableUpload {
+    api: StorageBucketApi,
+    path: String,
+    source: Source,
+    chunk_size: usize,
+    upsert: Option<bool>,
+    content_type: Option<String>,
+    cache_control: Option<String>,
+    metadata: Option<serde_json::Value>,
+    on_progress: Option<ProgressFn>,
+    on_upload_url: Option<UploadUrlFn>,
+    resume_url: Option<String>,
+    retry_delays: Vec<Duration>,
+}
+
+impl fmt::Debug for ResumableUpload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let source = match &self.source {
+            Source::Bytes(b) => format!("{} bytes in memory", b.len()),
+            Source::File(p) => format!("file {:?}", p),
+        };
+        f.debug_struct("ResumableUpload")
+            .field("bucket_id", &self.api.bucket_id())
+            .field("path", &self.path)
+            .field("source", &source)
+            .field("chunk_size", &self.chunk_size)
+            .field("upsert", &self.upsert)
+            .field("content_type", &self.content_type)
+            .field("cache_control", &self.cache_control)
+            .field("resume_url", &self.resume_url)
+            .field("retry_delays", &self.retry_delays)
+            .finish()
+    }
+}
+
+/// Outcome of a completed [`ResumableUpload`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumableUploadResult {
+    /// The TUS upload URL (can be used with `resume_from` while the server
+    /// keeps the upload).
+    pub upload_url: String,
+    /// The normalized object path within the bucket.
+    pub path: String,
+    /// Total number of bytes uploaded.
+    pub size: u64,
+}
+
+impl StorageBucketApi {
+    /// Start building a TUS resumable upload of in-memory data.
+    ///
+    /// Suited to large files (Supabase recommends it above 6 MB); data is
+    /// sent in [`TUS_CHUNK_SIZE`] chunks. Native targets only.
+    pub fn resumable_upload(&self, path: &str, data: impl Into<Bytes>) -> ResumableUpload {
+        ResumableUpload::new(self.clone(), path, Source::Bytes(data.into()))
+    }
+
+    /// Start building a TUS resumable upload that reads chunks from a file,
+    /// so the whole file is never held in memory. Native targets only.
+    pub fn resumable_upload_file(&self, path: &str, file: impl Into<PathBuf>) -> ResumableUpload {
+        ResumableUpload::new(self.clone(), path, Source::File(file.into()))
+    }
+}
+
+impl ResumableUpload {
+    fn new(api: StorageBucketApi, path: &str, source: Source) -> Self {
+        Self {
+            api,
+            path: path.to_string(),
+            source,
+            chunk_size: TUS_CHUNK_SIZE,
+            upsert: None,
+            content_type: None,
+            cache_control: None,
+            metadata: None,
+            on_progress: None,
+            on_upload_url: None,
+            resume_url: None,
+            retry_delays: vec![
+                Duration::ZERO,
+                Duration::from_secs(3),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+                Duration::from_secs(20),
+            ],
+        }
+    }
+
+    /// Bytes per `PATCH` request. Defaults to [`TUS_CHUNK_SIZE`] (6 MiB),
+    /// which Supabase Storage currently requires; change it only for other
+    /// TUS servers or tests.
+    pub fn chunk_size(mut self, bytes: usize) -> Self {
+        self.chunk_size = bytes;
+        self
+    }
+
+    /// Overwrite an existing object (`x-upsert`).
+    pub fn upsert(mut self, upsert: bool) -> Self {
+        self.upsert = Some(upsert);
+        self
+    }
+
+    /// Object content type (`contentType` upload metadata).
+    pub fn content_type(mut self, content_type: &str) -> Self {
+        self.content_type = Some(content_type.to_string());
+        self
+    }
+
+    /// Cache lifetime in seconds (`cacheControl` upload metadata), e.g.
+    /// `"3600"`. A `"max-age=<n>"` value is sent as `<n>`.
+    ///
+    /// The storage server's TUS endpoint only accepts a number of seconds
+    /// (it stores `max-age=<n>`); any other value, such as a full
+    /// `Cache-Control` header with several directives, is stored as
+    /// `no-cache`.
+    pub fn cache_control(mut self, cache_control: &str) -> Self {
+        self.cache_control = Some(cache_control.to_string());
+        self
+    }
+
+    /// User metadata stored with the object (`metadata` upload metadata,
+    /// JSON text).
+    pub fn metadata(mut self, metadata: serde_json::Value) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
+
+    /// Called with `(bytes_uploaded, total_bytes)` once the starting offset
+    /// is known and after every accepted chunk.
+    pub fn on_progress<F>(mut self, f: F) -> Self
+    where
+        F: Fn(u64, u64) + Send + Sync + 'static,
+    {
+        self.on_progress = Some(Arc::new(f));
+        self
+    }
+
+    /// Called with the upload URL as soon as the upload is created (or
+    /// resumed), so it can be persisted for [`resume_from`](Self::resume_from).
+    pub fn on_upload_url<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+    {
+        self.on_upload_url = Some(Arc::new(f));
+        self
+    }
+
+    /// Resume an upload created earlier. The server's offset is read with
+    /// `HEAD`; if the server no longer knows the upload (404/410), a new
+    /// upload is created. The URL must be on this client's storage
+    /// endpoint.
+    pub fn resume_from(mut self, upload_url: &str) -> Self {
+        self.resume_url = Some(upload_url.to_string());
+        self
+    }
+
+    /// Delays before each retry of a transiently failed request. The number
+    /// of entries is the retry budget; an empty list disables retries.
+    /// Default: 0 s, 3 s, 5 s, 10 s, 20 s (as in the Supabase guide).
+    pub fn retry_delays(mut self, delays: Vec<Duration>) -> Self {
+        self.retry_delays = delays;
+        self
+    }
+
+    /// Run the upload to completion.
+    pub async fn send(self) -> Result<ResumableUploadResult, StorageError> {
+        let bucket = bucket_segment(self.api.bucket_id())?.to_string();
+        let object = normalize_object_path(&self.path)?;
+        if self.chunk_size == 0 {
+            return Err(StorageError::InvalidConfig(
+                "resumable upload chunk size must be greater than 0".into(),
+            ));
+        }
+        let mut reader = Reader::open(&self.source).await?;
+        let total = reader.len();
+        let mut retries = 0usize;
+
+        // Resume an existing upload, if asked to and the server still has it.
+        let mut resumed: Option<(Url, u64)> = None;
+        if let Some(raw) = &self.resume_url {
+            let url = self.validate_upload_url(raw)?;
+            loop {
+                match self.head(&url).await {
+                    Ok((offset, length)) => {
+                        if let Some(length) = length {
+                            if length != total {
+                                return Err(StorageError::InvalidConfig(format!(
+                                    "resumable upload length mismatch: server has {} bytes, source has {}",
+                                    length, total
+                                )));
+                            }
+                        }
+                        resumed = Some((url, offset));
+                        break;
+                    }
+                    Err(e) if matches!(e.status(), Some(404 | 410)) => break,
+                    Err(e) => self.backoff(e, &mut retries, false).await?,
+                }
+            }
+        }
+
+        let (upload_url, mut offset) = match resumed {
+            Some(found) => found,
+            None => loop {
+                match self.create(&bucket, &object, total).await {
+                    Ok(url) => break (url, 0),
+                    Err(e) => self.backoff(e, &mut retries, false).await?,
+                }
+            },
+        };
+        if let Some(cb) = &self.on_upload_url {
+            cb(upload_url.as_str());
+        }
+        if offset > total {
+            return Err(StorageError::InvalidConfig(format!(
+                "server offset {} exceeds upload length {}",
+                offset, total
+            )));
+        }
+        self.progress(offset, total);
+
+        while offset < total {
+            let len = (total - offset).min(self.chunk_size as u64) as usize;
+            let chunk = reader.read_chunk(offset, len).await?;
+            match self.patch(&upload_url, offset, chunk).await {
+                Ok(new_offset) => {
+                    if new_offset <= offset || new_offset > total {
+                        return Err(StorageError::api(
+                            500,
+                            format!(
+                                "invalid Upload-Offset {} after sending from {}",
+                                new_offset, offset
+                            ),
+                        ));
+                    }
+                    offset = new_offset;
+                    retries = 0;
+                    self.progress(offset, total);
+                }
+                Err(e) => {
+                    self.backoff(e, &mut retries, true).await?;
+                    // Re-sync with the server before sending more.
+                    loop {
+                        match self.head(&upload_url).await {
+                            Ok((server_offset, _)) => {
+                                if server_offset > total {
+                                    return Err(StorageError::InvalidConfig(format!(
+                                        "server offset {} exceeds upload length {}",
+                                        server_offset, total
+                                    )));
+                                }
+                                offset = server_offset;
+                                break;
+                            }
+                            Err(e) => self.backoff(e, &mut retries, false).await?,
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(ResumableUploadResult {
+            upload_url: upload_url.to_string(),
+            path: object,
+            size: total,
+        })
+    }
+
+    fn progress(&self, sent: u64, total: u64) {
+        if let Some(cb) = &self.on_progress {
+            cb(sent, total);
+        }
+    }
+
+    /// Return `err` if it is not transient or the retry budget is spent;
+    /// otherwise wait for the next delay.
+    async fn backoff(
+        &self,
+        err: StorageError,
+        retries: &mut usize,
+        offset_conflict_is_transient: bool,
+    ) -> Result<(), StorageError> {
+        if !is_transient(&err, offset_conflict_is_transient) {
+            return Err(err);
+        }
+        let Some(delay) = self.retry_delays.get(*retries).copied() else {
+            return Err(err);
+        };
+        *retries += 1;
+        tracing::debug!(
+            attempt = *retries,
+            ?delay,
+            error = %err,
+            "retrying resumable upload request"
+        );
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        Ok(())
+    }
+
+    /// The upload URL must stay on this client's resumable endpoint, since
+    /// requests to it carry the API key and user token.
+    fn validate_upload_url(&self, raw: &str) -> Result<Url, StorageError> {
+        let endpoint = self.api.client().endpoint(&["upload", "resumable"]);
+        let url = endpoint
+            .join(raw)
+            .map_err(|e| StorageError::InvalidConfig(format!("invalid upload URL: {}", e)))?;
+        let prefix = format!("{}/", endpoint.path());
+        if url.origin() != endpoint.origin() || !url.path().starts_with(&prefix) {
+            return Err(StorageError::InvalidConfig(format!(
+                "upload URL {} is not under the storage resumable endpoint",
+                url
+            )));
+        }
+        // Reject dot segments that `Url` would have resolved away from the
+        // caller's text (e.g. `.../resumable/../../rest`).
+        if url.path()[prefix.len()..]
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..")
+        {
+            return Err(StorageError::InvalidConfig(format!(
+                "invalid upload URL path {}",
+                url.path()
+            )));
+        }
+        Ok(url)
+    }
+
+    async fn create(&self, bucket: &str, object: &str, total: u64) -> Result<Url, StorageError> {
+        let endpoint = self.api.client().endpoint(&["upload", "resumable"]);
+        let mut req = self
+            .api
+            .client()
+            .request(Method::POST, endpoint)
+            .header("tus-resumable", TUS_VERSION)
+            .header("upload-length", total)
+            .header(
+                "upload-metadata",
+                header_value(&self.upload_metadata(bucket, object)?)?,
+            )
+            .header("content-length", 0u64);
+        if let Some(upsert) = self.upsert {
+            req = req.header("x-upsert", if upsert { "true" } else { "false" });
+        }
+        let resp = req.send().await?;
+        let status = resp.status().as_u16();
+        if status >= 400 {
+            return Err(self.api.client().parse_error(status, resp).await);
+        }
+        let location = resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                StorageError::api(status, "resumable upload response has no Location header")
+            })?
+            .to_string();
+        self.validate_upload_url(&location)
+    }
+
+    /// `(Upload-Offset, Upload-Length)` of an existing upload.
+    async fn head(&self, url: &Url) -> Result<(u64, Option<u64>), StorageError> {
+        let resp = self
+            .api
+            .client()
+            .request(Method::HEAD, url.clone())
+            .header("tus-resumable", TUS_VERSION)
+            .header("cache-control", "no-store")
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        if status >= 400 {
+            return Err(self.api.client().parse_error(status, resp).await);
+        }
+        let offset = header_u64(&resp, "upload-offset").ok_or_else(|| {
+            StorageError::api(
+                status,
+                "resumable upload HEAD response has no Upload-Offset",
+            )
+        })?;
+        Ok((offset, header_u64(&resp, "upload-length")))
+    }
+
+    /// Send one chunk; returns the server's new offset.
+    async fn patch(&self, url: &Url, offset: u64, chunk: Bytes) -> Result<u64, StorageError> {
+        let resp = self
+            .api
+            .client()
+            .request(Method::PATCH, url.clone())
+            .header("tus-resumable", TUS_VERSION)
+            .header("upload-offset", offset)
+            .header("content-type", "application/offset+octet-stream")
+            .body(chunk)
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        if status >= 400 {
+            return Err(self.api.client().parse_error(status, resp).await);
+        }
+        header_u64(&resp, "upload-offset").ok_or_else(|| {
+            StorageError::api(
+                status,
+                "resumable upload PATCH response has no Upload-Offset",
+            )
+        })
+    }
+
+    /// The `Upload-Metadata` header: `key base64(value)` pairs joined by `,`.
+    fn upload_metadata(&self, bucket: &str, object: &str) -> Result<String, StorageError> {
+        let b64 = |v: &str| base64::engine::general_purpose::STANDARD.encode(v);
+        let mut pairs = vec![
+            format!("bucketName {}", b64(bucket)),
+            format!("objectName {}", b64(object)),
+        ];
+        if let Some(ct) = &self.content_type {
+            pairs.push(format!("contentType {}", b64(ct)));
+        }
+        if let Some(cc) = &self.cache_control {
+            let seconds = cc
+                .strip_prefix("max-age=")
+                .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                .unwrap_or(cc);
+            pairs.push(format!("cacheControl {}", b64(seconds)));
+        }
+        if let Some(meta) = &self.metadata {
+            pairs.push(format!("metadata {}", b64(&serde_json::to_string(meta)?)));
+        }
+        Ok(pairs.join(","))
+    }
+}
+
+fn header_u64(resp: &reqwest::Response, name: &str) -> Option<u64> {
+    resp.headers().get(name)?.to_str().ok()?.trim().parse().ok()
+}
+
+/// Connection problems, timeouts and server-side/temporary statuses.
+/// 409 (offset conflict) only counts while sending chunks: on create it
+/// means the object already exists.
+fn is_transient(err: &StorageError, offset_conflict_is_transient: bool) -> bool {
+    match err {
+        StorageError::Http(e) => e.is_timeout() || e.is_connect() || e.is_request() || e.is_body(),
+        StorageError::Api { status, .. } => {
+            matches!(status, 423 | 429 | 500..=599)
+                || (offset_conflict_is_transient && *status == 409)
+        }
+        _ => false,
+    }
+}
+
+enum Reader {
+    Bytes(Bytes),
+    File(tokio::fs::File, u64),
+}
+
+impl Reader {
+    async fn open(source: &Source) -> Result<Self, StorageError> {
+        Ok(match source {
+            Source::Bytes(b) => Reader::Bytes(b.clone()),
+            Source::File(path) => {
+                let file = tokio::fs::File::open(path).await?;
+                let len = file.metadata().await?.len();
+                Reader::File(file, len)
+            }
+        })
+    }
+
+    fn len(&self) -> u64 {
+        match self {
+            Reader::Bytes(b) => b.len() as u64,
+            Reader::File(_, len) => *len,
+        }
+    }
+
+    async fn read_chunk(&mut self, offset: u64, len: usize) -> Result<Bytes, StorageError> {
+        match self {
+            Reader::Bytes(b) => {
+                let start = offset as usize;
+                Ok(b.slice(start..start + len))
+            }
+            Reader::File(file, _) => {
+                file.seek(SeekFrom::Start(offset)).await?;
+                let mut buf = vec![0u8; len];
+                file.read_exact(&mut buf).await?;
+                Ok(Bytes::from(buf))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::StorageClient;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    const UPLOAD_PATH: &str = "/storage/v1/upload/resumable/upl-1";
+
+    /// `(offset, body)` of each chunk a responder accepted.
+    type ChunkLog = Arc<Mutex<Vec<(u64, Vec<u8>)>>>;
+
+    /// Accepts every chunk, recording `(offset, body)`; optionally fails
+    /// the first `fail_first` requests with 503.
+    struct PatchResponder {
+        log: ChunkLog,
+        fail_first: usize,
+        calls: AtomicUsize,
+    }
+
+    impl Respond for PatchResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n < self.fail_first {
+                return ResponseTemplate::new(503);
+            }
+            let offset: u64 = req
+                .headers
+                .get("upload-offset")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            self.log.lock().unwrap().push((offset, req.body.clone()));
+            ResponseTemplate::new(204)
+                .insert_header(
+                    "upload-offset",
+                    (offset + req.body.len() as u64).to_string(),
+                )
+                .insert_header("tus-resumable", "1.0.0")
+        }
+    }
+
+    fn decode_metadata(raw: &str) -> Vec<(String, String)> {
+        raw.split(',')
+            .map(|pair| {
+                let (k, v) = pair.split_once(' ').unwrap();
+                let v = base64::engine::general_purpose::STANDARD.decode(v).unwrap();
+                (k.to_string(), String::from_utf8(v).unwrap())
+            })
+            .collect()
+    }
+
+    async fn mount_patch(server: &MockServer, fail_first: usize) -> ChunkLog {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        Mock::given(method("PATCH"))
+            .and(path(UPLOAD_PATH))
+            .and(header("tus-resumable", "1.0.0"))
+            .and(header("content-type", "application/offset+octet-stream"))
+            .respond_with(PatchResponder {
+                log: log.clone(),
+                fail_first,
+                calls: AtomicUsize::new(0),
+            })
+            .mount(server)
+            .await;
+        log
+    }
+
+    async fn mount_create(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/upload/resumable"))
+            .and(header("tus-resumable", "1.0.0"))
+            .respond_with(ResponseTemplate::new(201).insert_header("location", UPLOAD_PATH))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn uploads_in_chunks_with_metadata_and_progress() {
+        let server = MockServer::start().await;
+        mount_create(&server).await;
+        let log = mount_patch(&server, 0).await;
+        let st = StorageClient::new(&server.uri(), "anon").unwrap();
+        let progress = Arc::new(Mutex::new(Vec::new()));
+        let p = progress.clone();
+        let seen_url = Arc::new(Mutex::new(String::new()));
+        let su = seen_url.clone();
+        let result = st
+            .from("videos")
+            .resumable_upload("/clips//a.mp4", b"0123456789".to_vec())
+            .chunk_size(4)
+            .upsert(true)
+            .content_type("video/mp4")
+            .cache_control("max-age=3600")
+            .metadata(serde_json::json!({"k": "v"}))
+            .on_progress(move |sent, total| p.lock().unwrap().push((sent, total)))
+            .on_upload_url(move |u| *su.lock().unwrap() = u.to_string())
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(result.path, "clips/a.mp4");
+        assert_eq!(result.size, 10);
+        assert!(result.upload_url.ends_with(UPLOAD_PATH));
+        assert_eq!(*seen_url.lock().unwrap(), result.upload_url);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                (0, b"0123".to_vec()),
+                (4, b"4567".to_vec()),
+                (8, b"89".to_vec())
+            ]
+        );
+        assert_eq!(
+            *progress.lock().unwrap(),
+            vec![(0, 10), (4, 10), (8, 10), (10, 10)]
+        );
+
+        let reqs = server.received_requests().await.unwrap();
+        let create = reqs.iter().find(|r| r.method.as_str() == "POST").unwrap();
+        assert_eq!(create.headers.get("upload-length").unwrap(), "10");
+        assert_eq!(create.headers.get("x-upsert").unwrap(), "true");
+        assert_eq!(create.headers.get("authorization").unwrap(), "Bearer anon");
+        let meta = decode_metadata(
+            create
+                .headers
+                .get("upload-metadata")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+        );
+        assert_eq!(
+            meta,
+            vec![
+                ("bucketName".to_string(), "videos".to_string()),
+                ("objectName".to_string(), "clips/a.mp4".to_string()),
+                ("contentType".to_string(), "video/mp4".to_string()),
+                ("cacheControl".to_string(), "3600".to_string()),
+                ("metadata".to_string(), r#"{"k":"v"}"#.to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn retries_transient_failure_and_resyncs_offset() {
+        let server = MockServer::start().await;
+        mount_create(&server).await;
+        let log = mount_patch(&server, 2).await;
+        Mock::given(method("HEAD"))
+            .and(path(UPLOAD_PATH))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("upload-offset", "0")
+                    .insert_header("upload-length", "6"),
+            )
+            .mount(&server)
+            .await;
+        let st = StorageClient::new(&server.uri(), "k").unwrap();
+        st.from("b")
+            .resumable_upload("f.bin", b"abcdef".to_vec())
+            .chunk_size(3)
+            .retry_delays(vec![Duration::ZERO; 2])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![(0, b"abc".to_vec()), (3, b"def".to_vec())]
+        );
+        let heads = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "HEAD")
+            .count();
+        assert_eq!(heads, 2);
+    }
+
+    #[tokio::test]
+    async fn gives_up_after_retry_budget() {
+        let server = MockServer::start().await;
+        mount_create(&server).await;
+        mount_patch(&server, 100).await;
+        Mock::given(method("HEAD"))
+            .and(path(UPLOAD_PATH))
+            .respond_with(ResponseTemplate::new(200).insert_header("upload-offset", "0"))
+            .mount(&server)
+            .await;
+        let st = StorageClient::new(&server.uri(), "k").unwrap();
+        let err = st
+            .from("b")
+            .resumable_upload("f.bin", b"abcdef".to_vec())
+            .retry_delays(vec![Duration::ZERO; 2])
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), Some(503));
+    }
+
+    #[tokio::test]
+    async fn resumes_from_server_offset() {
+        let server = MockServer::start().await;
+        let log = mount_patch(&server, 0).await;
+        Mock::given(method("HEAD"))
+            .and(path(UPLOAD_PATH))
+            .and(header("tus-resumable", "1.0.0"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("upload-offset", "6")
+                    .insert_header("upload-length", "10"),
+            )
+            .mount(&server)
+            .await;
+        // Resuming must not create a new upload.
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let st = StorageClient::new(&server.uri(), "k").unwrap();
+        let resume = format!("{}{}", server.uri(), UPLOAD_PATH);
+        st.from("b")
+            .resumable_upload("f.bin", b"0123456789".to_vec())
+            .resume_from(&resume)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(*log.lock().unwrap(), vec![(6, b"6789".to_vec())]);
+    }
+
+    #[tokio::test]
+    async fn uploads_from_file() {
+        let server = MockServer::start().await;
+        mount_create(&server).await;
+        let log = mount_patch(&server, 0).await;
+        let file = std::env::temp_dir().join(format!(
+            "supabase-storage-tus-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::write(&file, b"hello world").unwrap();
+        let st = StorageClient::new(&server.uri(), "k").unwrap();
+        let result = st
+            .from("b")
+            .resumable_upload_file("f.txt", &file)
+            .chunk_size(5)
+            .send()
+            .await;
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(result.unwrap().size, 11);
+        let body: Vec<u8> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(_, b)| b.clone())
+            .collect();
+        assert_eq!(body, b"hello world");
+    }
+
+    #[tokio::test]
+    async fn rejects_foreign_location_and_fatal_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(201).insert_header(
+                "location",
+                "https://evil.example/storage/v1/upload/resumable/x",
+            ))
+            .mount(&server)
+            .await;
+        let st = StorageClient::new(&server.uri(), "k").unwrap();
+        let err = st
+            .from("b")
+            .resumable_upload("f", b"x".to_vec())
+            .send()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StorageError::InvalidConfig(_)), "{err:?}");
+
+        let err = st
+            .from("b")
+            .resumable_upload("f", b"x".to_vec())
+            .resume_from("/storage/v1/upload/resumable/../../rest/v1/x")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StorageError::InvalidConfig(_)), "{err:?}");
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+                "statusCode": "409", "error": "Duplicate", "message": "The resource already exists"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let st = StorageClient::new(&server.uri(), "k").unwrap();
+        let err = st
+            .from("b")
+            .resumable_upload("f", b"x".to_vec())
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Some("Duplicate"));
+
+        let err = st
+            .from("b")
+            .resumable_upload("../x", b"x".to_vec())
+            .send()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StorageError::InvalidPath(_)), "{err:?}");
+    }
+}

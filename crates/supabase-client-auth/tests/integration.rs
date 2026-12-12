@@ -104,18 +104,19 @@ mod unit_tests {
         assert_eq!(client.base_url().path(), "/auth/v1");
     }
 
-    #[test]
-    fn oauth_url_google() {
+    #[tokio::test]
+    async fn oauth_url_google() {
         let client = AuthClient::new("https://example.supabase.co", "test-key").unwrap();
         let url = client
             .get_oauth_sign_in_url(OAuthProvider::Google, None, None)
+            .await
             .unwrap();
         assert!(url.contains("/auth/v1/authorize"));
         assert!(url.contains("provider=google"));
     }
 
-    #[test]
-    fn oauth_url_with_redirect_and_scopes() {
+    #[tokio::test]
+    async fn oauth_url_with_redirect_and_scopes() {
         let client = AuthClient::new("https://example.supabase.co", "test-key").unwrap();
         let url = client
             .get_oauth_sign_in_url(
@@ -123,17 +124,19 @@ mod unit_tests {
                 Some("https://myapp.com/callback"),
                 Some("read:user"),
             )
+            .await
             .unwrap();
         assert!(url.contains("provider=github"));
         assert!(url.contains("redirect_to="));
         assert!(url.contains("scopes="));
     }
 
-    #[test]
-    fn oauth_url_custom_provider() {
+    #[tokio::test]
+    async fn oauth_url_custom_provider() {
         let client = AuthClient::new("https://example.supabase.co", "test-key").unwrap();
         let url = client
             .get_oauth_sign_in_url(OAuthProvider::Custom("myidp".into()), None, None)
+            .await
             .unwrap();
         assert!(url.contains("provider=myidp"));
     }
@@ -148,17 +151,6 @@ mod unit_tests {
 
         let err = AuthError::NoSession;
         assert_eq!(err.to_string(), "No active session");
-    }
-
-    #[test]
-    fn auth_error_into_supabase_error() {
-        use supabase_client_core::SupabaseError;
-        let auth_err = AuthError::InvalidConfig("test".into());
-        let sup_err: SupabaseError = auth_err.into();
-        match sup_err {
-            SupabaseError::Auth(msg) => assert!(msg.contains("test")),
-            _ => panic!("Expected SupabaseError::Auth"),
-        }
     }
 
     #[test]
@@ -204,7 +196,11 @@ mod integration {
         assert!(session.expires_at.is_some());
 
         // The session is stored and SignedIn was recorded.
-        let stored = auth.get_session().await.expect("session must be stored");
+        let stored = auth
+            .get_session()
+            .await
+            .expect("get_session failed")
+            .expect("session must be stored");
         assert_eq!(stored.access_token, session.access_token);
 
         // Cleanup
@@ -880,10 +876,13 @@ mod integration {
             factors.err()
         );
 
+        // `totp` / `phone` hold verified factors only (auth-js parity); the
+        // freshly enrolled, unverified factor shows up in `all`.
         let factors = factors.unwrap();
-        assert_eq!(factors.totp.len(), 1);
+        assert_eq!(factors.totp.len(), 0);
         assert_eq!(factors.phone.len(), 0);
         assert_eq!(factors.all.len(), 1);
+        assert_eq!(factors.all[0].status, "unverified");
 
         cleanup_user(&admin.admin(), &user.id).await;
     }
@@ -1723,7 +1722,7 @@ mod session_management {
         let user = create_test_user(&admin, &email, password).await;
 
         // Before sign-in, no session
-        assert!(auth.get_session().await.is_none());
+        assert!(auth.get_session().await.unwrap().is_none());
 
         // Sign in
         let session = auth
@@ -1732,7 +1731,11 @@ mod session_management {
             .expect("sign_in_with_password_email failed");
 
         // After sign-in, session should be stored
-        let stored = auth.get_session().await.expect("Expected stored session");
+        let stored = auth
+            .get_session()
+            .await
+            .expect("get_session failed")
+            .expect("Expected stored session");
         assert_eq!(stored.access_token, session.access_token);
         assert_eq!(stored.user.id, user.id);
 
@@ -1795,7 +1798,11 @@ mod session_management {
         assert_ne!(refreshed.access_token, original.access_token);
 
         // Stored session should be updated
-        let stored = auth.get_session().await.expect("Expected stored session");
+        let stored = auth
+            .get_session()
+            .await
+            .expect("get_session failed")
+            .expect("Expected stored session");
         assert_eq!(stored.access_token, refreshed.access_token);
 
         cleanup_user(&admin, &user.id).await;
@@ -1815,7 +1822,7 @@ mod session_management {
         auth.sign_in_with_password_email(&email, password)
             .await
             .expect("sign_in failed");
-        assert!(auth.get_session().await.is_some());
+        assert!(auth.get_session().await.unwrap().is_some());
 
         // Sign out using stored session
         auth.sign_out_current()
@@ -1823,7 +1830,7 @@ mod session_management {
             .expect("sign_out_current failed");
 
         // Session should be cleared
-        assert!(auth.get_session().await.is_none());
+        assert!(auth.get_session().await.unwrap().is_none());
 
         cleanup_user(&admin, &user.id).await;
     }
@@ -1846,6 +1853,14 @@ mod session_management {
             .sign_in_with_password_email(&email, password)
             .await
             .expect("sign_in failed");
+
+        // The first event of every subscription is the initial session.
+        let event = tokio::time::timeout(timeout, sub.next())
+            .await
+            .expect("Timed out waiting for InitialSession event")
+            .expect("Channel closed");
+        assert_eq!(event.event, AuthChangeEvent::InitialSession);
+        assert!(event.session.is_some());
 
         let event = tokio::time::timeout(timeout, sub.next())
             .await
@@ -1895,6 +1910,12 @@ mod session_management {
 
         let event = tokio::time::timeout(timeout, sub.next())
             .await
+            .expect("Timed out waiting for InitialSession")
+            .expect("Channel closed");
+        assert_eq!(event.event, AuthChangeEvent::InitialSession);
+
+        let event = tokio::time::timeout(timeout, sub.next())
+            .await
             .expect("Timed out waiting for TokenRefreshed")
             .expect("Channel closed");
         assert_eq!(event.event, AuthChangeEvent::TokenRefreshed);
@@ -1920,8 +1941,13 @@ mod session_management {
             .await
             .expect("sign_in failed");
 
-        // Set the session on a fresh client
-        auth.set_session(session.clone()).await;
+        // Set the session on a fresh client; the tokens are validated with GoTrue.
+        let set = auth
+            .set_session(&session.access_token, &session.refresh_token)
+            .await
+            .expect("set_session failed");
+        assert_eq!(set.user.id, user.id);
+        assert_eq!(set.refresh_token, session.refresh_token);
 
         // The stored session should be usable
         let fetched_user = auth

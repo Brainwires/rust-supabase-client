@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 description = "Core types for supabase-client: connection, config, errors, response"
 readme = "README.md"
@@ -22,7 +21,9 @@ default = ["rustls"]
 rustls = ["reqwest/rustls", "sqlx?/tls-rustls-aws-lc-rs"]
 ## TLS via the platform library (OpenSSL on Linux, SChannel, Secure Transport).
 native-tls = ["reqwest/native-tls", "sqlx?/tls-native-tls"]
-direct-sql = ["dep:sqlx"]
+## Direct PostgreSQL access through sqlx (native only). Pulls in `time` and
+## `uuid` for the row value conversions.
+direct-sql = ["dep:sqlx", "dep:time", "dep:uuid"]
 
 [dependencies]
 tokio = { workspace = true }
@@ -30,9 +31,10 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-chrono.workspace = true
-uuid.workspace = true
+time = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
 reqwest.workspace = true
+http.workspace = true
 url.workspace = true
 base64.workspace = true
 
@@ -50,3 +52,6 @@ futures-util.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros"] }
 serde_json.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+wiremock.workspace = true

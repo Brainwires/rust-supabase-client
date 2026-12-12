@@ -11,8 +11,8 @@
 ))]
 
 use serde_json::json;
+use supabase_client_sdk::graphql::SupabaseClientGraphqlExt;
 use supabase_client_sdk::prelude::*;
-use supabase_client_sdk::supabase_client_graphql::SupabaseClientGraphqlExt;
 use wiremock::matchers::{any, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -127,6 +127,6 @@ fn derive_path_is_reexported() {
     // `#[derive(Table)]` output refers to these paths when only the sdk is a
     // dependency.
     #[allow(unused_imports)]
-    use supabase_client_sdk::__query::{IntoSqlParam, SqlParam, Table};
+    use supabase_client_sdk::query::{IntoSqlParam, SqlParam, Table};
     let _: SqlParam = IntoSqlParam::into_sql_param(1i32);
 }

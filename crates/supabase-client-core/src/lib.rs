@@ -2,8 +2,24 @@
 //!
 //! Core types and client for the `supabase-client` crate family.
 //!
-//! This crate provides [`SupabaseClient`], [`SupabaseConfig`], error types, and the
-//! [`SupabaseResponse`] abstraction used by all other `supabase-client-*` crates.
+//! This crate provides [`SupabaseClient`] (and its [`ClientBuilder`]),
+//! [`SupabaseConfig`], error types, the shared HTTP transport
+//! ([`http::HttpClient`]), the retry policy ([`RetryConfig`]), the per-client
+//! [`Extensions`] slot and the [`SupabaseResponse`] abstraction used by all
+//! other `supabase-client-*` crates.
+//!
+//! ```rust,no_run
+//! use std::time::Duration;
+//! use supabase_client_core::{RetryConfig, SupabaseClient};
+//!
+//! # fn main() -> supabase_client_core::SupabaseResult<()> {
+//! let client = SupabaseClient::builder("https://your-project.supabase.co", "anon-key")
+//!     .timeout(Duration::from_secs(30))
+//!     .header("x-my-app", "1.0")
+//!     .retry(RetryConfig::new().max_retries(2))
+//!     .build()?;
+//! # Ok(()) }
+//! ```
 //!
 //! **Most users should depend on [`supabase-client-sdk`](https://crates.io/crates/supabase-client-sdk)
 //! instead**, which re-exports this crate and adds query building, auth, realtime,
@@ -28,18 +44,26 @@ compile_error!(
 pub mod auth_token;
 pub mod client;
 pub mod config;
+#[doc(hidden)]
+pub mod datetime_fmt;
 pub mod error;
+pub mod extensions;
 pub mod http;
 pub mod keys;
 pub mod platform;
 pub mod response;
+pub mod retry;
 pub mod value;
 
 pub use auth_token::AccessToken;
-pub use client::SupabaseClient;
+pub use client::{ClientBuilder, SupabaseClient};
 #[cfg(feature = "direct-sql")]
+#[cfg_attr(docsrs, doc(cfg(feature = "direct-sql")))]
 pub use config::PoolConfig;
 pub use config::SupabaseConfig;
-pub use error::{StatusCode, SupabaseError, SupabaseResult};
+pub use error::{BoxError, StatusCode, SupabaseError, SupabaseResult};
+pub use extensions::{Extension, Extensions};
+pub use http::HttpClient;
 pub use response::SupabaseResponse;
+pub use retry::RetryConfig;
 pub use value::Row;

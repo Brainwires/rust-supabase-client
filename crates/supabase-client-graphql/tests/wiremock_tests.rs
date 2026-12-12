@@ -284,8 +284,8 @@ async fn client_execute_with_variables_and_operation_name() {
 
 #[tokio::test]
 async fn client_execute_graphql_errors_with_data_succeeds() {
-    // When there are errors BUT data is also present, execute() should succeed
-    // (partial success scenario).
+    // When there are errors BUT data is also present, execute_raw() returns
+    // the partial result with its errors; typed execute() reports the errors.
     let server = MockServer::start().await;
 
     Mock::given(method("POST"))
@@ -294,13 +294,17 @@ async fn client_execute_graphql_errors_with_data_succeeds() {
             "data": {"partial": true},
             "errors": [{"message": "deprecation warning"}]
         })))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
 
     let client = mock_client(&server);
+    let typed: Result<GraphqlResponse<Value>, GraphqlError> =
+        client.execute("query { partial }", None, None).await;
+    assert!(matches!(typed, Err(GraphqlError::GraphqlErrors(_))));
+
     let resp: GraphqlResponse<Value> = client
-        .execute("query { partial }", None, None)
+        .execute_raw("query { partial }", None, None)
         .await
         .expect("partial success should not be an error");
 
@@ -885,22 +889,25 @@ async fn object_key_injection_is_rejected_and_nothing_is_sent() {
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
-/// M7: user strings equal to enum names were emitted unquoted.
+/// M7: user strings equal to enum names were emitted unquoted. Values now
+/// travel as variables, so they never reach the document at all.
 #[test]
 fn enum_like_user_strings_are_quoted() {
     let client = GraphqlClient::new("http://x", "k").unwrap();
-    let (q, _) = client
+    let (q, vars) = client
         .collection("userCollection")
         .filter(GqlFilter::eq("last_name", "NULL"))
         .build()
         .unwrap();
-    assert!(q.contains("eq: \"NULL\""), "{q}");
-    let (q, _) = client
+    assert!(!q.contains("NULL"), "{q}");
+    assert_eq!(vars["filter"], json!({"last_name": {"eq": "NULL"}}));
+    let (q, vars) = client
         .collection("userCollection")
         .filter(GqlFilter::is_null("last_name"))
         .build()
         .unwrap();
-    assert!(q.contains("is: NULL"), "{q}");
+    assert!(q.contains("$filter: userFilter"), "{q}");
+    assert_eq!(vars["filter"], json!({"last_name": {"is": "NULL"}}));
 }
 
 /// G3: collection name slicing panicked on empty / non-ASCII-initial names.
@@ -955,4 +962,414 @@ async fn builder_execute_reports_partial_errors() {
         .execute::<TestRow>()
         .await;
     assert!(matches!(result, Err(GraphqlError::GraphqlErrors(_))));
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// P0 audit regressions
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// Item 1: filter values, inserted objects and `set` values travel as typed
+/// variables; enum columns are plain strings and JSON columns JSON strings.
+#[tokio::test]
+async fn builder_values_are_sent_as_typed_variables() {
+    use supabase_client_graphql::json_scalar;
+    use wiremock::matchers::body_partial_json;
+
+    let server = MockServer::start().await;
+    let config = json_scalar(&json!({"palette": "dark-mode"})).unwrap();
+    Mock::given(method("POST"))
+        .and(path("/graphql/v1"))
+        .and(body_partial_json(json!({
+            "variables": {
+                "objects": [{"name": "Alice", "status": "ACTIVE", "config": "{\"palette\":\"dark-mode\"}"}]
+            }
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {"insertIntoUsersCollection": {
+                "affectedCount": 1,
+                "records": [{"id": "1", "name": "Alice"}]
+            }}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql/v1"))
+        .and(body_partial_json(json!({
+            "variables": {
+                "set": {"status": "INACTIVE"},
+                "filter": {"status": {"eq": "ACTIVE"}},
+                "atMost": 5
+            }
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {"updateUsersCollection": {"affectedCount": 0, "records": []}}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = mock_client(&server);
+
+    let inserted = client
+        .insert_into("usersCollection")
+        .objects(vec![
+            json!({"name": "Alice", "status": "ACTIVE", "config": config}),
+        ])
+        .returning(&["id", "name"])
+        .execute::<TestRow>()
+        .await
+        .unwrap();
+    assert_eq!(inserted.records[0].name, "Alice");
+
+    client
+        .update("usersCollection")
+        .type_name("Users")
+        .set(json!({"status": "INACTIVE"}))
+        .filter(GqlFilter::eq("status", "ACTIVE"))
+        .at_most(5)
+        .execute::<TestRow>()
+        .await
+        .unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let insert: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let q = insert["query"].as_str().unwrap();
+    assert!(
+        q.starts_with("mutation($objects: [usersInsertInput!]!)"),
+        "{q}"
+    );
+    assert!(!q.contains("Alice") && !q.contains("ACTIVE"), "{q}");
+    let update: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    let q = update["query"].as_str().unwrap();
+    assert!(
+        q.starts_with("mutation($set: UsersUpdateInput!, $filter: UsersFilter, $atMost: Int!)"),
+        "{q}"
+    );
+    assert!(!q.contains("ACTIVE"), "{q}");
+}
+
+/// Item 1: a filter on a collection whose type name cannot be derived fails
+/// before sending, and `type_name` fixes it.
+#[tokio::test]
+async fn filter_without_derivable_type_name_is_rejected() {
+    let server = MockServer::start().await;
+    let client = mock_client(&server);
+    let result = client
+        .collection("items")
+        .filter(GqlFilter::eq("id", 1))
+        .execute::<Value>()
+        .await;
+    assert!(matches!(result, Err(GraphqlError::InvalidInput(_))));
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    let (q, _) = client
+        .collection("items")
+        .type_name("Item")
+        .filter(GqlFilter::eq("id", 1))
+        .build()
+        .unwrap();
+    assert!(q.starts_with("query($filter: ItemFilter)"), "{q}");
+}
+
+/// Item 2: errors are reported even when `data` does not fit `T`.
+#[tokio::test]
+async fn typed_execute_reports_errors_before_deserializing() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {"unexpected": "shape"},
+            "errors": [{"message": "permission denied for table users"}]
+        })))
+        .mount(&server)
+        .await;
+    let client = mock_client(&server);
+    let result: Result<GraphqlResponse<TestRow>, GraphqlError> =
+        client.execute("query { x }", None, None).await;
+    match result {
+        Err(GraphqlError::GraphqlErrors(errors)) => {
+            assert_eq!(errors[0].message, "permission denied for table users")
+        }
+        other => panic!("expected GraphqlErrors, got {other:?}"),
+    }
+
+    // Partial data stays reachable through execute_raw.
+    let raw = client.execute_raw("query { x }", None, None).await.unwrap();
+    assert_eq!(raw.data.unwrap()["unexpected"], "shape");
+    assert_eq!(raw.errors.len(), 1);
+}
+
+/// Item 2: without errors, a data shape mismatch is a serialization error.
+#[tokio::test]
+async fn typed_execute_without_errors_deserializes() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"data": {"id": "1", "name": "A"}})),
+        )
+        .mount(&server)
+        .await;
+    let client = mock_client(&server);
+    let ok: GraphqlResponse<TestRow> = client.execute("query { x }", None, None).await.unwrap();
+    assert_eq!(ok.data.unwrap().name, "A");
+    let bad: Result<GraphqlResponse<Vec<i32>>, GraphqlError> =
+        client.execute("query { x }", None, None).await;
+    assert!(matches!(bad, Err(GraphqlError::Serialization(_))));
+}
+
+/// Item 3: the per-request timeout applies.
+#[tokio::test]
+async fn request_timeout_is_applied() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"data": {}}))
+                .set_delay(std::time::Duration::from_secs(5)),
+        )
+        .mount(&server)
+        .await;
+    let client = mock_client(&server).with_timeout(std::time::Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    let result = client.execute_raw("query { x }", None, None).await;
+    match result {
+        Err(GraphqlError::Http(e)) => assert!(e.is_timeout(), "{e}"),
+        other => panic!("expected timeout, got {other:?}"),
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    // Builders inherit the client's timeout.
+    let result = client
+        .collection("usersCollection")
+        .execute::<Value>()
+        .await;
+    assert!(matches!(result, Err(GraphqlError::Http(ref e)) if e.is_timeout()));
+}
+
+/// Item 3: error bodies are read up to 64 KiB.
+#[tokio::test]
+async fn error_body_is_truncated() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(502).set_body_string("x".repeat(200 * 1024)))
+        .mount(&server)
+        .await;
+    let client = mock_client(&server);
+    match client.execute_raw("query { x }", None, None).await {
+        Err(GraphqlError::HttpError { status, message }) => {
+            assert_eq!(status, 502);
+            assert_eq!(message.len(), 64 * 1024);
+        }
+        other => panic!("expected HttpError, got {other:?}"),
+    }
+}
+
+/// Item 3: URLs that cannot be a base are rejected.
+#[test]
+fn cannot_be_a_base_url_is_rejected() {
+    let result = GraphqlClient::new("mailto:x@example.com", "k");
+    assert!(matches!(result, Err(GraphqlError::InvalidConfig(_))));
+}
+
+/// Item 4: debug logs carry neither the document (and its values) nor
+/// error bodies.
+#[tokio::test]
+async fn debug_logs_omit_query_and_error_body() {
+    use std::sync::{Arc, Mutex};
+    use tracing::field::{Field as TField, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata, Subscriber};
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<String>>);
+    struct V<'a>(&'a mut String);
+    impl Visit for V<'_> {
+        fn record_debug(&mut self, field: &TField, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write;
+            let _ = write!(self.0, " {}={:?}", field.name(), value);
+        }
+    }
+    impl Subscriber for Capture {
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let mut s = self.0.lock().unwrap();
+            event.record(&mut V(&mut s));
+            s.push('\n');
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    // A thread-local default loses events when other test threads race on
+    // callsite registration, so install a process-wide one. No other test
+    // installs a subscriber, and the markers below are unique to this test.
+    let capture = Capture::default();
+    tracing::subscriber::set_global_default(capture.clone())
+        .expect("no other test sets a global subscriber");
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("secret-error-body"))
+        .mount(&server)
+        .await;
+    let client = mock_client(&server);
+    let _ = client
+        .update("usersCollection")
+        .set(json!({"password_hint": "secret-value"}))
+        .filter(GqlFilter::eq("email", "secret@example.com"))
+        .execute::<Value>()
+        .await;
+    let _ = client
+        .execute_raw("query Secret { secretField }", None, Some("Secret"))
+        .await;
+
+    let logs = capture.0.lock().unwrap().clone();
+    assert!(logs.contains("query_len"), "{logs}");
+    assert!(logs.contains("Secret"), "operation name is logged: {logs}");
+    for leaked in [
+        "secret-value",
+        "secret@example.com",
+        "secretField",
+        "secret-error-body",
+    ] {
+        assert!(!logs.contains(leaked), "{leaked} leaked: {logs}");
+    }
+}
+
+/// Item 5: nested and relationship selections.
+#[tokio::test]
+async fn nested_selection_round_trip() {
+    use supabase_client_graphql::Field;
+
+    #[derive(Debug, Deserialize)]
+    struct Author {
+        name: String,
+    }
+    #[derive(Debug, Deserialize)]
+    struct Comment {
+        body: String,
+    }
+    #[derive(Debug, Deserialize)]
+    struct Comments {
+        edges: Vec<CommentEdge>,
+    }
+    #[derive(Debug, Deserialize)]
+    struct CommentEdge {
+        node: Comment,
+    }
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Post {
+        id: String,
+        author: Author,
+        comment_collection: Comments,
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {"postCollection": {
+                "edges": [{"cursor": "c1", "node": {
+                    "id": "1",
+                    "author": {"name": "Ann"},
+                    "commentCollection": {"edges": [{"node": {"body": "hi"}}]}
+                }}],
+                "pageInfo": {"hasNextPage": false, "hasPreviousPage": false}
+            }}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = mock_client(&server);
+    let conn = client
+        .collection("postCollection")
+        .select_fields(vec![
+            Field::new("id"),
+            Field::object("author", vec![Field::new("name")]),
+            Field::collection("commentCollection", vec![Field::new("body")]),
+        ])
+        .execute::<Post>()
+        .await
+        .unwrap();
+    let post = &conn.edges[0].node;
+    assert_eq!(post.id, "1");
+    assert_eq!(post.author.name, "Ann");
+    assert_eq!(post.comment_collection.edges[0].node.body, "hi");
+
+    let requests = server.received_requests().await.unwrap();
+    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert!(body["query"]
+        .as_str()
+        .unwrap()
+        .contains("node { id author { name } commentCollection { edges { node { body } } } }"));
+
+    // Returning fields accept the same trees, and names are validated.
+    let (q, _) = client
+        .delete_from("postCollection")
+        .returning_fields(vec![Field::object("author", vec![Field::new("id")])])
+        .build()
+        .unwrap();
+    assert!(q.contains("records { author { id } }"), "{q}");
+    let bad = client
+        .collection("postCollection")
+        .select_fields(vec![Field::object("author", vec![Field::new("id } x {")])])
+        .build();
+    assert!(matches!(bad, Err(GraphqlError::InvalidInput(_))));
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Redirects
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// A cross-origin redirect is not followed, so the `apikey` header never
+/// reaches the other origin; a same-origin one is.
+#[tokio::test]
+async fn redirects_only_followed_within_the_origin() {
+    let server = MockServer::start().await;
+    let other = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"x": 1}})))
+        .mount(&other)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql/v1"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .insert_header("location", format!("{}/graphql/v1", other.uri())),
+        )
+        .mount(&server)
+        .await;
+
+    let client = mock_client(&server);
+    let result = client.execute_raw("query { x }", None, None).await;
+    assert!(result.is_err(), "the 307 must not be followed: {result:?}");
+    assert!(other.received_requests().await.unwrap().is_empty());
+
+    // Same origin: followed (307 keeps the method and body).
+    let same = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/graphql/v1"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .insert_header("location", format!("{}/moved/graphql/v1", same.uri())),
+        )
+        .mount(&same)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/moved/graphql/v1"))
+        .and(header("apikey", "test-api-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"x": 1}})))
+        .expect(1)
+        .mount(&same)
+        .await;
+    let resp = mock_client(&same)
+        .execute_raw("query { x }", None, None)
+        .await
+        .expect("same-origin redirect should be followed");
+    assert_eq!(resp.data.unwrap()["x"], 1);
 }

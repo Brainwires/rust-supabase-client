@@ -6,15 +6,19 @@ Rust client for Supabase with fluent API — REST by default, direct SQL opt-in.
 
 ```toml
 [dependencies]
-supabase-client-sdk = "0.3"
+supabase-client-sdk = "0.4"
 # Or with specific features:
-supabase-client-sdk = { version = "0.3", features = ["auth", "realtime"] }
+supabase-client-sdk = { version = "0.4", features = ["auth", "realtime"] }
 # Without rustls/aws-lc-rs, using the platform TLS library:
-# supabase-client-sdk = { version = "0.3", default-features = false, features = ["query", "derive", "native-tls"] }
+# supabase-client-sdk = { version = "0.4", default-features = false, features = ["query", "derive", "native-tls"] }
 ```
 
 Requires Rust 1.89+. The default `rustls` backend compiles AWS-LC, which needs
 a C compiler (and CMake on some targets).
+
+A native build with neither `rustls` nor `native-tls` has no TLS: only plain
+`http://` and `ws://` URLs work (e.g. a local `supabase start` stack). On
+wasm32 the browser provides TLS, so no TLS feature is needed there.
 
 ### Feature Flags
 
@@ -22,7 +26,7 @@ a C compiler (and CMake on some targets).
 |---------|---------|-------------|
 | `query` | Yes | Query builder (select, insert, update, delete, upsert, rpc) |
 | `derive` | Yes | `#[derive(Table)]` proc macro |
-| `auth` | No | GoTrue authentication client |
+| `auth` | No | GoTrue authentication client (with local JWT verification for `get_claims`) |
 | `realtime` | No | WebSocket realtime subscriptions |
 | `storage` | No | Object storage client |
 | `functions` | No | Edge Functions client |
@@ -39,16 +43,15 @@ user's JWT, so row-level security applies to that user.
 ## Quick Start
 
 ```rust
+use std::time::Duration;
 use supabase_client_sdk::prelude::*;
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = SupabaseConfig::new(
-        "https://your-project.supabase.co",
-        "your-anon-key",
-    );
-
-    let client = SupabaseClient::new(config)?;
+async fn main() -> Result<(), supabase_client_sdk::Error> {
+    let client = SupabaseClient::builder("https://your-project.supabase.co", "your-anon-key")
+        .timeout(Duration::from_secs(30))
+        .retry(RetryConfig::new().max_retries(2))
+        .build()?;
 
     let response = client.from("cities")
         .select("*")
@@ -62,6 +65,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+`SupabaseClient::new(SupabaseConfig::new(url, key))` uses the default options.
+`supabase_client_sdk::Error` unifies the error types of every service, so `?`
+works on `client.auth()?`, `client.storage()?` and their calls alike.
 
 ## Architecture
 

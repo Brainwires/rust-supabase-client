@@ -1,5 +1,8 @@
 .PHONY: test coverage coverage-html coverage-lcov coverage-summary clean-coverage \
-       wasm wasm-web wasm-node clean-wasm wasm-test wasm-test-only
+       wasm wasm-web wasm-node clean-wasm wasm-test wasm-test-only \
+       ci-offline fmt-check clippy clippy-wasm test-offline docs coverage-ci deny audit \
+       live live-build live-test live-auth live-functions live-realtime live-storage \
+       live-query live-sdk
 
 # Common coverage flags: exclude WASM + derive crates, ignore platform.rs WASM branches
 COV_FLAGS = --workspace \
@@ -10,6 +13,15 @@ COV_FLAGS = --workspace \
 # Run all workspace tests
 test:
 	cargo test --workspace
+
+# lcov for CI: offline tests only (unit + wiremock; no Supabase stack).
+# derive_table is not listed: the derive crate is excluded from coverage.
+coverage-ci:
+	@mkdir -p coverage
+	cargo llvm-cov $(COV_FLAGS) --all-features --locked \
+		--lib --test session_token --test security_regressions \
+		--test wiremock_tests --test protocol_regressions \
+		--lcov --output-path coverage/lcov.info
 
 # Print a per-file coverage summary table to stdout
 coverage:
@@ -57,3 +69,75 @@ wasm-test-only:
 # Clean WASM output
 clean-wasm:
 	rm -rf pkg/
+
+# ── CI mirrors (.github/workflows/ci.yml) ────────────────────────────────────
+
+# Offline integration tests: wiremock / in-process servers, no Supabase stack.
+OFFLINE_TESTS = --test session_token --test security_regressions \
+	--test wiremock_tests --test protocol_regressions --test derive_table
+
+# Everything the offline CI jobs check (fmt, clippy, clippy wasm32, tests, docs).
+ci-offline: fmt-check clippy clippy-wasm test-offline docs
+
+fmt-check:
+	cargo fmt --all --check
+
+clippy:
+	cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+# Library targets only: the dev-dependency graph is native-only.
+clippy-wasm:
+	cargo clippy --locked --target wasm32-unknown-unknown \
+		-p supabase-client-sdk --features supabase-client-sdk/full \
+		-p supabase-client-wasm -- -D warnings
+
+test-offline:
+	cargo test --workspace --all-features --locked --lib
+	cargo test --workspace --all-features --locked $(OFFLINE_TESTS)
+	cargo test --workspace --all-features --locked --doc
+
+docs:
+	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features --locked
+
+# Advisories, licenses, bans and sources (deny.toml).
+deny:
+	cargo deny check
+
+# Advisories only (what .github/workflows/audit.yml runs weekly).
+audit:
+	cargo deny check advisories
+
+# ── Live suites against `supabase start` (supabase/config.toml, API :64321) ──
+# The suites read SUPABASE_URL / SUPABASE_ANON_KEY / SUPABASE_SERVICE_ROLE_KEY /
+# DATABASE_URL and fall back to the local defaults when unset.
+
+# Start the local stack, export its settings, run every live suite.
+live:
+	supabase start
+	eval "$$(supabase status -o env)"; \
+	export SUPABASE_URL="$$API_URL" DATABASE_URL="$$DB_URL"; \
+	if [ -n "$$ANON_KEY" ]; then export SUPABASE_ANON_KEY="$$ANON_KEY"; fi; \
+	if [ -n "$$SERVICE_ROLE_KEY" ]; then export SUPABASE_SERVICE_ROLE_KEY="$$SERVICE_ROLE_KEY"; fi; \
+	$(MAKE) live-test
+
+live-build:
+	cargo test --locked --no-run -p supabase-client-auth -p supabase-client-functions \
+		-p supabase-client-realtime -p supabase-client-storage --test integration
+	cargo test --locked --no-run -p supabase-client-query --test rest_integration
+	cargo test --locked --no-run -p supabase-client-sdk --features direct-sql --test integration
+
+# Assumes the stack is already running.
+live-test: live-auth live-functions live-realtime live-storage live-query live-sdk
+
+live-auth:
+	cargo test --locked -p supabase-client-auth --test integration -- --test-threads=1
+live-functions:
+	cargo test --locked -p supabase-client-functions --test integration -- --test-threads=1
+live-realtime:
+	cargo test --locked -p supabase-client-realtime --test integration -- --test-threads=1
+live-storage:
+	cargo test --locked -p supabase-client-storage --test integration -- --test-threads=1
+live-query:
+	cargo test --locked -p supabase-client-query --test rest_integration -- --test-threads=1
+live-sdk:
+	cargo test --locked -p supabase-client-sdk --features direct-sql --test integration -- --test-threads=1

@@ -21,6 +21,19 @@ impl<T> Modifiable for UpsertBuilder<T> {
     fn parts_mut(&mut self) -> &mut SqlParts {
         &mut self.parts
     }
+
+    // Unlike a SELECT, a mutation must not get the `limit(2)` that
+    // `single()` uses to detect extra rows: it would change which rows are
+    // written. Cardinality is enforced by the backend instead.
+    fn single(mut self) -> Self {
+        self.parts.single = true;
+        self
+    }
+
+    fn maybe_single(mut self) -> Self {
+        self.parts.maybe_single = true;
+        self
+    }
 }
 
 impl<T> UpsertBuilder<T> {
@@ -44,6 +57,17 @@ impl<T> UpsertBuilder<T> {
         self
     }
 
+    /// Whether a column missing from some rows of a bulk upsert is set to
+    /// NULL (`true`, the default) or to its column default (`false`).
+    ///
+    /// Over REST `false` sends `Prefer: missing=default` (with the
+    /// `columns=` list of all row keys), like postgrest-js `defaultToNull`.
+    /// With direct SQL the missing values are `DEFAULT` instead of `NULL`.
+    pub fn default_to_null(mut self, default_to_null: bool) -> Self {
+        self.parts.default_to_null = default_to_null;
+        self
+    }
+
     /// Override the schema for this query.
     ///
     /// Generates `"schema"."table"` instead of the default schema.
@@ -58,25 +82,11 @@ impl<T> UpsertBuilder<T> {
         self
     }
 
-    /// Add RETURNING with specific columns.
+    /// Return only these columns of the affected rows (RETURNING with
+    /// direct SQL). Over REST this is sent as `select=`, so PostgREST select
+    /// syntax such as embedded resources works.
     pub fn select_columns(mut self, columns: &str) -> Self {
-        if columns == "*" || columns.is_empty() {
-            self.parts.returning = Some("*".to_string());
-        } else {
-            let quoted = columns
-                .split(',')
-                .map(|c| {
-                    let c = c.trim();
-                    if c.contains('(') || c.contains('*') || c.contains('"') {
-                        c.to_string()
-                    } else {
-                        format!("\"{}\"", c)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            self.parts.returning = Some(quoted);
-        }
+        self.parts.returning = Some(crate::builder::returning_list(columns));
         self
     }
 }
@@ -148,7 +158,7 @@ mod tests {
         parts.set_clauses.push(("name".to_string(), idx2));
         UpsertBuilder {
             backend: QueryBackend::Rest {
-                http: reqwest::Client::new(),
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
                 base_url: Arc::from("http://localhost"),
                 api_key: Arc::from("test-key"),
                 access_token: None,
@@ -219,7 +229,7 @@ mod tests {
     #[test]
     fn test_select_columns_specific() {
         let builder = make_upsert_builder().select_columns("id, name");
-        assert_eq!(builder.parts.returning.as_deref(), Some("\"id\", \"name\""));
+        assert_eq!(builder.parts.returning.as_deref(), Some("id, name"));
     }
 
     #[test]
@@ -253,7 +263,7 @@ mod tests {
 
         let builder: UpsertBuilder<JsonValue> = UpsertBuilder {
             backend: QueryBackend::Rest {
-                http: reqwest::Client::new(),
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
                 base_url: Arc::from(mock_server.uri().as_str()),
                 api_key: Arc::from("test-key"),
                 access_token: None,
@@ -293,7 +303,7 @@ mod tests {
 
         let builder: UpsertBuilder<JsonValue> = UpsertBuilder {
             backend: QueryBackend::Rest {
-                http: reqwest::Client::new(),
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
                 base_url: Arc::from(mock_server.uri().as_str()),
                 api_key: Arc::from("test-key"),
                 access_token: None,
@@ -339,7 +349,7 @@ mod tests {
 
         let builder: UpsertBuilder<JsonValue> = UpsertBuilder {
             backend: QueryBackend::Rest {
-                http: reqwest::Client::new(),
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
                 base_url: Arc::from(mock_server.uri().as_str()),
                 api_key: Arc::from("test-key"),
                 access_token: None,

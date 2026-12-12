@@ -14,19 +14,17 @@ const DEFAULT_KEY: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
 const ANON_KEY: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6ImFub24iLCJleHAiOjE5ODM4MTI5OTZ9.CRXP1A7WOeoJeXxjNni43kdQwgnWNReilDMblYTn_I0";
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), supabase_client_sdk::Error> {
     let url = std::env::var("SUPABASE_URL").unwrap_or_else(|_| DEFAULT_URL.to_string());
     let service_key =
         std::env::var("SUPABASE_SERVICE_ROLE_KEY").unwrap_or_else(|_| DEFAULT_KEY.to_string());
     let anon_key = std::env::var("SUPABASE_ANON_KEY").unwrap_or_else(|_| ANON_KEY.to_string());
 
     // Service-role client (for admin operations, queries, storage)
-    let config = SupabaseConfig::new(&url, &service_key);
-    let client = SupabaseClient::new(config)?;
+    let client = SupabaseClient::builder(&url, &service_key).build()?;
 
     // Anon client (for user-facing auth)
-    let anon_config = SupabaseConfig::new(&url, &anon_key);
-    let anon_client = SupabaseClient::new(anon_config)?;
+    let anon_client = SupabaseClient::builder(&url, &anon_key).build()?;
 
     // ── 1. Query Builder ───────────────────────────────────────
     println!("═══ Query Builder ═══");
@@ -87,7 +85,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     println!("Session token: {}...", &session.access_token[..20]);
 
-    let claims = AuthClient::get_claims(&session.access_token)?;
+    let claims = auth.get_claims(Some(&session.access_token)).await?.claims;
     println!("JWT role: {}", claims["role"]);
 
     auth.sign_out_current().await?;

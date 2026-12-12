@@ -14,32 +14,31 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 # Minimum supported Rust version: uuid 1.29 (and so the default dependency
 # resolution) needs 1.89. CI checks the libraries with this toolchain.
 rust-version = "1.89"
 repository = "https://github.com/Brainwires/rust-supabase-client"
-homepage = "https://github.com/Brainwires/rust-supabase-client"
 authors = ["Brainwires"]
 
 [workspace.dependencies]
 # Internal crates
-supabase-client-core = { path = "crates/supabase-client-core", version = "0.3.0", default-features = false }
-supabase-client-query = { path = "crates/supabase-client-query", version = "0.3.0", default-features = false }
-supabase-client-derive = { path = "crates/supabase-client-derive", version = "0.3.0", default-features = false }
-supabase-client-auth = { path = "crates/supabase-client-auth", version = "0.3.0", default-features = false }
-supabase-client-realtime = { path = "crates/supabase-client-realtime", version = "0.3.0", default-features = false }
-supabase-client-storage = { path = "crates/supabase-client-storage", version = "0.3.0", default-features = false }
-supabase-client-functions = { path = "crates/supabase-client-functions", version = "0.3.0", default-features = false }
-supabase-client-graphql = { path = "crates/supabase-client-graphql", version = "0.3.0", default-features = false }
-supabase-client-sdk = { path = "crates/supabase-client-sdk", version = "0.3.0", default-features = false }
+supabase-client-core = { path = "crates/supabase-client-core", version = "0.4.0", default-features = false }
+supabase-client-query = { path = "crates/supabase-client-query", version = "0.4.0", default-features = false }
+supabase-client-derive = { path = "crates/supabase-client-derive", version = "0.4.0", default-features = false }
+supabase-client-auth = { path = "crates/supabase-client-auth", version = "0.4.0", default-features = false }
+supabase-client-realtime = { path = "crates/supabase-client-realtime", version = "0.4.0", default-features = false }
+supabase-client-storage = { path = "crates/supabase-client-storage", version = "0.4.0", default-features = false }
+supabase-client-functions = { path = "crates/supabase-client-functions", version = "0.4.0", default-features = false }
+supabase-client-graphql = { path = "crates/supabase-client-graphql", version = "0.4.0", default-features = false }
+supabase-client-sdk = { path = "crates/supabase-client-sdk", version = "0.4.0", default-features = false }
 
 # Database. No TLS feature here: supabase-client-core's `rustls` / `native-tls`
 # features pick sqlx's TLS backend (`tls-rustls-aws-lc-rs` / `tls-native-tls`)
 # so the whole tree uses one rustls crypto provider (aws-lc-rs).
-sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "json", "chrono", "uuid"] }
+sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "json", "time", "uuid"] }
 
 # Async
 tokio = { version = "1", features = ["sync"] }
@@ -55,7 +54,8 @@ thiserror = "2"
 tracing = "0.1"
 
 # Types
-chrono = { version = "0.4", features = ["serde", "wasmbind"] }
+# `wasm-bindgen` makes `OffsetDateTime::now_utc()` work on wasm32-unknown-unknown.
+time = { version = "0.3", features = ["serde", "formatting", "parsing", "macros", "wasm-bindgen"] }
 uuid = { version = "1", features = ["v4", "serde", "js"] }
 
 # HTTP client. Default features off so the TLS backend is chosen by each
@@ -65,6 +65,8 @@ uuid = { version = "1", features = ["v4", "serde", "js"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "form", "charset", "http2", "system-proxy"] }
 url = "2"
 percent-encoding = "2"
+# Header types (`http::Error`) for the request-builder wrapper in core.
+http = "1"
 
 # WebSocket (for realtime — native only, per-crate conditional). TLS is
 # selected by supabase-client-realtime's `rustls` / `native-tls` features.
@@ -94,3 +96,12 @@ proc-macro2 = "1"
 
 # Testing
 wiremock = "0.6"
+
+# Size-optimized profile for the wasm bindings:
+# `cargo build -p supabase-client-wasm --target wasm32-unknown-unknown --profile wasm-release`
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

@@ -62,6 +62,7 @@ mod unit {
                 },
                 presence: PresenceConfig {
                     key: "user-1".to_string(),
+                    enabled: true,
                 },
                 postgres_changes: vec![
                     PostgresChangesFilter::new("public", "messages")
@@ -78,6 +79,7 @@ mod unit {
         assert_eq!(json_val["config"]["broadcast"]["self"], true);
         assert_eq!(json_val["config"]["broadcast"]["ack"], false);
         assert_eq!(json_val["config"]["presence"]["key"], "user-1");
+        assert_eq!(json_val["config"]["presence"]["enabled"], true);
         assert_eq!(
             json_val["config"]["postgres_changes"]
                 .as_array()
@@ -118,17 +120,6 @@ mod unit {
             actual: ChannelState::Closed,
         };
         assert!(err.to_string().contains("expected"));
-    }
-
-    #[test]
-    fn error_converts_to_supabase_error() {
-        use supabase_client_core::SupabaseError;
-        let err = RealtimeError::ConnectionClosed;
-        let se: SupabaseError = err.into();
-        match se {
-            SupabaseError::Realtime(msg) => assert!(msg.contains("closed")),
-            _ => panic!("Expected Realtime variant"),
-        }
     }
 
     #[test]
@@ -338,7 +329,7 @@ mod integration {
 
         // Unsubscribe
         channel.unsubscribe().await.unwrap();
-        assert_eq!(channel.state().await, ChannelState::Leaving);
+        assert_eq!(channel.state().await, ChannelState::Closed);
 
         client.disconnect().await.unwrap();
     }
@@ -851,7 +842,7 @@ mod integration {
     }
 
     #[tokio::test]
-    async fn send_broadcast_after_unsubscribe_fails() {
+    async fn send_broadcast_after_unsubscribe_falls_back_to_http() {
         if !should_run() {
             return;
         }
@@ -865,11 +856,13 @@ mod integration {
             .await
             .unwrap();
 
-        // Unsubscribe puts channel in Leaving state
         channel.unsubscribe().await.unwrap();
+        assert_eq!(channel.state().await, ChannelState::Closed);
 
+        // A channel that is not joined sends over the REST broadcast endpoint
+        // instead of the socket (realtime-js parity).
         let result = channel.send_broadcast("test", json!({"hi": true})).await;
-        assert!(result.is_err());
+        assert!(result.is_ok(), "HTTP fallback failed: {result:?}");
 
         client.disconnect().await.unwrap();
     }
