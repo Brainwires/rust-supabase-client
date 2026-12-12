@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-12
+
 ### Fixed
 
 - auth: a `refresh_session(token)` whose token was not the stored one when it was sent, but became the stored session's (or grant's) refresh token while the request was out (a `set_session` / store of the same tokens, or a session adopted from another tab), left that session stored when GoTrue rejected the token for good, so the next read or auto-refresh tick sent the dead token once more before clearing. The rejection is now handled as the stored chain's: the session is cleared (the grant revoked) at once, under the commit guard in cross-tab mode, and a client-authentication rejection pauses the chain as a rejection of its own request does. Found by the 20k-case auth machine proptest (seed recorded; deterministic scenarios added).
