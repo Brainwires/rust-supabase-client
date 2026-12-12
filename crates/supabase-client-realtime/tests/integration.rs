@@ -329,7 +329,7 @@ mod integration {
 
         // Unsubscribe
         channel.unsubscribe().await.unwrap();
-        assert_eq!(channel.state().await, ChannelState::Leaving);
+        assert_eq!(channel.state().await, ChannelState::Closed);
 
         client.disconnect().await.unwrap();
     }
@@ -842,7 +842,7 @@ mod integration {
     }
 
     #[tokio::test]
-    async fn send_broadcast_after_unsubscribe_fails() {
+    async fn send_broadcast_after_unsubscribe_falls_back_to_http() {
         if !should_run() {
             return;
         }
@@ -856,11 +856,13 @@ mod integration {
             .await
             .unwrap();
 
-        // Unsubscribe puts channel in Leaving state
         channel.unsubscribe().await.unwrap();
+        assert_eq!(channel.state().await, ChannelState::Closed);
 
+        // A channel that is not joined sends over the REST broadcast endpoint
+        // instead of the socket (realtime-js parity).
         let result = channel.send_broadcast("test", json!({"hi": true})).await;
-        assert!(result.is_err());
+        assert!(result.is_ok(), "HTTP fallback failed: {result:?}");
 
         client.disconnect().await.unwrap();
     }

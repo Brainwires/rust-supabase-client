@@ -876,10 +876,13 @@ mod integration {
             factors.err()
         );
 
+        // `totp` / `phone` hold verified factors only (auth-js parity); the
+        // freshly enrolled, unverified factor shows up in `all`.
         let factors = factors.unwrap();
-        assert_eq!(factors.totp.len(), 1);
+        assert_eq!(factors.totp.len(), 0);
         assert_eq!(factors.phone.len(), 0);
         assert_eq!(factors.all.len(), 1);
+        assert_eq!(factors.all[0].status, "unverified");
 
         cleanup_user(&admin.admin(), &user.id).await;
     }
