@@ -307,6 +307,40 @@ jobs:
         if: ${{ !cancelled() }}
         run: make wasm-test-auth-machine
 
+  browser_tests:
+    name: Auth cross-tab in headless browsers
+    # runners-first: needs the GitHub image's preinstalled Chrome + chromedriver and Firefox + geckodriver (CHROMEWEBDRIVER / GECKOWEBDRIVER), which our self-hosted pool does not carry
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: browser-tests
+      # The runner must match the wasm-bindgen version in Cargo.lock.
+      - name: wasm-bindgen version (Cargo.lock)
+        id: wasm_bindgen
+        run: >-
+          echo "version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)"
+          >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: wasm-bindgen@${{ steps.wasm_bindgen.outputs.version }}
+      # crates/supabase-client-auth/tests/browser.rs: LocalStorageStore, two
+      # clients syncing over BroadcastChannel, the commit guard,
+      # visibilitychange and teardown (fetch is mocked in the page).
+      # The image exports the driver directories as CHROMEWEBDRIVER /
+      # GECKOWEBDRIVER (machine env, not the `env` context, hence the shell).
+      - name: Headless Chrome
+        run: CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver" make wasm-test-browser
+      - name: Headless Firefox
+        if: ${{ !cancelled() }}
+        run: GECKODRIVER="$GECKOWEBDRIVER/geckodriver" make wasm-test-browser
+
   live_integration:
     name: Live integration (supabase start)
     # runners-first: `supabase start` runs ~10 Docker containers on fixed ports with a fixed project_id, so two jobs sharing one self-hosted Docker host would collide

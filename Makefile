@@ -1,6 +1,6 @@
 .PHONY: test coverage coverage-html coverage-lcov coverage-summary clean-coverage \
        wasm wasm-web wasm-node clean-wasm wasm-test wasm-test-only wasm-test-machine \
-       wasm-test-auth-machine test-machine-proptest test-auth-machine-proptest \
+       wasm-test-auth-machine wasm-test-browser test-machine-proptest test-auth-machine-proptest \
        ci-offline fmt-check clippy clippy-wasm test-offline test-offline-integration docs \
        coverage-ci deny audit \
        live live-build live-test live-auth live-functions live-realtime live-storage \
@@ -92,6 +92,20 @@ wasm-test-auth-machine:
 	CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$(WASM_BINDGEN_TEST_RUNNER) \
 		cargo test --locked --target wasm32-unknown-unknown \
 		-p supabase-client-auth --all-features --lib
+
+# The auth crate's browser suite (crates/supabase-client-auth/tests/browser.rs):
+# LocalStorageStore, two clients syncing over BroadcastChannel, the commit
+# guard, visibilitychange and teardown, in a real headless browser (no
+# server: the tests mock `fetch`). Needs a WebDriver for the runner:
+# CHROMEDRIVER=/path/to/chromedriver (matching the installed Chrome) or
+# GECKODRIVER=/path/to/geckodriver, else a chromedriver / geckodriver on PATH;
+# plus the wasm-bindgen-test-runner as above. Plain `cargo test --test browser`
+# (not wasm-pack, which would build the native-only integration suites too).
+wasm-test-browser:
+	CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$(WASM_BINDGEN_TEST_RUNNER) \
+	WASM_BINDGEN_TEST_TIMEOUT=$${WASM_BINDGEN_TEST_TIMEOUT:-120} \
+		cargo test --locked --target wasm32-unknown-unknown \
+		-p supabase-client-auth --all-features --test browser
 
 # Clean WASM output
 clean-wasm:
