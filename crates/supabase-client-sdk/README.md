@@ -6,11 +6,11 @@ Rust client for Supabase with fluent API — REST by default, direct SQL opt-in.
 
 ```toml
 [dependencies]
-supabase-client-sdk = "0.5"
+supabase-client-sdk = "0.6"
 # Or with specific features:
-supabase-client-sdk = { version = "0.5", features = ["auth", "realtime"] }
+supabase-client-sdk = { version = "0.6", features = ["auth", "realtime"] }
 # Without rustls/aws-lc-rs, using the platform TLS library:
-# supabase-client-sdk = { version = "0.5", default-features = false, features = ["query", "derive", "native-tls"] }
+# supabase-client-sdk = { version = "0.6", default-features = false, features = ["query", "derive", "native-tls"] }
 ```
 
 Requires Rust 1.94+. The default `rustls` backend compiles AWS-LC, which needs

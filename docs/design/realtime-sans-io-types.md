@@ -73,6 +73,15 @@ pub(crate) enum Command {
   Since 0.5.2, with `RealtimeConfig::with_auto_connect(true)` a Subscribe while Disconnected/GaveUp
   registers the channel and starts a connection (`ConnectKind::Auto`, no user op); the join goes out
   on `connected`; a failed auto-connect completes the deferred subscribes with the real connect error.
+  Since 0.6.0 `auto_connect` is the default (`with_auto_connect(false)` restores the refusal above),
+  and a `Connect` while an auto-connect is in flight attaches to it (`ConnectKind::Auto { waiters }`)
+  instead of completing Ok at once: on `connected` the waiters complete Ok (after the joins went out,
+  like an `Initial` op); on `connect_failed` they complete first with copies of the error and the
+  original goes to the last deferred subscribe (or to the last waiter when no subscribe is left); on
+  `Disconnect` they complete with `ConnectionClosed`. Likewise a `Connect` while a caller's `Initial`
+  connect is in flight attaches to it (`ConnectKind::Initial { op, waiters }`): the waiters complete
+  after `op` with the same outcome (Ok, a copy of the connect error, or `ConnectionClosed`). A
+  `Connect` during a reconnect attempt or a Backoff stays the Ok no-op.
   Since 0.5.2 the synced token is seeded when a join with the managed token leaves every Joined channel
   holding it, so the first heartbeat sync no longer re-pushes an unchanged token.
 
@@ -118,7 +127,8 @@ pub(crate) enum DispatchEvent {
 
 ## 6. Semantics carried over exactly (from today's code; cite the test that pins each)
 Connection:
-- `Connect` while not Disconnected or GaveUp completes Ok as a no-op.
+- `Connect` while not Disconnected or GaveUp completes Ok as a no-op (since 0.6.0 except during an
+  initial connect, caller's or auto, which it waits for, see §3).
 - After `connected`, a heartbeat deadline is armed at `now + heartbeat_interval`. When it fires:
   - if the previous heartbeat is still unacked → `connection_lost(heartbeat timeout)` path;
   - otherwise → `Send(heartbeat)` and record its ref, then re-check the session token (sync it to
@@ -131,11 +141,11 @@ Connection:
     become Errored, with `ChannelError` status.
 - `Disconnect`:
   - `CloseSocket`;
-  - all non-Closed/Leaving channels → Closed, with `Closed` status; they **stay registered**, and the
+  - all non-Closed channels → Closed, with `Closed` status; they **stay registered**, and the
     next `Connect` rejoins them;
   - pending ops fail with `ConnectionClosed`;
   - cancel all deadlines.
-- On (re)connect, rejoin every registered channel that is not Leaving and whose last join belonged to an
+- On (re)connect, rejoin every registered channel whose last join belonged to an
   older connection. That replaces `conn_gen`/`join_gen`: the machine keeps a connection counter
   internally.
 
@@ -157,7 +167,7 @@ Channel:
   - Errored, `Status(TimedOut)`;
   - schedule a rejoin deadline at `delay_for(attempt++)`;
   - first subscribe: `Complete(Ok(Subscribed))`, and the channel stays registered (0.4.1 behaviour).
-- `phx_error` (current join_ref, not Leaving/Closed) → Errored, `Status(ChannelError)`, schedule rejoin.
+- `phx_error` (current join_ref, not Closed) → Errored, `Status(ChannelError)`, schedule rejoin.
 - `phx_close` (current join_ref) → Closed, unregister, `Status(Closed)`.
 - `Unsubscribe` from any state:
   - cancel rejoin;
@@ -197,7 +207,7 @@ Broadcast send:
   `handle_connection_lost(SendTimeout)`.
 
 ## 8. Invariants (checked by `Machine::check_invariants()` in debug and tests; proptest calls it after every step)
-1. At most one join in flight per channel. No join in flight for a channel that is Leaving, Closed or
+1. At most one join in flight per channel. No join in flight for a channel that is Closed or
    unregistered.
 2. Every `Send(phx_join | access_token)` carries the token the precedence rule yields at that moment.
 3. No `Send` while the connection is not Open.
@@ -211,7 +221,7 @@ Broadcast send:
 
 ## 8b. Decisions recorded during phase 2
 - `ChannelState::Leaving` is never entered: a leave is one synchronous machine step (straight to
-  Closed). The public enum keeps the variant.
+  Closed). The public enum kept the variant (deprecated in 0.5.2) until 0.6.0 removed it.
 - `SnapshotDelta` has `ChannelRegistered { channel, topic }`, `Channel { channel, state }`,
   `ChannelUnregistered { channel }` and `Connected(bool)`.
 - `phx_error` during an in-flight first join behaves like a join timeout (withdraw, ChannelError,

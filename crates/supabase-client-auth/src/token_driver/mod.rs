@@ -33,6 +33,10 @@
 //! the token slot) is the [`TokenIo`] implementation of the client, so the
 //! same driver serves sessions and grants.
 
+/// `setTimeout` with `unref` (Node / Deno): the driver's sleep on wasm32.
+#[cfg(target_arch = "wasm32")]
+mod unref_sleep;
+
 use std::collections::{HashMap, VecDeque};
 use std::future::{pending, poll_fn, Future};
 use std::pin::Pin;
@@ -72,10 +76,24 @@ pub(crate) fn now() -> Now {
     Duration::new(secs, sub)
 }
 
-/// The longest one sleep of the task lasts: `gloo-timers` takes `u32`
+/// The longest one sleep of the task lasts: JS timers take 32-bit
 /// milliseconds, and a spurious wake-up is harmless (the machine fires
 /// nothing that is not due).
 const MAX_SLEEP: Duration = Duration::from_secs(3600);
+
+/// The task's sleep: tokio on native; on wasm32 a `setTimeout` that is
+/// unref'd in Node / Deno so the auto-refresh timer never keeps a process
+/// alive by itself (auth-js parity, see `unref_sleep`).
+#[cfg(not(target_arch = "wasm32"))]
+async fn sleep(duration: Duration) {
+    platform::sleep(duration).await;
+}
+
+/// See the native `sleep`.
+#[cfg(target_arch = "wasm32")]
+async fn sleep(duration: Duration) {
+    unref_sleep::sleep(duration).await;
+}
 
 // ── The I/O a token holder provides ───────────────────────────────────────────
 
@@ -294,6 +312,22 @@ pub(crate) fn step_detached<Io: TokenIo>(io: &Arc<Io>, make: impl FnOnce(OpId) -
     TokenDriver::step(io, make, false);
 }
 
+/// Feed an input that is not a command (`external_change`, `visibility`:
+/// what the cross-tab component reports) stamped with the wall clock, queue
+/// its outputs and wake the task. Like a detached step, the state changes
+/// before this returns.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn input<Io: TokenIo>(io: &Arc<Io>, feed: impl FnOnce(&mut TokenMachine, Now)) {
+    let driver = io.driver();
+    {
+        let mut core = driver.lock();
+        feed(&mut core.machine, now());
+        core.drain();
+        core.ensure_task(io);
+    }
+    let _ = driver.wake.send(());
+}
+
 /// The error of an operation whose driver task is gone.
 fn driver_stopped() -> AuthError {
     AuthError::InvalidConfig("the auth client's session driver has stopped".to_string())
@@ -384,7 +418,7 @@ impl<Io: TokenIo> Runner<Io> {
             .map(|at| at.saturating_sub(now()).min(MAX_SLEEP));
         let sleep = async {
             match wait {
-                Some(d) => platform::sleep(d).await,
+                Some(d) => sleep(d).await,
                 None => pending().await,
             }
         };

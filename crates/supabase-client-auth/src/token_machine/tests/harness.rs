@@ -216,6 +216,11 @@ impl Harness {
         Self::new(&MachineConfig::user_session())
     }
 
+    /// A session machine in cross-tab mode (the commit guard is on).
+    pub fn cross_tab_sessions() -> Self {
+        Self::new(&MachineConfig::user_session().cross_tab(true))
+    }
+
     /// A grant machine with a 60 s margin.
     pub fn grants() -> Self {
         Self::new(&MachineConfig::oauth_grant(secs(60)))
@@ -243,10 +248,13 @@ impl Harness {
             );
         }
         assert_eq!(
-            self.m.init().is_loading(),
+            self.m.load_outstanding(),
             self.load_pending,
-            "a LoadStored is out iff the machine is Loading"
+            "a LoadStored is out iff the machine says so"
         );
+        if self.m.init().is_loading() {
+            assert!(self.load_pending, "Loading with no LoadStored out");
+        }
     }
 
     /// Drain the machine into the log, executing each output; returns how
@@ -373,6 +381,9 @@ impl Harness {
                             c.event
                         ),
                     },
+                    // Mirrors state another client wrote: nothing is
+                    // persisted for it here, by design.
+                    Change::Adopted(_) => {}
                     Change::GrantRefreshed(_) => assert!(
                         persisted_some || self.persisted_ok_input,
                         "invariant 5: GrantRefreshed without a Persist (or a persisted(Ok) input)"
@@ -532,6 +543,31 @@ impl Harness {
     /// `Initialize`.
     pub fn initialize(&mut self) -> OpId {
         self.command(|op| Command::Initialize { op })
+    }
+
+    /// `Reload`.
+    pub fn reload(&mut self) -> OpId {
+        self.command(|op| Command::Reload { op })
+    }
+
+    /// Another tab reported `event` with `session`
+    /// (`TokenMachine::external_change`).
+    pub fn external(&mut self, event: AuthChangeEvent, session: Option<TokenSet>) {
+        if let Some(set) = &session {
+            self.terminal.remove(&set.refresh_token);
+        }
+        self.step(|m, now| m.external_change(now, event, session));
+    }
+
+    /// The tab became visible or hidden (`TokenMachine::visibility`).
+    pub fn visibility(&mut self, visible: bool) {
+        self.step(|m, now| m.visibility(now, visible));
+    }
+
+    /// Another tab wrote `set` to storage (or cleared it) behind this
+    /// machine's back.
+    pub fn storage_written_elsewhere(&mut self, set: Option<&TokenSet>) {
+        self.storage = set.map(|set| set.stored_json().unwrap());
     }
 
     /// `StartAutoRefresh`.
@@ -799,6 +835,25 @@ impl Harness {
         session
     }
 
+    /// The next output is `Emit(Adopted(event))`; returns its session.
+    pub fn expect_adopted(&mut self, event: AuthChangeEvent) -> Option<Session> {
+        let what = format!("Emit(Adopted({event}))");
+        match self.pop(&what) {
+            Output::Emit(Change::Adopted(change)) if change.event == event => change.session,
+            other => self.unexpected(&what, &other),
+        }
+    }
+
+    /// The next output is `Emit(Adopted(event))` with a session whose
+    /// access token is `access`.
+    pub fn expect_adopted_with(&mut self, event: AuthChangeEvent, access: &str) -> Session {
+        let session = self
+            .expect_adopted(event.clone())
+            .unwrap_or_else(|| panic!("Adopted({event}) without a session"));
+        assert_eq!(session.access_token, access, "Adopted({event})");
+        session
+    }
+
     /// The next output is `Emit(GrantRefreshed)`; returns the set.
     pub fn expect_grant_refreshed(&mut self, access: &str) -> TokenSet {
         match self.pop("Emit(GrantRefreshed)") {
@@ -985,6 +1040,11 @@ pub(super) fn canon_change(change: &Change) -> String {
     match change {
         Change::Session(c) => format!(
             "{}({:?})",
+            c.event,
+            c.session.as_ref().map(|s| s.access_token.as_str())
+        ),
+        Change::Adopted(c) => format!(
+            "Adopted({}({:?}))",
             c.event,
             c.session.as_ref().map(|s| s.access_token.as_str())
         ),

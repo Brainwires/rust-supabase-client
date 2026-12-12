@@ -38,7 +38,10 @@
 //! - after a deadline fired, none is due any more.
 //!
 //! The configuration is random too, `auto_connect` included (a `Subscribe`
-//! while Disconnected or GaveUp then opens the socket itself).
+//! while Disconnected or GaveUp then opens the socket itself, and a
+//! `Connect` while that open, or a caller's initial `Connect`, is in
+//! flight waits for it: it stays pending until the open ends, then
+//! completes exactly once, Ok iff the socket opened).
 //!
 //! At the end a final `Disconnect` flushes what is still pending, then every
 //! operation completed exactly once and nothing is live. Last, the recorded
@@ -560,6 +563,11 @@ struct Oracle {
     trace: Vec<(Now, Rec)>,
     /// Every operation issued.
     issued: BTreeSet<OpId>,
+    /// `Connect`s issued while an initial connect (a caller's or an
+    /// auto-connect) was in flight, not yet resolved: they must stay
+    /// pending until that connect ends, then complete once with its
+    /// outcome (0.6.0).
+    connect_waiters: Vec<OpId>,
 }
 
 impl Oracle {
@@ -694,6 +702,17 @@ fn edge(from: ChannelState, to: ChannelState) -> bool {
             | (Joining, Joined | Errored | Closed)
             | (Joined, Errored | Closed | Joining)
             | (Errored, Joining | Closed)
+    )
+}
+
+/// An initial connect (a caller's `Connect` or an auto-connect) is in
+/// flight: a `Connect` now waits for its outcome (0.6.0).
+fn initial_connect_in_flight(conn: &ConnState) -> bool {
+    matches!(
+        conn,
+        ConnState::Connecting {
+            kind: ConnectKind::Initial { .. } | ConnectKind::Auto { .. }
+        }
     )
 }
 
@@ -905,6 +924,33 @@ impl Run {
         for (op, results) in &h.completions {
             prop_assert!(results.len() <= 1, "{:?} completed {:?}", op, results);
         }
+        // Connects attached to an initial connect: pending while it is in
+        // flight, then completed exactly once with its outcome (Ok iff the
+        // socket opened).
+        if initial_connect_in_flight(h.machine.conn()) {
+            for op in &o.connect_waiters {
+                prop_assert_eq!(
+                    h.completions_of(*op),
+                    0,
+                    "{:?} completed while its initial connect is in flight",
+                    op
+                );
+            }
+        } else {
+            let open = h.machine.is_open();
+            for op in o.connect_waiters.drain(..) {
+                let results = &h.completions[&op];
+                prop_assert_eq!(results.len(), 1, "{:?} completed {:?}", op, results);
+                prop_assert_eq!(
+                    results[0].starts_with("Ok("),
+                    open,
+                    "{:?} completed {} but the connection is {:?}",
+                    op,
+                    results[0],
+                    h.machine.conn()
+                );
+            }
+        }
         // Invariant 1, per input.
         for (topic, n) in &joins_per_topic {
             prop_assert_eq!(*n, 1, "{} joins on {} in one input", n, topic);
@@ -1039,7 +1085,16 @@ impl Run {
                 }
             }
             Step::Connect => {
-                self.command(|op| Command::Connect { op })?;
+                let attaches = initial_connect_in_flight(self.h.machine.conn());
+                let (op, _) = self.command(|op| Command::Connect { op })?;
+                if attaches {
+                    prop_assert_eq!(
+                        self.h.completions_of(op),
+                        0,
+                        "connect during an initial connect completed at once"
+                    );
+                    self.o.connect_waiters.push(op);
+                }
             }
             Step::Disconnect => {
                 self.command(|op| Command::Disconnect { op })?;

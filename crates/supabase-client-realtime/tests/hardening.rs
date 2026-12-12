@@ -2531,13 +2531,11 @@ async fn http_send_on_public_channel() {
 
 /// Display / Debug of the public types and errors (user-facing strings).
 #[test]
-#[allow(deprecated)] // `ChannelState::Leaving`
 fn display_and_debug_strings() {
     let states = [
         (ChannelState::Closed, "closed"),
         (ChannelState::Joining, "joining"),
         (ChannelState::Joined, "joined"),
-        (ChannelState::Leaving, "leaving"),
         (ChannelState::Errored, "errored"),
     ];
     for (s, want) in states {
@@ -2621,22 +2619,23 @@ fn display_and_debug_strings() {
     }
 }
 
-// ── Auto-connect (0.5.2) ──────────────────────────────────────────────────────
+// ── Auto-connect (0.5.2; the default since 0.6.0) ─────────────────────────────
 
-/// `with_auto_connect(true)`: `subscribe()` on a client that was never
-/// connected opens the socket itself and joins once it is open, like
-/// realtime-js `channel.subscribe()`. Without it (the default) the same call
-/// fails with `ConnectionClosed` and registers nothing.
+/// Auto-connect (the default since 0.6.0): `subscribe()` on a client that
+/// was never connected opens the socket itself and joins once it is open,
+/// like realtime-js `channel.subscribe()`. With `with_auto_connect(false)`
+/// the same call fails with `ConnectionClosed` and registers nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn auto_connect_subscribe_connects_and_joins() {
-    let (_l, client) = setup().await;
+    let (_l, client) = setup_cfg(|cfg| cfg.auto_connect = false).await;
     let Err(err) = client.channel("room").subscribe(|_, _| {}).await else {
         panic!("subscribed while not connected");
     };
     assert!(matches!(err, RealtimeError::ConnectionClosed), "{err:?}");
     assert!(client.channels().is_empty());
 
-    let (l, client) = setup_cfg(|cfg| cfg.auto_connect = true).await;
+    // The default config: no flag set.
+    let (l, client) = setup().await;
     assert!(!client.is_connected());
     let (statuses, cb) = recorder();
     let sub = tokio::spawn(client.channel("room").subscribe(cb));
@@ -2656,9 +2655,9 @@ async fn auto_connect_subscribe_connects_and_joins() {
     client.disconnect().await.unwrap();
 }
 
-/// `with_auto_connect(true)` and a server that is not there: the subscribe
-/// fails with the connect error (not `ConnectionClosed`) and the channel is
-/// not registered.
+/// Auto-connect and a server that is not there: the subscribe fails with
+/// the connect error (not `ConnectionClosed`) and the channel is not
+/// registered.
 #[tokio::test(flavor = "multi_thread")]
 async fn auto_connect_failure_returns_the_connect_error() {
     let port = {
@@ -2677,4 +2676,111 @@ async fn auto_connect_failure_returns_the_connect_error() {
     assert!(matches!(err, RealtimeError::WebSocket(_)), "{err:?}");
     assert!(client.channels().is_empty());
     assert!(!client.is_connected());
+}
+
+/// 0.6.0: `connect()` while an auto-connect is in flight waits for that
+/// connection and returns its outcome: `Ok` once the socket is open (and
+/// the deferred join went out before it returned).
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_during_auto_connect_waits_for_it() {
+    let (l, client) = setup().await;
+    let sub = tokio::spawn(client.channel("room").subscribe(|_, _| {}));
+    // Hold the upgrade until `connect()` was issued: accept the TCP
+    // connection first, so the auto-connect is in flight.
+    let (tcp, _) = l.accept().await.unwrap();
+    let connect = tokio::spawn({
+        let client = client.clone();
+        async move { client.connect().await }
+    });
+    // Give the connect time to reach the driver; it must not return yet.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !connect.is_finished(),
+        "connect returned before the socket opened"
+    );
+    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+    tokio::time::timeout(WAIT, connect)
+        .await
+        .expect("connect returns once the socket is open")
+        .unwrap()
+        .unwrap();
+    assert!(client.is_connected());
+    let join = next_event(&mut ws, "phx_join").await;
+    assert_eq!(join["topic"], "realtime:room");
+    reply(&mut ws, &join, json!({})).await;
+    sub.await.unwrap().unwrap();
+    client.disconnect().await.unwrap();
+}
+
+/// 0.6.0: `connect()` while an auto-connect is in flight returns that
+/// connection's error when it fails, as the waiting subscribe does.
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_during_failing_auto_connect_returns_its_error() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = config_for(l.local_addr().unwrap().port());
+    cfg.connect_timeout = Duration::from_millis(300);
+    let client = RealtimeClient::with_config(cfg).unwrap();
+    let sub = tokio::spawn(client.channel("room").subscribe(|_, _| {}));
+    // Accept the TCP connection and never answer the upgrade: the
+    // auto-connect times out.
+    let (_tcp, _) = l.accept().await.unwrap();
+    let connect = tokio::time::timeout(WAIT, client.connect())
+        .await
+        .expect("connect returns within the wait bound");
+    assert!(
+        matches!(connect, Err(RealtimeError::WebSocket(_))),
+        "{connect:?}"
+    );
+    let Err(sub) = sub.await.unwrap() else {
+        panic!("subscribed although the connect failed");
+    };
+    assert!(matches!(sub, RealtimeError::WebSocket(_)), "{sub:?}");
+    assert!(client.channels().is_empty());
+    assert!(!client.is_connected());
+}
+
+/// 0.6.0: two concurrent `connect()` calls share one connection attempt;
+/// when the server fails the handshake both return the connect error (the
+/// second one no longer returns `Ok(())` at once).
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_connects_both_get_the_handshake_failure() {
+    let (l, client) = setup().await;
+    let first = tokio::spawn({
+        let client = client.clone();
+        async move { client.connect().await }
+    });
+    // The first connect's attempt is in flight once the TCP connection
+    // arrives; the second connect joins it.
+    let (mut tcp, _) = l.accept().await.unwrap();
+    let second = tokio::spawn({
+        let client = client.clone();
+        async move { client.connect().await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!second.is_finished(), "second connect returned at once");
+    // Fail the WebSocket upgrade with a plain HTTP error.
+    let mut buf = [0u8; 4096];
+    let _ = tcp.read(&mut buf).await;
+    tcp.write_all(b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n")
+        .await
+        .unwrap();
+    drop(tcp);
+    for (name, task) in [("first", first), ("second", second)] {
+        let result = tokio::time::timeout(WAIT, task)
+            .await
+            .unwrap_or_else(|_| panic!("{name} connect returns within the wait bound"))
+            .unwrap();
+        assert!(
+            matches!(result, Err(RealtimeError::WebSocket(_))),
+            "{name}: {result:?}"
+        );
+    }
+    assert!(!client.is_connected());
+    // Exactly one attempt: nothing else connects.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), l.accept())
+            .await
+            .is_err(),
+        "a second connection attempt was made"
+    );
 }

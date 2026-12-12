@@ -44,8 +44,8 @@ pub(crate) struct ChannelSm {
     pub(crate) bindings: Vec<BindingSpec>,
     /// Join (and ack) timeout.
     pub(crate) timeout: Duration,
-    /// Lifecycle state. `Leaving` is never used: a leave is one synchronous
-    /// step, so a channel goes straight to `Closed`.
+    /// Lifecycle state. A leave is one synchronous step, so an
+    /// unsubscribed channel goes straight to `Closed`.
     pub(crate) state: ChannelState,
     /// The token stored for this channel (the old `join_payload.access_token`):
     /// the token it was built with, replaced by every join, `SetAuth`, the
@@ -100,8 +100,7 @@ impl ChannelSm {
 }
 
 /// Whether `from → to` is an edge of the documented channel state graph
-/// (invariant 7). `Leaving` (deprecated) has no edges: the machine never
-/// enters it.
+/// (invariant 7).
 fn transition_allowed(from: ChannelState, to: ChannelState) -> bool {
     use ChannelState::{Closed, Errored, Joined, Joining};
     matches!(
@@ -241,11 +240,6 @@ impl Machine {
                 if let Some(sub) = subscribe_op {
                     self.complete(sub, Err(RealtimeError::ChannelNotFound(topic)));
                 }
-            }
-            #[allow(deprecated)]
-            ChannelState::Leaving => {
-                // Never entered by the machine; treated like Closed.
-                self.unregister(id);
             }
         }
         self.complete(op, Ok(OpOk::Unit));
@@ -639,7 +633,6 @@ impl Machine {
     /// next backoff, as the old client did. An in-flight join is withdrawn;
     /// a first subscribe then completes Ok like a timed-out one would (the
     /// channel stays and retries).
-    #[allow(deprecated)] // `ChannelState::Leaving`
     pub(super) fn on_phx_error(&mut self, now: Now, msg: &PhoenixMessage) {
         let Some(&id) = self.topics.get(&msg.topic) else {
             return;
@@ -649,7 +642,7 @@ impl Machine {
             debug!(topic = %msg.topic, join_ref = ?msg.join_ref, "phx_error for an older join; ignored");
             return;
         }
-        if matches!(sm.state, ChannelState::Leaving | ChannelState::Closed) {
+        if sm.state == ChannelState::Closed {
             return;
         }
         let reason = msg
@@ -683,13 +676,12 @@ impl Machine {
     /// After a (re)connect: rejoin every registered channel whose last join
     /// belongs to an older connection (joined, errored, closed by
     /// `Disconnect`, or subscribed while connecting), in subscription order.
-    #[allow(deprecated)] // `ChannelState::Leaving`
     pub(super) fn rejoin_channels_on_connected(&mut self, now: Now) {
         let conn_gen = self.conn_gen;
         let due: Vec<ChannelId> = self
             .channels
             .values()
-            .filter(|sm| sm.state != ChannelState::Leaving && sm.join_gen != conn_gen)
+            .filter(|sm| sm.join_gen != conn_gen)
             .map(|sm| sm.id)
             .collect();
         for id in due {
@@ -703,16 +695,12 @@ impl Machine {
     /// stays registered for the next `Connect`. A first subscribe still
     /// waiting (in flight or deferred) completes with `ConnectionClosed`
     /// and is unregistered, as its lost reply made it in the old client.
-    #[allow(deprecated)] // `ChannelState::Leaving`
     pub(super) fn close_channels_on_disconnect(&mut self) {
         let ids: Vec<ChannelId> = self.channels.keys().copied().collect();
         for id in ids {
             self.cancel_rejoin(id);
             self.withdraw_join(id);
-            if !matches!(
-                self.channels[&id].state,
-                ChannelState::Closed | ChannelState::Leaving
-            ) {
+            if self.channels[&id].state != ChannelState::Closed {
                 self.set_state(id, ChannelState::Closed);
                 self.status(id, SubscriptionStatus::Closed, None);
             }
@@ -957,7 +945,6 @@ impl Machine {
     /// pending, rejoin deadlines belong to registered Errored channels,
     /// a first subscribe is only pending before its first outcome, and no
     /// transition left the documented graph.
-    #[allow(deprecated)] // `ChannelState::Leaving`
     pub(super) fn check_channel_invariants(&self) -> Result<(), String> {
         if let Some(violation) = &self.bad_transition {
             return Err(format!("channel transition outside the graph: {violation}"));
@@ -1009,12 +996,6 @@ impl Machine {
                         joining.get(&sm.id)
                     ));
                 }
-            }
-            if sm.state == ChannelState::Leaving {
-                return Err(format!(
-                    "{:?} is Leaving, a state the machine never enters",
-                    sm.id
-                ));
             }
             if sm.state != ChannelState::Closed && sm.join_ref.is_none() {
                 return Err(format!("{:?} is {:?} without a join_ref", sm.id, sm.state));

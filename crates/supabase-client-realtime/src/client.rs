@@ -285,8 +285,17 @@ impl RealtimeClient {
     /// drops. Channels that are still
     /// registered (for example after `disconnect()`) are rejoined.
     ///
-    /// Calling `connect()` while already connected (or while the client is
-    /// reconnecting on its own) is a no-op.
+    /// Calling `connect()` is optional by default: `subscribe()` opens the
+    /// connection itself (see
+    /// [`RealtimeConfig::with_auto_connect`](crate::types::RealtimeConfig::with_auto_connect)).
+    ///
+    /// Calling `connect()` while another `connect()`, or a connection
+    /// opened by `subscribe()`, is in progress waits for that connection
+    /// and returns its outcome (since 0.6.0): `Ok(())` once it is open, the
+    /// connect error if it fails, or [`RealtimeError::ConnectionClosed`] if
+    /// `disconnect()` abandons it. Calling it while already connected, or
+    /// while the client is reconnecting on its own (between attempts or
+    /// during one), is a no-op that returns `Ok(())` at once.
     pub async fn connect(&self) -> Result<(), RealtimeError> {
         let op = self.inner.next_op();
         self.inner

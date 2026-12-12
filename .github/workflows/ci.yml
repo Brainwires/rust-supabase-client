@@ -303,7 +303,7 @@ jobs:
           tool: wasm-bindgen@${{ steps.wasm_bindgen.outputs.version }}
       - name: Realtime machine scenarios on wasm32
         run: make wasm-test-machine
-      - name: Auth token machine scenarios on wasm32
+      - name: Auth token machine and cross-tab scenarios on wasm32
         if: ${{ !cancelled() }}
         run: make wasm-test-auth-machine
 

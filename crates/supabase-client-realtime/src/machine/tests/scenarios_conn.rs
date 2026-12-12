@@ -68,7 +68,10 @@ fn connect_opens_socket_and_completes_on_connected() {
     assert_eq!(
         h.machine.conn(),
         &ConnState::Connecting {
-            kind: ConnectKind::Initial { op }
+            kind: ConnectKind::Initial {
+                op,
+                waiters: Vec::new()
+            }
         }
     );
     assert_eq!(
@@ -119,20 +122,22 @@ fn connect_failed_completes_with_the_error_and_does_not_retry() {
 }
 
 #[test]
-fn double_connect_is_a_no_op_in_every_non_idle_state() {
+fn double_connect_waits_for_an_initial_connect_and_is_a_no_op_otherwise() {
     let mut h = Harness::with_defaults();
 
-    // While Connecting: completes Ok at once, no second OpenSocket; the
-    // first Connect completes when the socket opens.
+    // While a caller's Connect is in flight (0.6.0): no second
+    // OpenSocket; the second Connect waits and completes after the first
+    // when the socket opens.
     let first = h.connect();
     h.expect_open_socket();
     let second = h.connect();
-    h.expect_complete_ok(second);
     h.expect_nothing();
     assert_eq!(h.completions_of(first), 0);
+    assert_eq!(h.completions_of(second), 0);
     h.connected();
     h.expect_snapshot_connected(true);
     h.expect_complete_ok(first);
+    h.expect_complete_ok(second);
     h.expect_nothing();
 
     // While Open.
@@ -165,6 +170,49 @@ fn double_connect_is_a_no_op_in_every_non_idle_state() {
 }
 
 // ── Heartbeat ─────────────────────────────────────────────────────────────────
+
+/// New (0.6.0): `Connect`s that waited for a caller's initial connect get
+/// its outcome too, each exactly once and after the caller's op: a copy of
+/// the connect error when it fails, `ConnectionClosed` when a `Disconnect`
+/// abandons it.
+#[test]
+fn connects_waiting_for_an_initial_connect_share_its_failure() {
+    let mut h = Harness::with_defaults();
+    let first = h.connect();
+    h.expect_open_socket();
+    let second = h.connect();
+    let third = h.connect();
+    h.expect_nothing();
+    h.connect_failed(RealtimeError::Internal("connection refused".to_string()));
+    for op in [first, second, third] {
+        match h.expect_complete_err(op) {
+            RealtimeError::Internal(msg) => assert_eq!(msg, "connection refused"),
+            other => panic!("expected the connect error for {op:?}, got {other:?}"),
+        }
+    }
+    h.expect_nothing();
+    assert_eq!(h.machine.conn(), &ConnState::Disconnected);
+    assert_eq!(h.machine.poll_timeout(), None, "no retry");
+    h.assert_all_ops_completed_once();
+
+    // Disconnect abandons the initial connect: every waiter fails with
+    // ConnectionClosed, then the Disconnect completes.
+    let first = h.connect();
+    h.expect_open_socket();
+    let second = h.connect();
+    h.expect_nothing();
+    let off = h.disconnect();
+    h.expect_close_socket();
+    for op in [first, second] {
+        assert!(matches!(
+            h.expect_complete_err(op),
+            RealtimeError::ConnectionClosed
+        ));
+    }
+    h.expect_complete_ok(off);
+    h.expect_nothing();
+    h.assert_all_ops_completed_once();
+}
 
 #[test]
 fn heartbeat_cadence_is_exact_and_refs_are_monotonic() {

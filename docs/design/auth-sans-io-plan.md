@@ -121,8 +121,31 @@ grant.revoke().await?;                     // optional: POST /oauth/revoke if Go
 | 5 | Full train, PR, CI incl. live, release 0.5.3 | verifier + me |
 
 ## Follow-ups (decide after parity lands)
-- Replace the polling auto-refresh (a `check_interval` tick) with a single deadline at `expires_at − margin`
-  (exact, fewer wakeups). This changes timing behaviour, so it goes in a minor release with a config note.
-- Cross-tab/cross-process session sync (supabase-js uses BroadcastChannel / storage events on web).
-- 0.6.0: remove the deprecated `AuthClient::oauth_revoke_token` (GoTrue has no `/oauth/revoke`; deprecated in 0.5.3).
+- **Decided 2026-12-12: no.** auth-js also polls (a 30 s tick; browsers throttle long timers), our machine already handles clock jumps, and a single deadline would trade supabase-js parity for little gain. ~~Replace the polling auto-refresh (a `check_interval` tick) with a single deadline at `expires_at − margin`
+  (exact, fewer wakeups).~~
+- **Done in 0.6.0: cross-tab / cross-process session sync** (`src/token_machine/sync.rs`, `src/cross_tab.rs`,
+  `LocalStorageStore`). Researched against auth-js HEAD 2026-12-11: since v2.107.0 auth-js is **lockless**
+  (`migrations/lockless-coordination.md`): in-tab single-flight, cross-tab races left to GoTrue's
+  parent-of-active rule, a *commit guard* in `_callRefreshToken` (snapshot storage before the request,
+  re-read after; a cleared or replaced slot discards the rotated tokens), a `BroadcastChannel` named
+  `storageKey` posting `{event, session}` for every event but `INITIAL_SESSION` (receivers notify with
+  `broadcast = false`), and `visibilitychange` (hidden stops the ticker; visible starts it and re-reads
+  storage, `_recoverAndRefresh`). **No `storage` event listener and no Web Locks: we match that, and
+  implement no Web Locks either.** The machine gained `external_change` (adopt another tab's state, no
+  persist, `Change::Adopted` is never re-posted), `Command::Reload` / `AuthClient::reload_session()`
+  (re-read storage after the lazy load), `visibility`, and `MachineConfig::cross_tab` (the commit guard as
+  `Stage::Verifying`: a refresh result or a terminal rejection of the stored chain waits for a fresh storage
+  read; a changed slot discards the result and adopts storage, so a terminal error never clears a chain
+  another tab replaced — the 0.5.x hazard where a stale tab's `refresh_token_already_used` persisted `None`
+  over the other tab's session). Cross-tab mode follows `SessionStore::is_shared()` (on for
+  `LocalStorageStore` and `FileStore`: several processes on one session file have the same stale-writer
+  hazard; native has no broadcast, so the guard and `reload_session()` are the sync there) unless
+  `AuthClientOptions::cross_tab` says otherwise; `MemoryStore` behaviour is unchanged. A client created in a
+  hidden tab starts with auto-refresh paused (`MachineConfig::hidden`, sampled at construction).
+  Deliberate differences from auth-js: adopted events are never re-posted (auth-js posts the `SIGNED_IN` of
+  a visibility recovery; the other tabs already hold that session), a cleared slot found on reload is
+  reported locally as `SignedOut` (auth-js, having no memory, reports nothing), and events emitted during
+  the lazy load are posted at once (auth-js queues them only to avoid its own `initializePromise`
+  deadlock, which our driver does not have).
+- ~~0.6.0: remove the deprecated `AuthClient::oauth_revoke_token`~~: done in 0.6.0.
 - `ManagedOAuthGrant` does not wrap a revoke: GoTrue has no RFC 7009 endpoint. Revoking is the user's `oauth_revoke_grant`, after which the grant reports `Revoked` on its next refresh.

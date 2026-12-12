@@ -27,7 +27,30 @@
 //!   recorded; 16 entries, deduplicated) never sees one of its tokens in a
 //!   `Refresh`;
 //! - once a grant is revoked no refresh of a stored chain is sent until new
-//!   tokens are stored.
+//!   tokens are stored;
+//! - a grant never emits `Persist(Some)` for a stored-chain refresh result
+//!   whose token is no longer the stored one when the result arrives
+//!   (cleared or replaced under the request): storage never resurrects a
+//!   signed-out grant.
+//!
+//! Cross-tab sync (0.6.0, `sync.rs`) is in the mix: session machines run in
+//! cross-tab mode at random; another tab's events arrive
+//! (`external_change` with a fresh, the held, the stored or no session),
+//! `Reload` and visibility changes are issued, storage changes behind the
+//! machine's back, and a storage read answers with its real content or with
+//! something else. Checked on top:
+//!
+//! - in cross-tab mode a refresh result (and a terminal rejection of the
+//!   stored chain) never commits or clears in the step it arrives: the
+//!   flight waits for a storage read (`Stage::Verifying`);
+//! - **the hazard**: a terminal rejection whose storage read finds another
+//!   chain (or nothing) never emits `Persist(None)` / `SignedOut` /
+//!   `RemoveCodeVerifier`; the read's chain is adopted instead;
+//! - a hidden tab runs no auto-refresh loop; a visible one with a
+//!   configuration does;
+//! - tokens adopted from another tab or from storage are reported with
+//!   `Change::Adopted`, and a chain change through adoption clears the
+//!   spent history like a store.
 //!
 //! At the end every outstanding request is answered until the machine is
 //! idle, auto-refresh is stopped, and then every operation completed exactly
@@ -44,8 +67,8 @@ use super::harness::*;
 use crate::error::AuthError;
 use crate::token_machine::{
     classify_refresh_error, AttemptId, AuthChangeEvent, AutoRefreshConfig, Change, ClearReason,
-    Command, MachineConfig, Now, OpId, Output, PersistId, RefreshError, RevokedReason, TokenKind,
-    TokenMachine, TokenSet,
+    Command, Holder, MachineConfig, Now, OpId, Output, Pending, PersistId, RefreshError,
+    RevokedReason, TokenKind, TokenMachine, TokenSet,
 };
 
 const fn ms(n: u64) -> Duration {
@@ -98,11 +121,33 @@ enum Answer {
 /// The store's answer to the load.
 #[derive(Debug, Clone, Copy)]
 enum Load {
+    /// What the fake store holds (what a real store would answer).
+    FromStorage,
     Empty,
     Valid(Expiry),
     Garbage,
     Err,
 }
+
+/// The session another tab reports with its event.
+#[derive(Debug, Clone, Copy)]
+enum Ext {
+    /// Signed out there.
+    None,
+    /// A chain this machine never saw.
+    Fresh(Expiry),
+    /// The tokens held here (a re-announcement).
+    Held,
+    /// What the fake store holds.
+    Stored,
+}
+
+const EXTERNAL_EVENTS: [AuthChangeEvent; 4] = [
+    AuthChangeEvent::SignedIn,
+    AuthChangeEvent::TokenRefreshed,
+    AuthChangeEvent::SignedOut,
+    AuthChangeEvent::UserUpdated,
+];
 
 #[derive(Debug, Clone)]
 enum Step {
@@ -150,6 +195,18 @@ enum Step {
     /// Answer whatever is outstanding (refresh ok, load empty, persist ok),
     /// so runs get past the first in-flight request.
     Progress,
+    /// Another tab reported an event (`external_change`).
+    External {
+        event: u8,
+        session: Ext,
+    },
+    /// `reload_session()`.
+    Reload,
+    /// The tab became visible / hidden.
+    Visibility(bool),
+    /// Another tab wrote storage behind this machine's back (a fresh
+    /// session, or cleared it). Not a machine input.
+    StorageChanged(Option<Expiry>),
 }
 
 const TERMINAL_CODES: [&str; 6] = [
@@ -198,10 +255,20 @@ fn arb_answer() -> impl Strategy<Value = Answer> {
 
 fn arb_load() -> impl Strategy<Value = Load> {
     prop_oneof![
-        Just(Load::Empty),
-        arb_expiry().prop_map(Load::Valid),
-        Just(Load::Garbage),
-        Just(Load::Err),
+        4 => Just(Load::FromStorage),
+        1 => Just(Load::Empty),
+        2 => arb_expiry().prop_map(Load::Valid),
+        1 => Just(Load::Garbage),
+        1 => Just(Load::Err),
+    ]
+}
+
+fn arb_ext() -> impl Strategy<Value = Ext> {
+    prop_oneof![
+        Just(Ext::None),
+        arb_expiry().prop_map(Ext::Fresh),
+        Just(Ext::Held),
+        Just(Ext::Stored),
     ]
 }
 
@@ -232,13 +299,17 @@ fn arb_step() -> impl Strategy<Value = Step> {
         1 => (0u64..5_000).prop_map(Step::Skew),
         1 => (0u64..5_000_000).prop_map(Step::SkewBack),
         3 => Just(Step::Progress),
+        2 => (0u8..4, arb_ext()).prop_map(|(event, session)| Step::External { event, session }),
+        1 => Just(Step::Reload),
+        1 => any::<bool>().prop_map(Step::Visibility),
+        2 => prop::option::of(arb_expiry()).prop_map(Step::StorageChanged),
     ]
 }
 
 fn arb_config() -> impl Strategy<Value = MachineConfig> {
     prop_oneof![
-        Just(MachineConfig::user_session()),
-        (1u64..120).prop_map(|margin| MachineConfig::oauth_grant(Duration::from_secs(margin))),
+        2 => any::<bool>().prop_map(|cross_tab| MachineConfig::user_session().cross_tab(cross_tab)),
+        1 => (1u64..120).prop_map(|margin| MachineConfig::oauth_grant(Duration::from_secs(margin))),
     ]
 }
 
@@ -296,6 +367,9 @@ enum Rec {
     Loaded(Result<Option<String>, String>),
     Persisted(PersistId, bool),
     Timeout,
+    External(AuthChangeEvent, Option<TokenSet>),
+    Reload(OpId),
+    Visibility(bool),
 }
 
 fn apply(m: &mut TokenMachine, now: Now, rec: &Rec) {
@@ -358,6 +432,9 @@ fn apply(m: &mut TokenMachine, now: Now, rec: &Rec) {
             },
         ),
         Rec::Timeout => m.handle_timeout(now),
+        Rec::External(event, session) => m.external_change(now, event, session),
+        Rec::Reload(op) => m.handle_command(now, Command::Reload { op }),
+        Rec::Visibility(visible) => m.visibility(now, visible),
     }
 }
 
@@ -377,6 +454,9 @@ struct Snapshot {
     client_auth_failed: bool,
     auto_running: bool,
     deadline: Option<Now>,
+    load_out: bool,
+    reload: bool,
+    hidden: bool,
 }
 
 fn snapshot(h: &Harness) -> Snapshot {
@@ -398,6 +478,9 @@ fn snapshot(h: &Harness) -> Snapshot {
         client_auth_failed: h.m.client_auth_failed(),
         auto_running: h.m.is_auto_refresh_running(),
         deadline: h.m.poll_timeout(),
+        load_out: h.m.load_outstanding(),
+        reload: h.m.reload().is_some(),
+        hidden: h.m.auto().is_hidden(),
     }
 }
 
@@ -417,11 +500,34 @@ struct Run {
     /// The token of the last refresh that returned `Ok` (the one a later
     /// commit spent).
     last_ok_token: Option<String>,
+    /// The refresh token that refresh returned (what a commit of it holds).
+    last_ok_rt: Option<String>,
     /// A grant was revoked and no tokens were stored since.
     revoked: bool,
+    /// The machine runs in cross-tab mode (the commit guard is on).
+    cross_tab: bool,
+}
+
+/// What the guard holds when a storage read is answered, for the hazard
+/// check: a terminal rejection of `snapshot`.
+struct GuardedTerminal {
+    snapshot: String,
 }
 
 impl Run {
+    /// The fake store's content as tokens, if it holds a readable session.
+    fn stored_set(&self) -> Option<TokenSet> {
+        let raw = self.h.storage.as_deref()?;
+        TokenSet::from_stored_json(self.kind, raw).ok()
+    }
+
+    /// The refresh token of `raw`, if it is a readable session.
+    fn rt_of(&self, raw: Option<&str>) -> Option<String> {
+        TokenSet::from_stored_json(self.kind, raw?)
+            .ok()
+            .map(|set| set.refresh_token)
+    }
+
     /// `remember_spent_refresh_token` of the model.
     fn model_remember(&mut self, token: &str) {
         if self.model_spent.iter().any(|t| t == token) {
@@ -441,9 +547,35 @@ impl Run {
         expiry: Expiry,
     ) -> Result<(), TestCaseError> {
         let set = self.fresh_set(expiry);
+        // A grant persists a stored-chain result only while that chain is
+        // still the stored one: cleared or replaced under the request, the
+        // result is written nowhere (storage must never resurrect a
+        // signed-out grant).
+        let stale_chain = self.kind == TokenKind::OAuthGrant
+            && self
+                .h
+                .m
+                .flight()
+                .is_some_and(|f| matches!(f.holder, Holder::Stored { .. }))
+            && self.h.stored_refresh().as_deref() != Some(token.as_str());
+        let outputs = self.h.log.len();
         self.h.in_flight = None;
         self.last_ok_token = Some(token);
-        self.feed(Rec::RefreshDone(attempt, RecAnswer::Ok(set)))
+        self.last_ok_rt = Some(set.refresh_token.clone());
+        self.feed(Rec::RefreshDone(attempt, RecAnswer::Ok(set)))?;
+        if stale_chain {
+            let persisted = self
+                .h
+                .log
+                .iter()
+                .skip(outputs)
+                .any(|o| matches!(o, Output::Persist { value: Some(_), .. }));
+            prop_assert!(
+                !persisted,
+                "a grant persisted a refresh result of a chain that is no longer stored"
+            );
+        }
+        Ok(())
     }
 
     fn fresh_set(&mut self, expiry: Expiry) -> TokenSet {
@@ -561,6 +693,29 @@ impl Run {
         // What this step does to the model's chain.
         let mut store: Option<(String, Option<String>)> = None;
         let mut refresh_commit = false;
+        // The guard's state before a storage read is answered: only a read
+        // issued for the guard (`fresh`) decides it; an older read out
+        // already passes it by and a new one goes out.
+        let guarded_ok = self
+            .h
+            .m
+            .flight()
+            .and_then(|f| f.verify())
+            .is_some_and(|v| v.fresh && matches!(v.pending, Pending::Ok(_)));
+        let guarded_terminal = self.h.m.flight().and_then(|f| {
+            let verify = f.verify()?;
+            match (&verify.pending, &verify.snapshot, verify.fresh) {
+                (Pending::Terminal(_), Some(snapshot), true) => Some(GuardedTerminal {
+                    snapshot: snapshot.clone(),
+                }),
+                _ => None,
+            }
+        });
+        let holder_stored = self
+            .h
+            .m
+            .flight()
+            .is_some_and(|f| matches!(f.holder, Holder::Stored { .. }));
         match step {
             Step::Store {
                 expiry,
@@ -630,8 +785,14 @@ impl Run {
                     auto_config(ms(interval_ms), Duration::from_secs(margin_s), max_retries);
                 let now = self.h.now;
                 self.command(|op| Rec::StartAuto(op, config))?;
-                prop_assert!(self.h.m.is_auto_refresh_running());
-                prop_assert_eq!(self.h.m.poll_timeout(), Some(now + ms(interval_ms)));
+                if self.h.m.auto().is_hidden() {
+                    // A hidden tab runs no loop until it is visible.
+                    prop_assert!(!self.h.m.is_auto_refresh_running());
+                    prop_assert_eq!(self.h.m.poll_timeout(), None);
+                } else {
+                    prop_assert!(self.h.m.is_auto_refresh_running());
+                    prop_assert_eq!(self.h.m.poll_timeout(), Some(now + ms(interval_ms)));
+                }
             }
             Step::StopAuto => {
                 self.command(Rec::StopAuto)?;
@@ -655,8 +816,13 @@ impl Run {
                 (Some((attempt, token)), Answer::Ok(expiry)) => {
                     refresh_commit = true;
                     self.answer_ok(attempt, token, expiry)?;
+                    if self.cross_tab {
+                        // Committed only after a storage read.
+                        self.assert_guarded(outputs_before, "a refresh result")?;
+                    }
                 }
                 (Some((attempt, token)), answer) => {
+                    let terminal = matches!(answer, Answer::Terminal(_));
                     let rec = match answer {
                         Answer::Transient => RecAnswer::Transient,
                         Answer::ClientAuth => RecAnswer::ClientAuth,
@@ -669,6 +835,10 @@ impl Run {
                     };
                     self.h.in_flight = None;
                     self.feed(Rec::RefreshDone(attempt, rec))?;
+                    if self.cross_tab && terminal && holder_stored {
+                        // Cleared only after a storage read.
+                        self.assert_guarded(outputs_before, "a terminal rejection")?;
+                    }
                 }
                 (None, _) => {
                     let set = self.fresh_set(Expiry::Fresh);
@@ -680,6 +850,7 @@ impl Run {
             },
             Step::Loaded(load) => {
                 let result = match load {
+                    Load::FromStorage => Ok(self.h.storage.clone()),
                     Load::Empty => Ok(None),
                     Load::Valid(expiry) => {
                         let set = self.fresh_set(expiry);
@@ -689,12 +860,68 @@ impl Run {
                     Load::Err => Err("get failed".to_string()),
                 };
                 if self.h.load_pending {
-                    self.h.load_pending = false;
-                    self.h.note_load_result(result.is_ok());
-                    self.feed(Rec::Loaded(result))?;
+                    refresh_commit |=
+                        self.answer_load(result, outputs_before, guarded_ok, guarded_terminal)?;
                 } else {
                     self.silent(Rec::Loaded(result), "a stray storage result")?;
                 }
+            }
+            Step::External { event, session } => {
+                let event = EXTERNAL_EVENTS[event as usize % EXTERNAL_EVENTS.len()].clone();
+                let session = match session {
+                    Ext::None => None,
+                    Ext::Fresh(expiry) => Some(self.fresh_set(expiry)),
+                    Ext::Held => self.h.m.tokens().cloned(),
+                    Ext::Stored => self.stored_set(),
+                };
+                if let Some(set) = &session {
+                    self.h.note_store(set);
+                }
+                let had = self.h.m.tokens().is_some();
+                let outputs = self.h.log.len();
+                self.feed(Rec::External(event, session.clone()))?;
+                if self.kind == TokenKind::UserSession {
+                    // Adopted: held now, never persisted here, reported.
+                    prop_assert_eq!(
+                        self.h.stored_refresh(),
+                        session.as_ref().map(|s| s.refresh_token.clone()),
+                        "an external change was not adopted"
+                    );
+                    prop_assert_eq!(self.h.pending_persists.len(), persists_before);
+                    let adopted = self
+                        .h
+                        .log
+                        .iter()
+                        .skip(outputs)
+                        .any(|o| matches!(o, Output::Emit(Change::Adopted(_))));
+                    prop_assert!(adopted, "an external change was not reported");
+                } else {
+                    prop_assert_eq!(
+                        self.h.m.tokens().is_some(),
+                        had,
+                        "a grant adopted a session"
+                    );
+                }
+            }
+            Step::Reload => {
+                self.command(Rec::Reload)?;
+            }
+            Step::Visibility(visible) => {
+                self.feed(Rec::Visibility(visible))?;
+                prop_assert_eq!(self.h.m.auto().is_hidden(), !visible);
+                if !visible {
+                    prop_assert!(!self.h.m.is_auto_refresh_running());
+                    prop_assert_eq!(self.h.m.poll_timeout(), None);
+                } else if self.h.m.auto().margin().is_some() {
+                    prop_assert!(
+                        self.h.m.is_auto_refresh_running(),
+                        "visible with a configuration: the loop runs"
+                    );
+                }
+            }
+            Step::StorageChanged(change) => {
+                let set = change.map(|expiry| self.fresh_set(expiry));
+                self.h.storage_written_elsewhere(set.as_ref());
             }
             Step::Persisted { ok, bogus } => {
                 if bogus || self.h.pending_persists.is_empty() {
@@ -751,9 +978,10 @@ impl Run {
                     refresh_commit = true;
                     self.answer_ok(attempt, token, Expiry::Fresh)?;
                 } else if self.h.load_pending {
-                    self.h.load_pending = false;
-                    self.h.note_load_result(true);
-                    self.feed(Rec::Loaded(Ok(None)))?;
+                    // What the store holds (a real store's answer).
+                    let raw = self.h.storage.clone();
+                    refresh_commit |=
+                        self.answer_load(Ok(raw), outputs_before, guarded_ok, guarded_terminal)?;
                 } else if let Some(id) = self.h.m.flight().and_then(|f| f.persist()) {
                     self.h.pending_persists.retain(|(p, _)| *p != id);
                     self.h.note_persisted(true);
@@ -763,23 +991,118 @@ impl Run {
                 }
             }
         }
-        self.update_model(rt_before, store, refresh_commit, outputs_before)?;
+        // Tokens adopted from another tab / from storage are reported as
+        // such (an adoption that changes the tokens always is).
+        let adopted_now = self
+            .h
+            .log
+            .iter()
+            .skip(outputs_before)
+            .any(|o| matches!(o, Output::Emit(Change::Adopted(_))));
+        self.update_model(
+            rt_before,
+            store,
+            refresh_commit,
+            adopted_now,
+            outputs_before,
+        )?;
 
         // The stored tokens change only through a reported commit: a
-        // `Persist` of them (sessions, and grant stores), or the awaited
-        // `persisted(Ok)` of a grant refresh.
+        // `Persist` of them (sessions, and grant stores), the awaited
+        // `persisted(Ok)` of a grant refresh, or a reported adoption.
         let tokens_after = snapshot(&self.h).tokens;
         if tokens_after != tokens_before {
             let persisted_now = self.h.pending_persists.len() > persists_before;
             let loaded = self.h.m.init().name() != "NotLoaded" && tokens_before.is_none();
             prop_assert!(
-                persisted_now || persisted_ok || loaded,
+                persisted_now || persisted_ok || loaded || adopted_now,
                 "tokens changed from {:?} to {:?} without a commit",
                 tokens_before,
                 tokens_after
             );
         }
         Ok(())
+    }
+
+    /// In cross-tab mode a refresh outcome of the stored chain commits or
+    /// clears nothing in the step it arrives: the flight waits for a
+    /// storage read (which this step must have asked for, unless one was
+    /// already out).
+    fn assert_guarded(&self, outputs_before: usize, what: &str) -> Result<(), TestCaseError> {
+        for output in self.h.log.iter().skip(outputs_before) {
+            prop_assert!(
+                !matches!(output, Output::Persist { .. } | Output::Emit(_)),
+                "{} committed before the storage read: {:?}",
+                what,
+                output
+            );
+        }
+        prop_assert!(
+            self.h.m.flight().and_then(|f| f.verify()).is_some(),
+            "{} is not waiting for the storage read",
+            what
+        );
+        prop_assert!(self.h.load_pending, "no storage read out for {}", what);
+        Ok(())
+    }
+
+    /// Answer the outstanding storage read with `result` and check what the
+    /// guard (if one waited for it) did with it. The read reflects storage:
+    /// whatever it returns is what the store holds from now on (another
+    /// tab wrote it). Returns whether a guarded refresh result was decided
+    /// (committed or discarded) by this read.
+    fn answer_load(
+        &mut self,
+        result: Result<Option<String>, String>,
+        outputs_before: usize,
+        guarded_ok: bool,
+        guarded_terminal: Option<GuardedTerminal>,
+    ) -> Result<bool, TestCaseError> {
+        if let Ok(raw) = &result {
+            self.h.storage = raw.clone();
+            if let Some(set) = self.stored_set() {
+                // Storage supplied it: like a caller's token, it may be
+                // sent again even after a terminal outcome.
+                self.h.note_store(&set);
+            }
+        }
+        let read_rt = result
+            .as_ref()
+            .ok()
+            .and_then(|raw| self.rt_of(raw.as_deref()));
+        let read_valid = read_rt.is_some() || matches!(result, Ok(None));
+        self.h.load_pending = false;
+        self.h.note_load_result(result.is_ok());
+        self.feed(Rec::Loaded(result))?;
+        if let Some(guard) = guarded_terminal {
+            // The hazard: with another chain (or nothing) in storage,
+            // nothing is cleared and storage wins.
+            let changed = read_valid && read_rt.as_deref() != Some(guard.snapshot.as_str());
+            if changed {
+                for output in self.h.log.iter().skip(outputs_before) {
+                    match output {
+                        Output::Persist { value: None, .. } => {
+                            prop_assert!(false, "hazard: Persist(None) after a terminal rejection while storage holds another chain");
+                        }
+                        Output::RemoveCodeVerifier => {
+                            prop_assert!(false, "hazard: RemoveCodeVerifier after a terminal rejection while storage holds another chain");
+                        }
+                        Output::Emit(Change::Session(c))
+                            if c.event == AuthChangeEvent::SignedOut =>
+                        {
+                            prop_assert!(false, "hazard: SignedOut after a terminal rejection while storage holds another chain");
+                        }
+                        _ => {}
+                    }
+                }
+                prop_assert_eq!(
+                    self.h.stored_refresh(),
+                    read_rt,
+                    "the stored chain was not adopted"
+                );
+            }
+        }
+        Ok(guarded_ok)
     }
 }
 
@@ -791,6 +1114,7 @@ impl Run {
         rt_before: Option<String>,
         store: Option<(String, Option<String>)>,
         refresh_commit: bool,
+        adopted: bool,
         outputs_before: usize,
     ) -> Result<(), TestCaseError> {
         let rt_after = self.h.stored_refresh();
@@ -807,10 +1131,18 @@ impl Run {
         } else if changed && rt_after.is_none() {
             // A clear, a sign-out or a terminal rejection.
             self.model_spent.clear();
-        } else if changed && refresh_commit {
+        } else if changed && adopted && rt_after != self.last_ok_rt {
+            // Adopted from another tab or from storage: a new chain, like
+            // a store (nothing of it was spent here). (A read that served
+            // a reload *and* let a guarded result through ends with the
+            // committed tokens: the commit rule below applies.)
+            self.model_spent.clear();
+        } else if refresh_commit && rt_after.is_some() && rt_after == self.last_ok_rt {
             // The commit of a refresh result: of the stored chain (the token
             // it spent is remembered) or of an unknown token (a new chain,
-            // with that token spent).
+            // with that token spent). The tokens may already be held when a
+            // grant's result is committed: the lazy load can read the
+            // persisted result back before `persisted(Ok)` arrives.
             let spent = self.last_ok_token.clone().expect("a refresh returned Ok");
             let new_rt = rt_after.clone().expect("tokens stored");
             if rt_before.as_deref() != Some(spent.as_str()) {
@@ -899,6 +1231,9 @@ fn rec_name(rec: &Rec) -> &'static str {
         Rec::Loaded(_) => "Loaded",
         Rec::Persisted(..) => "Persisted",
         Rec::Timeout => "Timeout",
+        Rec::External(..) => "External",
+        Rec::Reload(_) => "Reload",
+        Rec::Visibility(_) => "Visibility",
     }
 }
 
@@ -926,14 +1261,17 @@ fn run(config: MachineConfig, steps: Vec<Step>) -> Result<(), TestCaseError> {
         terminal: Vec::new(),
         model_spent: VecDeque::new(),
         last_ok_token: None,
+        last_ok_rt: None,
         revoked: false,
+        cross_tab: config.cross_tab,
     };
     for step in steps {
         r.step(step)?;
     }
 
     // Flush: answer whatever is outstanding until the machine is idle. Each
-    // answer resolves at least one waiter, so this ends.
+    // answer resolves at least one waiter, so this ends. Storage reads are
+    // answered with what the store holds (a real store's answer).
     let mut rounds = 0;
     loop {
         rounds += 1;
@@ -943,7 +1281,11 @@ fn run(config: MachineConfig, steps: Vec<Step>) -> Result<(), TestCaseError> {
         } else if r.h.load_pending {
             r.h.load_pending = false;
             r.h.note_load_result(true);
-            r.feed(Rec::Loaded(Ok(None)))?;
+            if let Some(set) = r.stored_set() {
+                r.h.note_store(&set);
+            }
+            let raw = r.h.storage.clone();
+            r.feed(Rec::Loaded(Ok(raw)))?;
         } else if let Some(id) = r.h.m.flight().and_then(|f| f.persist()) {
             r.h.pending_persists.retain(|(p, _)| *p != id);
             r.h.note_persisted(true);
@@ -955,6 +1297,8 @@ fn run(config: MachineConfig, steps: Vec<Step>) -> Result<(), TestCaseError> {
     r.command(Rec::StopAuto)?;
     prop_assert!(r.h.m.flight().is_none());
     prop_assert!(r.h.m.queue().is_empty());
+    prop_assert!(r.h.m.reload().is_none());
+    prop_assert!(!r.h.m.load_outstanding());
     prop_assert_eq!(r.h.m.poll_timeout(), None);
     prop_assert!(!matches!(r.h.m.init().name(), "Loading" | "Recovering"));
     for (op, results) in &r.h.completions {

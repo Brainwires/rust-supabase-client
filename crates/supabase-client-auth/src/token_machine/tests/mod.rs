@@ -4,6 +4,7 @@
 mod harness;
 mod scenarios_grant;
 mod scenarios_session;
+mod scenarios_sync;
 
 // The proptest dev-dependency is native-only.
 #[cfg(not(target_arch = "wasm32"))]

@@ -312,3 +312,310 @@ describe('Shared session across services', () => {
     await m.close();
   });
 });
+
+/**
+ * Collect the events an auth client's `onAuthStateChange` delivers, with a
+ * `waitFor(predicate)` that resolves once one matches (or fails after `ms`).
+ */
+function collectEvents(auth) {
+  const events = [];
+  const waiters = [];
+  const sub = auth.onAuthStateChange((event, session) => {
+    events.push({ event, session });
+    for (const wake of waiters.splice(0)) wake();
+  });
+  return {
+    events,
+    sub,
+    async waitFor(predicate, ms = 3000) {
+      const deadline = Date.now() + ms;
+      while (!events.some(predicate)) {
+        if (Date.now() > deadline) {
+          throw new Error(`timed out waiting for an event; got ${JSON.stringify(events.map((e) => e.event))}`);
+        }
+        await new Promise((resolve) => {
+          waiters.push(resolve);
+          setTimeout(resolve, 25);
+        });
+      }
+      return events.find(predicate);
+    },
+  };
+}
+
+describe('Session persistence options (Node has no localStorage)', () => {
+  it('the default is an in-memory session: two clients do not share it', async () => {
+    const m = await createMockServer(API_KEY);
+    const a = WasmSupabaseClient.withOptions(m.url, API_KEY, undefined);
+    const authA = a.auth();
+    await authA.signInWithPassword('test@example.com', 'password123');
+    const b = new WasmSupabaseClient(m.url, API_KEY);
+    const authB = b.auth();
+    assert.equal(await authB.getSession(), null, 'no shared storage in Node');
+    authA.free();
+    authB.free();
+    a.free();
+    b.free();
+    await m.close();
+  });
+
+  it('withOptions accepts persistSession: false, storageKey, crossTab and flowType', async () => {
+    const m = await createMockServer(API_KEY);
+    const client = WasmSupabaseClient.withOptions(m.url, API_KEY, {
+      auth: { persistSession: false, storageKey: 'my-key', crossTab: false, flowType: 'pkce' },
+    });
+    const auth = client.auth();
+    const session = await auth.signInWithPassword('test@example.com', 'password123');
+    assert.equal(session.access_token, MOCK_SESSION.access_token);
+    // PKCE: the OAuth URL carries a code challenge.
+    const url = await auth.getOAuthUrl('github');
+    assert.match(url, /code_challenge=/);
+    auth.free();
+    client.free();
+    await m.close();
+  });
+
+  it('withOptions({ auth: { persistSession: true } }) throws where there is no localStorage', async () => {
+    assert.throws(
+      () => WasmSupabaseClient.withOptions('https://example.supabase.co', API_KEY, { auth: { persistSession: true } }),
+      (err) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /localStorage/);
+        return true;
+      },
+    );
+  });
+
+  it('withOptions rejects an unknown flowType with a TypeError', async () => {
+    assert.throws(
+      () => WasmSupabaseClient.withOptions('https://example.supabase.co', API_KEY, { auth: { flowType: 'magic' } }),
+      (err) => {
+        assert.equal(err.name, 'TypeError');
+        assert.match(err.message, /flowType/);
+        return true;
+      },
+    );
+  });
+});
+
+describe('onAuthStateChange, initialize, auto refresh', () => {
+  it('delivers INITIAL_SESSION, then SIGNED_IN and SIGNED_OUT; unsubscribe stops it', async () => {
+    const m = await createMockServer(API_KEY);
+    const client = new WasmSupabaseClient(m.url, API_KEY);
+    const auth = client.auth();
+    const collected = collectEvents(auth);
+
+    const initial = await collected.waitFor((e) => e.event === 'INITIAL_SESSION');
+    assert.equal(initial.session, null);
+
+    await auth.signInWithPassword('test@example.com', 'password123');
+    const signedIn = await collected.waitFor((e) => e.event === 'SIGNED_IN');
+    assert.equal(signedIn.session.access_token, MOCK_SESSION.access_token);
+    assert.equal(signedIn.session.user.id, MOCK_USER.id);
+
+    await auth.signOut();
+    const signedOut = await collected.waitFor((e) => e.event === 'SIGNED_OUT');
+    assert.equal(signedOut.session, null);
+
+    collected.sub.unsubscribe();
+    const seen = collected.events.length;
+    await auth.signInWithPassword('test@example.com', 'password123');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(collected.events.length, seen, 'no events after unsubscribe');
+
+    collected.sub.free();
+    auth.free();
+    client.free();
+    await m.close();
+  });
+
+  it('a subscription created after sign-in starts with INITIAL_SESSION carrying the session', async () => {
+    const m = await createMockServer(API_KEY);
+    const client = new WasmSupabaseClient(m.url, API_KEY);
+    const auth = client.auth();
+    await auth.signInWithPassword('test@example.com', 'password123');
+    const collected = collectEvents(auth);
+    const initial = await collected.waitFor((e) => e.event === 'INITIAL_SESSION');
+    assert.equal(initial.session.access_token, MOCK_SESSION.access_token);
+    collected.sub.free();
+    auth.free();
+    client.free();
+    await m.close();
+  });
+
+  it('initialize() resolves null without a session and the session after sign-in', async () => {
+    const m = await createMockServer(API_KEY);
+    const client = new WasmSupabaseClient(m.url, API_KEY);
+    const auth = client.auth();
+    assert.equal(await auth.initialize(), null);
+    await auth.signInWithPassword('test@example.com', 'password123');
+    const session = await auth.initialize();
+    assert.equal(session.access_token, MOCK_SESSION.access_token);
+    auth.free();
+    client.free();
+    await m.close();
+  });
+
+  it('the background refresh runs by default (autoRefreshToken: true, supabase-js parity)', async () => {
+    const client = new WasmSupabaseClient('https://example.supabase.co', API_KEY);
+    const auth = client.auth();
+    assert.equal(auth.isAutoRefreshRunning(), true);
+    auth.stopAutoRefresh();
+    assert.equal(auth.isAutoRefreshRunning(), false);
+    auth.startAutoRefresh();
+    assert.equal(auth.isAutoRefreshRunning(), true);
+    // free() stops the loop (and its timer), so the process can exit.
+    auth.free();
+    client.free();
+  });
+
+  it('an unfreed client with the default background refresh does not keep a Node process alive', async () => {
+    // auth-js unrefs its ticker; a child process that creates a client, starts
+    // the loop (auth() with the default autoRefreshToken: true) and never frees
+    // anything must still exit on its own.
+    const { execFile } = require('node:child_process');
+    const pkg = require.resolve('../../pkg/node/supabase_client_wasm.js');
+    const script = `
+      const { WasmSupabaseClient } = require(${JSON.stringify(pkg)});
+      const client = new WasmSupabaseClient('https://example.supabase.co', 'anon');
+      const auth = client.auth();
+      if (!auth.isAutoRefreshRunning()) throw new Error('auto refresh not running');
+      auth.startAutoRefresh();
+      process.stdout.write('ready');
+    `;
+    const start = Date.now();
+    const { code, stdout } = await new Promise((resolve, reject) => {
+      execFile(process.execPath, ['-e', script], { timeout: 10_000 }, (err, stdout, stderr) => {
+        if (err && err.killed) reject(new Error(`child did not exit within 10 s (a live timer?)\n${stderr}`));
+        else if (err) reject(new Error(`${err.message}\n${stderr}`));
+        else resolve({ code: 0, stdout });
+      });
+    });
+    assert.equal(code, 0);
+    assert.equal(stdout, 'ready');
+    assert.ok(Date.now() - start < 10_000, 'exited before the timeout');
+  });
+
+  it('autoRefreshToken: false leaves the background refresh off until startAutoRefresh()', async () => {
+    const client = WasmSupabaseClient.withOptions('https://example.supabase.co', API_KEY, {
+      auth: { autoRefreshToken: false },
+    });
+    const auth = client.auth();
+    assert.equal(auth.isAutoRefreshRunning(), false);
+    auth.startAutoRefresh();
+    assert.equal(auth.isAutoRefreshRunning(), true);
+    auth.stopAutoRefresh();
+    auth.free();
+    client.free();
+  });
+});
+
+describe('Cross-tab sync over BroadcastChannel (two clients in one process)', () => {
+  it('a sign-in in one client reaches another with the same storage key, without a request', async () => {
+    const m = await createMockServer(API_KEY);
+    const options = { auth: { crossTab: true, storageKey: 'sb-crosstab-test' } };
+    const a = WasmSupabaseClient.withOptions(m.url, API_KEY, options);
+    const b = WasmSupabaseClient.withOptions(m.url, API_KEY, options);
+    const authA = a.auth();
+    const authB = b.auth();
+    const onB = collectEvents(authB);
+    await onB.waitFor((e) => e.event === 'INITIAL_SESSION');
+
+    await authA.signInWithPassword('test@example.com', 'password123');
+    const signedIn = await onB.waitFor((e) => e.event === 'SIGNED_IN');
+    assert.equal(signedIn.session.access_token, MOCK_SESSION.access_token);
+
+    // B adopted the session: no request of its own, and its shared token
+    // slot follows it.
+    m.requestLog.length = 0;
+    const session = await authB.getSession();
+    assert.equal(session.access_token, MOCK_SESSION.access_token);
+    assert.equal(session.refresh_token, MOCK_SESSION.refresh_token);
+    assert.equal(m.requestLog.length, 0, 'B made no request');
+    assert.equal(b.getAccessToken(), MOCK_SESSION.access_token);
+
+    // A sign-out in A signs B out too.
+    await authA.signOut();
+    const signedOut = await onB.waitFor((e) => e.event === 'SIGNED_OUT');
+    assert.equal(signedOut.session, null);
+    assert.equal(await authB.getSession(), null);
+    assert.equal(b.getAccessToken(), undefined);
+
+    onB.sub.free();
+    authA.free();
+    authB.free();
+    a.free();
+    b.free();
+    await m.close();
+  });
+
+  it('a session set in one client (setSession) is adopted by the other, and the adopted event is not echoed back', async () => {
+    const m = await createMockServer(API_KEY);
+    const options = { auth: { crossTab: true, storageKey: 'sb-crosstab-echo' } };
+    const a = WasmSupabaseClient.withOptions(m.url, API_KEY, options);
+    const b = WasmSupabaseClient.withOptions(m.url, API_KEY, options);
+    const authA = a.auth();
+    const authB = b.auth();
+    const onA = collectEvents(authA);
+    const onB = collectEvents(authB);
+    await onA.waitFor((e) => e.event === 'INITIAL_SESSION');
+    await onB.waitFor((e) => e.event === 'INITIAL_SESSION');
+
+    const token = unsignedJwt({ sub: MOCK_USER.id, exp: Math.floor(Date.now() / 1000) + 3600 });
+    await authA.setSession({ access_token: token, refresh_token: 'saved-refresh' });
+    const adopted = await onB.waitFor((e) => e.event === 'SIGNED_IN');
+    assert.equal(adopted.session.access_token, token);
+
+    // A hears its own SIGNED_IN exactly once: B does not post what it adopted.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(onA.events.filter((e) => e.event === 'SIGNED_IN').length, 1);
+    assert.equal(onB.events.filter((e) => e.event === 'SIGNED_IN').length, 1);
+
+    onA.sub.free();
+    onB.sub.free();
+    authA.free();
+    authB.free();
+    a.free();
+    b.free();
+    await m.close();
+  });
+
+  it('clients with different storage keys do not sync', async () => {
+    const m = await createMockServer(API_KEY);
+    const a = WasmSupabaseClient.withOptions(m.url, API_KEY, { auth: { crossTab: true, storageKey: 'sb-key-a' } });
+    const b = WasmSupabaseClient.withOptions(m.url, API_KEY, { auth: { crossTab: true, storageKey: 'sb-key-b' } });
+    const authA = a.auth();
+    const authB = b.auth();
+    const onB = collectEvents(authB);
+    await onB.waitFor((e) => e.event === 'INITIAL_SESSION');
+    await authA.signInWithPassword('test@example.com', 'password123');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.ok(!onB.events.some((e) => e.event === 'SIGNED_IN'), 'B heard nothing');
+    assert.equal(await authB.getSession(), null);
+    onB.sub.free();
+    authA.free();
+    authB.free();
+    a.free();
+    b.free();
+    await m.close();
+  });
+
+  it('without crossTab a client does not listen', async () => {
+    const m = await createMockServer(API_KEY);
+    const a = WasmSupabaseClient.withOptions(m.url, API_KEY, { auth: { crossTab: true, storageKey: 'sb-key-c' } });
+    const b = WasmSupabaseClient.withOptions(m.url, API_KEY, { auth: { storageKey: 'sb-key-c' } });
+    const authA = a.auth();
+    const authB = b.auth();
+    const onB = collectEvents(authB);
+    await onB.waitFor((e) => e.event === 'INITIAL_SESSION');
+    await authA.signInWithPassword('test@example.com', 'password123');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.ok(!onB.events.some((e) => e.event === 'SIGNED_IN'), 'B heard nothing');
+    onB.sub.free();
+    authA.free();
+    authB.free();
+    a.free();
+    b.free();
+    await m.close();
+  });
+});

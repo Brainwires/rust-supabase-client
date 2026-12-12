@@ -237,7 +237,7 @@ impl TokenMachine {
     /// `commit_session`: replace the tokens. Unless `set` keeps the stored
     /// refresh token (a user update), a new chain starts and the spent
     /// history is cleared.
-    fn commit_tokens(&mut self, set: Option<TokenSet>) {
+    pub(super) fn commit_tokens(&mut self, set: Option<TokenSet>) {
         let same_chain = matches!(
             (self.tokens.as_ref(), set.as_ref()),
             (Some(old), Some(new)) if old.refresh_token == new.refresh_token
@@ -260,7 +260,7 @@ impl TokenMachine {
     /// `write_session`: sync the token slot (sessions), persist (unless the
     /// caller already did), then change memory. A commit of tokens also
     /// clears `invalidated` and, for grants, `revoked` and `held`.
-    fn write_tokens(&mut self, set: Option<TokenSet>, persist: bool) {
+    pub(super) fn write_tokens(&mut self, set: Option<TokenSet>, persist: bool) {
         if self.kind == TokenKind::UserSession {
             let token = set.as_ref().map(|s| s.access_token.clone());
             self.emit(Output::SyncTokenSink(token));
@@ -279,7 +279,7 @@ impl TokenMachine {
 
     /// `persist`: write `set` (or remove the stored value). A set that
     /// cannot be serialized is logged and not written, as before.
-    fn persist(&mut self, set: Option<&TokenSet>) -> Option<PersistId> {
+    pub(super) fn persist(&mut self, set: Option<&TokenSet>) -> Option<PersistId> {
         let value = match set {
             Some(set) => match set.stored_json() {
                 Ok(json) => Some(json),
@@ -366,7 +366,7 @@ impl TokenMachine {
 
     /// The sign-out tail after the commit: the PKCE verifier goes
     /// (sessions), then `SignedOut` / `GrantRevoked(reason)`.
-    fn emit_cleared(&mut self, reason: RevokedReason) {
+    pub(super) fn emit_cleared(&mut self, reason: RevokedReason) {
         match self.kind {
             TokenKind::UserSession => {
                 self.emit(Output::RemoveCodeVerifier);
@@ -527,7 +527,9 @@ impl TokenMachine {
                     return Some(cmd);
                 }
                 self.init = Init::Loading(VecDeque::from([cmd]));
-                self.emit(Output::LoadStored);
+                // A read already out (a commit guard's) serves the first
+                // load too: any read of storage is the first look at it.
+                self.request_load();
                 None
             }
             Init::Loading(waiters) | Init::Recovering(waiters) => {
@@ -537,20 +539,9 @@ impl TokenMachine {
         }
     }
 
-    /// The outcome of `LoadStored`.
-    pub(crate) fn on_storage_loaded(
-        &mut self,
-        now: Now,
-        result: Result<Option<String>, AuthError>,
-    ) {
-        if !self.init.is_loading() {
-            // A late or duplicate result: nothing waits for it.
-            debug!(
-                state = self.init.name(),
-                "storage result while not loading; dropped"
-            );
-            return;
-        }
+    /// The outcome of the lazy load (`on_storage_loaded` dispatches here
+    /// while `Init::Loading`).
+    pub(super) fn on_init_loaded(&mut self, now: Now, result: Result<Option<String>, AuthError>) {
         let Init::Loading(mut waiters) = std::mem::replace(&mut self.init, Init::NotLoaded) else {
             return;
         };
@@ -596,8 +587,15 @@ impl TokenMachine {
             return self.finish_init(now, waiters);
         }
         // Came from storage, so no need to write it back. A new chain: no
-        // refresh token has been spent on it yet.
+        // refresh token has been spent on it yet, and like any store it
+        // lifts what the previous chain left behind (`write_tokens`): a
+        // grant's revocation (a terminal rejection of the chain this load
+        // was racing with), an `Invalidate` and a client-authentication
+        // pause. `held` stays: tokens whose persist failed may be these.
         self.spent.clear();
+        self.revoked = None;
+        self.invalidated = false;
+        self.client_auth_failed = None;
         if self.kind == TokenKind::UserSession {
             self.emit(Output::SyncTokenSink(Some(set.access_token.clone())));
         }
@@ -639,7 +637,7 @@ impl TokenMachine {
             self.finish_init(now, waiters);
         } else {
             self.init = Init::Loading(waiters);
-            self.emit(Output::LoadStored);
+            self.request_load();
         }
     }
 

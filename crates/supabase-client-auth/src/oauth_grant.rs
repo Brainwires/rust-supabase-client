@@ -1058,7 +1058,7 @@ impl TokenIo for GrantInner {
                     reason: Arc::new(err),
                 }
             }
-            Change::Session(_) => {
+            Change::Session(_) | Change::Adopted(_) => {
                 tracing::debug!("session change on an OAuth grant; dropped");
                 return;
             }

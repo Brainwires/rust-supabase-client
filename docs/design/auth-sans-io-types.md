@@ -121,7 +121,7 @@ src/token_driver/  (phase 2)
 - **Extra commands.** `Stored` (the `stored_session()` read) and `InitialSession` (`GetSession` that falls back
   to the stored tokens and never fails; the subscription's first `next()` uses it).
 - **Grants:**
-  - only refresh results are persist-before-visible; a failed persist holds the tokens and the next decision
+  - only refresh results are persist-before-visible, and only while their chain is still the stored one (a result for a cleared, revoked or replaced chain is never persisted, since 0.6.0); a failed persist holds the tokens and the next decision
     re-persists rather than re-sending the rotated token;
   - a `Store` of new tokens is what clears `revoked`, not `Clear`;
   - the op that hits a terminal error gets `AuthError::GrantRevoked`;
@@ -137,3 +137,38 @@ src/token_driver/  (phase 2)
   the same delta, so the remaining wait is kept and auto-refresh keeps ticking as the old monotonic sleep
   did. Forward jumps need nothing (a past deadline fires on the next input, like a late tick). Expiry
   decisions still use the raw wall clock. The driver sleeps `min(deadline − now, 3600 s)`.
+
+## 11. 0.6.0: cross-tab sync (`sync.rs`)
+- **Config.** `MachineConfig::cross_tab: bool` (sessions only). Off: every existing output trace is unchanged.
+  `MachineConfig::hidden: bool` (cross-tab only): the tab is hidden at construction (the browser setup samples
+  `document.visibilityState`, as auth-js does in `initialize()`), so the auto-refresh loop stays paused until
+  `visibility(true)`.
+- **Inputs.** `external_change(now, event, Option<TokenSet>)`: adopt another client's state (no `Persist`;
+  `SyncTokenSink`; `Emit(Change::Adopted(event))`, which the driver never posts; a different chain clears the
+  spent history; same tokens take only the payload; a `None` while `Init::Loading` marks the load's result
+  stale like `Clear { Explicit }`). `visibility(now, visible)`: hidden cancels the auto-refresh task and
+  suppresses `spawn` (`AutoRefresh::hidden`; a store does not resume it); visible resumes and, once tokens
+  have been read or stored, reloads with `announce` (the stored session is emitted as `Adopted(SignedIn)`
+  even if unchanged, auth-js `_recoverAndRefresh`). `Command::Reload { op }`: before the first load with
+  nothing held it is `Initialize`; while loading it joins the load; otherwise `LoadStored`, adopt what
+  differs (`SignedIn` / `SignedOut` as `Adopted`; an unreadable value is removed with the full sign-out
+  tail), refresh if due (`Path::Reload`, callers in `reload_ops` complete with the current tokens like
+  `Initialize`).
+- **Output `Change::Adopted(AuthStateChange)`.** Subscribers are told; nothing was persisted for it (invariant
+  5 exempts it); never posted to other tabs.
+- **One `LoadStored` at a time** (`load_out`). A read already out serves the lazy load and a reload registered
+  meanwhile; the commit guard needs a read issued after its result arrived (`Verify::fresh`), so a guard
+  registered while a read was out lets that result pass and gets a new read. Consumption order per read:
+  reload, guard, lazy load.
+- **Commit guard** (`Stage::Verifying { snapshot, pending: Ok(set) | Terminal(err), fresh }`, cross-tab only).
+  `snapshot` is the refresh token storage is expected to hold: the token a stored-chain request spent, or
+  the chain held when an unknown-token result arrived (`None` → no guard, as auth-js's null snapshot).
+  Unchanged (or unreadable storage) → `commit_result` / `clear_terminal` as before. Changed → discard the
+  result, adopt storage (`Adopted(SignedIn | SignedOut)` if it differs), resolve the holder with
+  `Tokens(stored)` / `NoSession` (the unknown arm completes `Ok(Tokens(stored))` / `Err(NoSession)`), never
+  `Persist(None)` for a terminal error. The lock is held across the read: waiters queue behind it.
+- **Invariants added.** `Verifying ⇒ cross_tab ∧ load_out`; `reload.is_some() ⇒ load_out`;
+  `Loading ⇒ load_out`; `reload_ops` non-empty ⇒ a `Path::Reload` waiter or holder exists. Proptest: in
+  cross-tab mode a refresh result / terminal rejection of the stored chain emits no `Persist` / `Emit`
+  before the storage read; a terminal rejection whose fresh read finds another chain (or nothing) emits no
+  `Persist(None)`, `RemoveCodeVerifier` or `SignedOut` and the read's chain is held afterwards.

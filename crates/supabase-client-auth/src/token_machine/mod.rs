@@ -25,8 +25,10 @@
 //!
 //! `store.rs` holds the token set, the commit primitives and the storage
 //! load, `refresh.rs` the single-flight refresh (queue, decisions,
-//! outcomes), `auto.rs` the auto-refresh loop model. `crate::token_driver`
-//! runs it for `AuthClient`.
+//! outcomes), `auto.rs` the auto-refresh loop model, `sync.rs` the
+//! cross-tab / cross-process session sync (0.6.0: adopting what another
+//! client wrote, re-reading storage, the commit guard, tab visibility).
+//! `crate::token_driver` runs it for `AuthClient`.
 //!
 //! The grant half (`TokenKind::OAuthGrant`: `AccessToken`, `Invalidate`,
 //! the persist-before-visible refresh, `Revoked`) runs the public
@@ -35,6 +37,7 @@
 mod auto;
 mod refresh;
 mod store;
+mod sync;
 
 #[cfg(test)]
 mod tests;
@@ -52,12 +55,16 @@ pub(crate) use auto::AutoRefresh;
 pub(crate) use refresh::{classify_refresh_error, Flight, Path, Waiter};
 #[cfg(test)]
 pub(crate) use refresh::{Holder, Stage};
+// The proptest (native-only) inspects the commit guard's pending result.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use refresh::Pending;
 #[cfg(test)]
 pub(crate) use store::SPENT_REFRESH_TOKEN_HISTORY;
 pub(crate) use store::{
     fill_expires_at, is_expired, refresh_token_digest, should_refresh, Held, LoadClears,
     RefreshTokenDigest,
 };
+pub(crate) use sync::Reload;
 
 // ── Time ──────────────────────────────────────────────────────────────────────
 
@@ -124,6 +131,19 @@ pub(crate) struct MachineConfig {
     /// auto-refresh configuration its `refresh_margin` is used instead, as
     /// the old `refresh_margin()` did.
     pub refresh_margin: Duration,
+    /// Cross-tab mode (sessions only): the storage is shared with other
+    /// clients (browser tabs on `localStorage`, processes on a file), so
+    /// every refresh result and every terminal rejection of the stored
+    /// chain is checked against a fresh storage read before it is
+    /// committed or clears anything (the commit guard, see `sync.rs`). Off
+    /// by default: native behaviour is unchanged.
+    pub cross_tab: bool,
+    /// The tab is hidden when the machine starts (sampled from
+    /// `document.visibilityState` by the browser setup, as auth-js samples
+    /// it in `initialize()`): the auto-refresh loop stays paused until a
+    /// `visibility(true)` input. Never set without cross-tab mode, which
+    /// is what feeds visibility inputs.
+    pub hidden: bool,
 }
 
 impl MachineConfig {
@@ -132,6 +152,8 @@ impl MachineConfig {
         Self {
             kind: TokenKind::UserSession,
             refresh_margin: crate::types::DEFAULT_REFRESH_MARGIN,
+            cross_tab: false,
+            hidden: false,
         }
     }
 
@@ -140,7 +162,21 @@ impl MachineConfig {
         Self {
             kind: TokenKind::OAuthGrant,
             refresh_margin,
+            cross_tab: false,
+            hidden: false,
         }
+    }
+
+    /// Turn cross-tab mode on or off (sessions only; ignored for grants).
+    pub(crate) fn cross_tab(mut self, on: bool) -> Self {
+        self.cross_tab = on && self.kind == TokenKind::UserSession;
+        self
+    }
+
+    /// Start with the tab hidden (only meaningful in cross-tab mode).
+    pub(crate) fn hidden(mut self, hidden: bool) -> Self {
+        self.hidden = hidden && self.cross_tab;
+        self
     }
 }
 
@@ -314,6 +350,17 @@ pub(crate) enum Command {
         /// Pending result; `OpOk::Current`.
         op: OpId,
     },
+    /// `reload_session()`: read storage again (after the first load) and
+    /// adopt what another client wrote there, if it differs from the
+    /// tokens held (no persist, no re-broadcast; `SignedIn` / `SignedOut`
+    /// as `Change::Adopted`), then refresh the tokens if they are due and
+    /// report the current tokens, like `Initialize`. Before the first load
+    /// it *is* the first load. Sessions only: a grant completes with its
+    /// current tokens.
+    Reload {
+        /// Pending result; `OpOk::Current`.
+        op: OpId,
+    },
     /// `start_auto_refresh_with(config)`: (re)start the periodic check.
     StartAutoRefresh {
         /// Pending result; `OpOk::Unit`.
@@ -356,6 +403,7 @@ impl Command {
             | Command::RefreshWith { op, .. }
             | Command::Clear { op, .. }
             | Command::Initialize { op }
+            | Command::Reload { op }
             | Command::StartAutoRefresh { op, .. }
             | Command::StopAutoRefresh { op }
             | Command::Invalidate { op }
@@ -365,7 +413,8 @@ impl Command {
 
     /// Whether the command runs `ensure_initialized()` first, like its
     /// `AuthClient` method does. `Store`, `ReplaceUser`, `Clear` and the
-    /// auto-refresh commands act on the in-memory state at once.
+    /// auto-refresh commands act on the in-memory state at once; `Reload`
+    /// decides for itself (before the first load it is that load).
     pub(crate) fn needs_init(&self) -> bool {
         matches!(
             self,
@@ -497,8 +546,14 @@ impl RevokedInfo {
 #[derive(Debug)]
 pub(crate) enum Change {
     /// A user-session event, exactly as `AuthClient` broadcasts it (boxed:
-    /// a `Session` is large and an event is moved once).
+    /// a `Session` is large and an event is moved once). In cross-tab mode
+    /// the driver also posts it to the other tabs.
     Session(Box<AuthStateChange>),
+    /// A user-session event that mirrors state *another* client wrote
+    /// (received from another tab, or read back from the shared storage):
+    /// the subscribers are told, but nothing was persisted for it and the
+    /// driver never posts it to other tabs (they already have it).
+    Adopted(Box<AuthStateChange>),
     /// A grant's tokens were stored or refreshed (the new set).
     GrantRefreshed(Box<TokenSet>),
     /// A grant was revoked: by a terminal refresh error, or explicitly.
@@ -560,7 +615,9 @@ pub(crate) enum Init {
     /// The stored tokens are installed and their refresh (they were due) is
     /// queued or in flight; these commands wait for it, in order.
     Recovering(VecDeque<Command>),
-    /// Done (for good: a load never runs twice).
+    /// Done (for good: the *lazy* load never runs twice; `Reload` and the
+    /// cross-tab reads of `sync.rs` read storage again without going back
+    /// through this state).
     Loaded,
 }
 
@@ -589,10 +646,20 @@ pub(crate) struct TokenMachine {
     kind: TokenKind,
     /// `MachineConfig::refresh_margin`.
     default_margin: Duration,
+    /// `MachineConfig::cross_tab`: the commit guard is on.
+    cross_tab: bool,
     /// Lazy storage load.
     init: Init,
     /// The `Clear`s issued while the load is out (they decide its result).
     load_clears: LoadClears,
+    /// A `LoadStored` is out (for the lazy load, a reload, or the commit
+    /// guard; never more than one at a time, see `sync.rs`).
+    load_out: bool,
+    /// A reload (`Reload` / tab visibility) waits for the storage read.
+    reload: Option<Reload>,
+    /// `Reload` callers waiting for the refresh their reload found due
+    /// (`Path::Reload`); completed when it resolves.
+    reload_ops: Vec<OpId>,
     /// The current tokens (`RwLock<Option<Session>>`).
     tokens: Option<TokenSet>,
     /// Digests of the refresh tokens the stored chain rotated away from,
@@ -642,7 +709,11 @@ impl fmt::Debug for TokenMachine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TokenMachine")
             .field("kind", &self.kind)
+            .field("cross_tab", &self.cross_tab)
             .field("init", &self.init.name())
+            .field("load_out", &self.load_out)
+            .field("reload", &self.reload)
+            .field("reload_ops", &self.reload_ops)
             .field("tokens", &self.tokens)
             .field("spent", &format_args!("{} digest(s)", self.spent.len()))
             .field("flight", &self.flight)
@@ -663,8 +734,12 @@ impl TokenMachine {
         Self {
             kind: config.kind,
             default_margin: config.refresh_margin,
+            cross_tab: config.cross_tab && config.kind == TokenKind::UserSession,
             init: Init::NotLoaded,
             load_clears: LoadClears::default(),
+            load_out: false,
+            reload: None,
+            reload_ops: Vec::new(),
             tokens: None,
             spent: VecDeque::new(),
             flight: None,
@@ -673,7 +748,7 @@ impl TokenMachine {
             invalidated: false,
             client_auth_failed: None,
             revoked: None,
-            auto: AutoRefresh::default(),
+            auto: AutoRefresh::new(config.hidden && config.cross_tab),
             outputs: VecDeque::new(),
             next_attempt: 1,
             next_persist: 1,
@@ -724,6 +799,38 @@ impl TokenMachine {
     pub(crate) fn storage_loaded(&mut self, now: Now, result: Result<Option<String>, AuthError>) {
         self.observe(now);
         self.on_storage_loaded(now, result);
+    }
+
+    /// Another client of the same storage (a browser tab) reported `event`
+    /// with `session` (`None` for a sign-out): adopt that state without
+    /// persisting it (it is already in storage) and tell the subscribers
+    /// with `Change::Adopted` (never re-broadcast). Sessions only; a grant
+    /// drops it. See `sync.rs`.
+    ///
+    /// Fed by the wasm32 cross-tab component (`crate::cross_tab`); no
+    /// native driver produces it yet.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn external_change(
+        &mut self,
+        now: Now,
+        event: AuthChangeEvent,
+        session: Option<TokenSet>,
+    ) {
+        self.observe(now);
+        self.on_external_change(now, event, session);
+    }
+
+    /// The tab became visible (`true`) or hidden (`false`). Hidden pauses
+    /// the auto-refresh loop; visible resumes it, reads storage again and
+    /// refreshes if due, as auth-js does on `visibilitychange`. See
+    /// `sync.rs`.
+    ///
+    /// Fed by the wasm32 cross-tab component (`crate::cross_tab`); no
+    /// native driver produces it yet.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn visibility(&mut self, now: Now, visible: bool) {
+        self.observe(now);
+        self.on_visibility(now, visible);
     }
 
     /// The outcome of the `Persist` with `id`. Only a grant's
@@ -797,6 +904,24 @@ impl TokenMachine {
     #[cfg(test)]
     pub(crate) fn is_initialized(&self) -> bool {
         matches!(self.init, Init::Loaded)
+    }
+
+    /// Whether a `LoadStored` is outstanding (for any purpose).
+    #[cfg(test)]
+    pub(crate) fn load_outstanding(&self) -> bool {
+        self.load_out
+    }
+
+    /// Whether the commit guard is on.
+    #[cfg(test)]
+    pub(crate) fn is_cross_tab(&self) -> bool {
+        self.cross_tab
+    }
+
+    /// The reload waiting for the storage read, if any.
+    #[cfg(test)]
+    pub(crate) fn reload(&self) -> Option<&Reload> {
+        self.reload.as_ref()
     }
 
     /// The refresh (or grant persist) in flight.
@@ -910,6 +1035,7 @@ impl TokenMachine {
                 let current = self.tokens.clone();
                 self.complete(op, Ok(OpOk::Current(current)));
             }
+            Command::Reload { op } => self.cmd_reload(now, op),
             Command::StartAutoRefresh { op, config } => {
                 self.start_auto_refresh(now, config);
                 self.complete(op, Ok(OpOk::Unit));
@@ -1016,7 +1142,55 @@ impl TokenMachine {
                 Stage::Persisting { .. } if self.kind != TokenKind::OAuthGrant => {
                     return Err("a session machine is waiting for a persist".to_string());
                 }
+                Stage::Verifying(_) if !self.cross_tab => {
+                    return Err("a commit guard read outside cross-tab mode".to_string());
+                }
+                // A fresh verify read is out, or one is awaited.
+                Stage::Verifying(verify) if verify.fresh && !self.load_out => {
+                    return Err("a fresh commit guard read with no LoadStored out".to_string());
+                }
                 _ => {}
+            }
+        }
+        if self.cross_tab && self.kind != TokenKind::UserSession {
+            return Err("cross-tab mode on a grant machine".to_string());
+        }
+
+        // Storage reads: a reload waits only while a read is out; the lazy
+        // load is a read.
+        if self.reload.is_some() && !self.load_out {
+            return Err("a reload waiting with no LoadStored out".to_string());
+        }
+        if self.init.is_loading() && !self.load_out {
+            return Err("Loading with no LoadStored out".to_string());
+        }
+        // Reload callers wait only for a `Path::Reload` refresh.
+        if !self.reload_ops.is_empty() {
+            let reloads = self
+                .queue
+                .iter()
+                .filter(|w| {
+                    matches!(
+                        w,
+                        Waiter::Stored {
+                            path: Path::Reload,
+                            ..
+                        }
+                    )
+                })
+                .count()
+                + usize::from(matches!(
+                    self.flight.as_ref().map(|f| &f.holder),
+                    Some(Holder::Stored {
+                        path: Path::Reload,
+                        ..
+                    })
+                ));
+            if reloads == 0 {
+                return Err(format!(
+                    "{} reload callers waiting with no reload refresh",
+                    self.reload_ops.len()
+                ));
             }
         }
 
