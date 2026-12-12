@@ -76,6 +76,10 @@ serde_json.workspace = true
 # Runs the token machine's deterministic scenario tests on wasm32 under Node
 # (`make wasm-test-machine`).
 wasm-bindgen-test = "0.3"
+# The browser suite (`tests/browser.rs`, `make wasm-test-browser`): awaiting
+# JS promises and racing an event against a timeout.
+wasm-bindgen-futures.workspace = true
+futures-util.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # The integration suites and the native unit tests (a runtime, HTTP mocks).
