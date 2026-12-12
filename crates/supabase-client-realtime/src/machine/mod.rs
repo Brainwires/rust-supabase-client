@@ -401,9 +401,11 @@ struct Tokens {
     /// when no slot was ever observed (no session is followed),
     /// `Some(None)` when the slot exists but holds no token (signed out).
     session: Option<Option<String>>,
-    /// Managed token last applied to the channels (`set_auth` or the
-    /// heartbeat sync), the old `synced_token`: the heartbeat pushes the
-    /// managed token to the joined channels only when it differs.
+    /// Managed token last applied to the channels (`set_auth`, the
+    /// heartbeat sync, or a join that carried it while every `Joined`
+    /// channel already held it), the old `synced_token`: the heartbeat
+    /// pushes the managed token to the joined channels only when it
+    /// differs.
     synced: Option<String>,
 }
 
@@ -418,6 +420,9 @@ pub(crate) struct Machine {
     reconnect: ReconnectConfig,
     /// API key: the token of last resort once a session slot exists.
     api_key: String,
+    /// `RealtimeConfig::auto_connect`: a `Subscribe` while Disconnected or
+    /// GaveUp starts the connection itself instead of failing.
+    auto_connect: bool,
     /// Connection state.
     conn: ConnState,
     /// Number of connections established so far (replaces `conn_gen`):
@@ -453,12 +458,13 @@ pub(crate) struct Machine {
 
 impl Machine {
     /// A disconnected machine configured from `config` (heartbeat interval,
-    /// reconnect schedule, API key).
+    /// reconnect schedule, API key, auto-connect).
     pub(crate) fn new(config: &RealtimeConfig) -> Self {
         Self {
             heartbeat_interval: config.heartbeat_interval,
             reconnect: config.reconnect.clone(),
             api_key: config.api_key.clone(),
+            auto_connect: config.auto_connect,
             conn: ConnState::Disconnected,
             conn_gen: 0,
             next_ref: 1,

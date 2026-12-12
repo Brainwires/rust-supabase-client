@@ -100,7 +100,8 @@ impl ChannelSm {
 }
 
 /// Whether `from → to` is an edge of the documented channel state graph
-/// (invariant 7). `Leaving` has no edges: the machine never enters it.
+/// (invariant 7). `Leaving` (deprecated) has no edges: the machine never
+/// enters it.
 fn transition_allowed(from: ChannelState, to: ChannelState) -> bool {
     use ChannelState::{Closed, Errored, Joined, Joining};
     matches!(
@@ -136,7 +137,10 @@ impl Machine {
     /// being established (Connecting, Backoff) the channel is registered
     /// `Closed` and joined on `connected`; while Disconnected or GaveUp
     /// nobody will connect, so it fails with `ConnectionClosed` without
-    /// registering (`channel_lifecycle_and_double_connect`).
+    /// registering (`channel_lifecycle_and_double_connect`), unless
+    /// `auto_connect` is on: then the channel is registered and an initial
+    /// connect starts (`ConnectKind::Auto`),
+    /// whose failure fails the subscribe with the connect error.
     pub(super) fn cmd_subscribe(
         &mut self,
         now: Now,
@@ -151,7 +155,8 @@ impl Machine {
             self.complete(op, Err(RealtimeError::ChannelAlreadyExists(topic)));
             return;
         }
-        if matches!(self.conn, ConnState::Disconnected | ConnState::GaveUp) {
+        let idle = matches!(self.conn, ConnState::Disconnected | ConnState::GaveUp);
+        if idle && !self.auto_connect {
             debug!(topic = %topic, state = ?self.conn, "Subscribe while not connecting; refused");
             self.complete(op, Err(RealtimeError::ConnectionClosed));
             return;
@@ -190,6 +195,9 @@ impl Machine {
         if self.is_open() {
             self.send_join(now, id);
         } else {
+            if idle {
+                self.start_auto_connect();
+            }
             debug!(?id, state = ?self.conn, "Subscribe while connecting; join deferred");
         }
     }
@@ -234,6 +242,7 @@ impl Machine {
                     self.complete(sub, Err(RealtimeError::ChannelNotFound(topic)));
                 }
             }
+            #[allow(deprecated)]
             ChannelState::Leaving => {
                 // Never entered by the machine; treated like Closed.
                 self.unregister(id);
@@ -356,6 +365,7 @@ impl Machine {
         let Some(sm) = self.channels.get_mut(&id) else {
             return;
         };
+        let managed_join_token = managed.clone();
         let token = managed
             .or_else(|| sm.token.clone())
             .unwrap_or_else(|| self.api_key.clone());
@@ -377,6 +387,7 @@ impl Machine {
         let timeout = sm.timeout;
         let topic = sm.topic.clone();
         self.set_state(id, ChannelState::Joining);
+        self.seed_synced_token(managed_join_token);
         let timer = self.timers.arm(
             deadline(now, timeout),
             TimerKind::JoinTimeout {
@@ -628,6 +639,7 @@ impl Machine {
     /// next backoff, as the old client did. An in-flight join is withdrawn;
     /// a first subscribe then completes Ok like a timed-out one would (the
     /// channel stays and retries).
+    #[allow(deprecated)] // `ChannelState::Leaving`
     pub(super) fn on_phx_error(&mut self, now: Now, msg: &PhoenixMessage) {
         let Some(&id) = self.topics.get(&msg.topic) else {
             return;
@@ -671,6 +683,7 @@ impl Machine {
     /// After a (re)connect: rejoin every registered channel whose last join
     /// belongs to an older connection (joined, errored, closed by
     /// `Disconnect`, or subscribed while connecting), in subscription order.
+    #[allow(deprecated)] // `ChannelState::Leaving`
     pub(super) fn rejoin_channels_on_connected(&mut self, now: Now) {
         let conn_gen = self.conn_gen;
         let due: Vec<ChannelId> = self
@@ -690,6 +703,7 @@ impl Machine {
     /// stays registered for the next `Connect`. A first subscribe still
     /// waiting (in flight or deferred) completes with `ConnectionClosed`
     /// and is unregistered, as its lost reply made it in the old client.
+    #[allow(deprecated)] // `ChannelState::Leaving`
     pub(super) fn close_channels_on_disconnect(&mut self) {
         let ids: Vec<ChannelId> = self.channels.keys().copied().collect();
         for id in ids {
@@ -729,22 +743,36 @@ impl Machine {
                 );
             }
         }
-        self.fail_deferred_subscribes();
+        self.fail_deferred_subscribes(None);
     }
 
     /// The connection a deferred subscribe waited for will not come
     /// (initial connect failed, reconnect given up, disconnect): complete
-    /// it with `ConnectionClosed` and unregister the channel.
-    pub(super) fn fail_deferred_subscribes(&mut self) {
+    /// it with `ConnectionClosed`, or with `error` when the failed connect
+    /// was the subscribes' own (auto-connect: the last deferred subscribe,
+    /// in subscription order, gets `error` itself, the others a
+    /// [`RealtimeError::duplicate`] of it), and
+    /// unregister the channel.
+    pub(super) fn fail_deferred_subscribes(&mut self, error: Option<RealtimeError>) {
         let ids: Vec<ChannelId> = self
             .channels
             .values()
             .filter(|sm| sm.subscribe_op.is_some())
             .map(|sm| sm.id)
             .collect();
-        for id in ids {
-            let op = self.unregister(id).subscribe_op.expect("filtered");
-            self.complete(op, Err(RealtimeError::ConnectionClosed));
+        let mut error = error;
+        for (i, id) in ids.iter().enumerate() {
+            let op = self.unregister(*id).subscribe_op.expect("filtered");
+            let err = match error.take() {
+                None => RealtimeError::ConnectionClosed,
+                Some(err) if i + 1 == ids.len() => err,
+                Some(err) => {
+                    let copy = err.duplicate();
+                    error = Some(err);
+                    copy
+                }
+            };
+            self.complete(op, Err(err));
         }
     }
 
@@ -795,6 +823,31 @@ impl Machine {
         debug!("Access token changed; updating realtime channels");
         self.apply_token(&token);
         self.tokens.synced = Some(token);
+    }
+
+    /// A join just went out carrying the managed `token` (`None`: it
+    /// carried no managed token): record it as synced when every `Joined`
+    /// channel already holds it, so the next heartbeat does not push to
+    /// each channel the token it joined with. A `Joined` channel holding
+    /// another token (an older managed one, its own, or one from
+    /// `update_access_token`) keeps the heartbeat push, as before. A
+    /// `Joining` channel needs nothing here: its join reply pushes the
+    /// current managed token when it differs from the one it joined with.
+    fn seed_synced_token(&mut self, token: Option<String>) {
+        let Some(token) = token else {
+            return;
+        };
+        if self.tokens.synced.as_deref() == Some(token.as_str()) {
+            return;
+        }
+        let all_hold_it = self
+            .channels
+            .values()
+            .filter(|sm| sm.state == ChannelState::Joined)
+            .all(|sm| sm.token.as_deref() == Some(token.as_str()));
+        if all_hold_it {
+            self.tokens.synced = Some(token);
+        }
     }
 
     /// Put `token` in every registered channel and, while Open, push it to
@@ -904,6 +957,7 @@ impl Machine {
     /// pending, rejoin deadlines belong to registered Errored channels,
     /// a first subscribe is only pending before its first outcome, and no
     /// transition left the documented graph.
+    #[allow(deprecated)] // `ChannelState::Leaving`
     pub(super) fn check_channel_invariants(&self) -> Result<(), String> {
         if let Some(violation) = &self.bad_transition {
             return Err(format!("channel transition outside the graph: {violation}"));

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-12
+
+### Added
+
+- realtime: `RealtimeConfig::with_auto_connect(true)` (field `auto_connect`, default `false`): `subscribe()` on a client that is not connected (never connected, after `disconnect()`, or after the reconnect gave up) registers the channel, opens the connection itself and joins once it is open, like realtime-js `channel.subscribe()`. If that connection attempt fails, the subscribe returns the connect error and the channel is not registered. The default is unchanged: such a `subscribe()` fails with `ConnectionClosed`.
+
+### Deprecated
+
+- realtime: `ChannelState::Leaving`. It is never entered since 0.5.1 (unsubscribing goes straight to `Closed`) and will be removed in 0.6.0.
+
+### Changed
+
+- realtime: with a followed session token (`with_session_token` / `client.realtime()`), the first heartbeat no longer re-sends an `access_token` frame carrying the token every channel already joined with. A changed token is still pushed on the next heartbeat.
+
+### Documentation
+
+- realtime: `RealtimeChannel::update_access_token` and `RealtimeClient::set_auth` state the token precedence. A client-wide token (`set_auth`, or the followed session token) overwrites a channel's own token at the next sync or rejoin, as realtime-js `setAuth` does.
+
 ## [0.5.1] - 2026-12-12
 
 ### Changed

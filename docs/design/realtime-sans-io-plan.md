@@ -177,3 +177,4 @@ Cargo features unify across the dependency graph and must be purely additive.
    token that every channel already joined with (the old `synced_token` starts empty). Seed the synced
    token when joins go out. This changes observable frames, so update the hardening test that pins it.
 5. ~~Consider dropping data frames (broadcast/postgres_changes/system) whose join_ref belongs to a previous join.~~ **Decided 2026-12-12: no.** realtime-js delivers them (its `isMember` filters only lifecycle events), and dropping them could silently lose server events in flight across a rejoin. Items 1–4 shipped in 0.5.2.
+6. 0.6.0: when auto-connect becomes the default, let `connect()` called during an in-flight auto-connect wait for and return that connection's real outcome (today it returns Ok immediately, the usual connect-in-progress no-op).

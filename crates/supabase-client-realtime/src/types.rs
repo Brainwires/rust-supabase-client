@@ -36,12 +36,17 @@ pub enum ChannelState {
     /// Joined and receiving messages.
     Joined,
     /// A `phx_leave` is in flight.
+    #[deprecated(
+        since = "0.5.2",
+        note = "never entered since 0.5.1: unsubscribing goes straight to Closed; will be removed in 0.6.0"
+    )]
     Leaving,
     /// The join failed or the channel errored; it may be retried.
     Errored,
 }
 
 impl fmt::Display for ChannelState {
+    #[allow(deprecated)] // `Leaving` keeps its name until it is removed.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Closed => write!(f, "closed"),
@@ -341,6 +346,9 @@ pub struct RealtimeConfig {
     /// [`RealtimeError::SendTimeout`](crate::RealtimeError::SendTimeout) and
     /// the client reconnects.
     pub send_timeout: Duration,
+    /// Connect on demand (default: `false`). See
+    /// [`with_auto_connect`](Self::with_auto_connect).
+    pub auto_connect: bool,
 }
 
 impl RealtimeConfig {
@@ -355,6 +363,7 @@ impl RealtimeConfig {
             headers: HashMap::new(),
             connect_timeout: Duration::from_secs(10),
             send_timeout: Duration::from_secs(10),
+            auto_connect: false,
         }
     }
 
@@ -412,6 +421,38 @@ impl RealtimeConfig {
         self.headers = headers;
         self
     }
+
+    /// Let `subscribe()` open the connection itself, like realtime-js
+    /// `channel.subscribe()` (default: `false`).
+    ///
+    /// With `true`, `ChannelBuilder::subscribe` on a client that is not
+    /// connected (never connected, after `disconnect()`, or after the
+    /// reconnect gave up) registers the channel, starts connecting as
+    /// `RealtimeClient::connect` would, and joins once the socket is open;
+    /// the call returns when the join is answered, as usual. Subscribes
+    /// issued while that connection is being opened share it. If the
+    /// connection cannot be opened, the waiting subscribes fail with the
+    /// connect error (the error `connect()` would have returned) and their
+    /// channels are not registered; nothing is retried. Calling
+    /// `connect()` while that connection is being opened returns `Ok(())`
+    /// at once, as it does during any connect in progress.
+    ///
+    /// With `false` (the default, and the behaviour before 0.5.2), such a
+    /// `subscribe()` fails with
+    /// [`RealtimeError::ConnectionClosed`](crate::RealtimeError::ConnectionClosed)
+    /// and registers nothing: call `connect()` first.
+    ///
+    /// ```
+    /// use supabase_client_realtime::RealtimeConfig;
+    ///
+    /// let config = RealtimeConfig::new("http://localhost:54321", "anon-key")
+    ///     .with_auto_connect(true);
+    /// assert!(config.auto_connect);
+    /// ```
+    pub fn with_auto_connect(mut self, auto_connect: bool) -> Self {
+        self.auto_connect = auto_connect;
+        self
+    }
 }
 
 /// Empty `url` and `api_key` (set them with [`with_url`](RealtimeConfig::with_url)
@@ -435,6 +476,7 @@ impl fmt::Debug for RealtimeConfig {
             .field("headers", &RedactedHeaders(&self.headers))
             .field("connect_timeout", &self.connect_timeout)
             .field("send_timeout", &self.send_timeout)
+            .field("auto_connect", &self.auto_connect)
             .finish()
     }
 }
@@ -536,6 +578,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)] // `ChannelState::Leaving`
     fn display_matches_the_wire_and_js_names() {
         let states = [
             (ChannelState::Closed, "closed"),

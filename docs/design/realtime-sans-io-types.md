@@ -70,6 +70,11 @@ pub(crate) enum Command {
   `connected`; it fails with `ConnectionClosed` and unregisters if that connect fails, gives up or is
   disconnected. While Disconnected/GaveUp it completes `Err(ConnectionClosed)` at once and registers
   nothing (today's behaviour, pinned by `channel_lifecycle_and_double_connect`).
+  Since 0.5.2, with `RealtimeConfig::with_auto_connect(true)` a Subscribe while Disconnected/GaveUp
+  registers the channel and starts a connection (`ConnectKind::Auto`, no user op); the join goes out
+  on `connected`; a failed auto-connect completes the deferred subscribes with the real connect error.
+  Since 0.5.2 the synced token is seeded when a join with the managed token leaves every Joined channel
+  holding it, so the first heartbeat sync no longer re-pushes an unchanged token.
 
 ## 4. Inputs from the driver
 ```rust
