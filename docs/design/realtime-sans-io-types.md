@@ -66,8 +66,10 @@ pub(crate) enum Command {
   callback.
 - Subscribing to a topic that is already registered completes with `ChannelAlreadyExists` and sends
   nothing (current behaviour).
-- `Subscribe` while disconnected registers the channel. Its join goes out on the next `connected`.
-  Completion semantics follow today's `subscribe()`; see §6.
+- `Subscribe` while Connecting/Backoff registers the channel (Closed) and joins on the next
+  `connected`; it fails with `ConnectionClosed` and unregisters if that connect fails, gives up or is
+  disconnected. While Disconnected/GaveUp it completes `Err(ConnectionClosed)` at once and registers
+  nothing (today's behaviour, pinned by `channel_lifecycle_and_double_connect`).
 
 ## 4. Inputs from the driver
 ```rust
@@ -134,8 +136,10 @@ Connection:
 
 Channel:
 - Join:
-  - send `phx_join` with the latest token (precedence: explicit channel token > `set_auth` > observed
-    session token > api key once a session slot exists);
+  - send `phx_join` with the latest token. Today's precedence is kept for parity: the managed token
+    (`set_auth` > observed session token > api key once a session slot exists) wins; the channel's own
+    token (`JoinSpec.access_token` / `UpdateChannelToken`) is used only when nothing is managed, and
+    `SetAuth` / heartbeat sync overwrite it; with neither, the api key;
   - arm a deadline at `now + timeout`.
 - Join reply `ok` with matching bindings → Joined, cancel rejoin, reset attempt, `Status(Subscribed)`.
   If the token changed since the join was sent → `Send(access_token)` immediately (0.4.1 fix).
