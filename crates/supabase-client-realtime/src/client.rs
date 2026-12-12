@@ -641,6 +641,7 @@ mod tests {
     /// `set_auth` while disconnected stores the token (no runtime is needed
     /// to build the client; the driver starts with the first operation).
     #[test]
+    #[cfg(not(target_arch = "wasm32"))] // a tokio runtime (native dev-dependency)
     fn test_set_auth_stores_token_while_disconnected() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -670,6 +671,7 @@ mod tests {
     /// and `set_auth` overrides it. (The heartbeat-time sync of a changed
     /// slot is a machine scenario: `session_token_changes_are_pushed_on_heartbeat`.)
     #[test]
+    #[cfg(not(target_arch = "wasm32"))] // a tokio runtime (native dev-dependency)
     fn test_session_token_is_followed() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

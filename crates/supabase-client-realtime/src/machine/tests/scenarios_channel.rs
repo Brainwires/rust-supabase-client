@@ -8,6 +8,11 @@
 //! channel snapshot deltas are checked once, in
 //! `snapshots_precede_the_outputs_that_depend_on_them`.
 
+// On wasm32 these scenarios run under `wasm-bindgen-test` in Node
+// (`make wasm-test-machine`); the import shadows the built-in `#[test]`.
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
 use std::time::Duration;
 
 use serde_json::json;

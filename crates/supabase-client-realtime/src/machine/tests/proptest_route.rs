@@ -1177,10 +1177,7 @@ fn check_presence_dispatches(
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: 512,
-        .. ProptestConfig::default()
-    })]
+    #![proptest_config(super::proptest_config(512))]
 
     /// Random interleavings of routed frames, broadcasts with and without
     /// ack, channel commands, connection events and clock movements keep

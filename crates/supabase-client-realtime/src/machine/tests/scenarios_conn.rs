@@ -1,6 +1,11 @@
 //! Connection lifecycle scenarios (brief §6 "Connection"), each running on
 //! the virtual clock with exact timestamps and exact output sequences.
 
+// On wasm32 these scenarios run under `wasm-bindgen-test` in Node
+// (`make wasm-test-machine`); the import shadows the built-in `#[test]`.
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
 use std::time::Duration;
 
 use serde_json::json;

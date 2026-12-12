@@ -351,10 +351,7 @@ fn run(config: RealtimeConfig, steps: Vec<Step>) -> Result<(), TestCaseError> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: 1024,
-        .. ProptestConfig::default()
-    })]
+    #![proptest_config(super::proptest_config(1024))]
 
     /// Random interleavings of inputs and clock movements keep the
     /// connection invariants (see the module docs).

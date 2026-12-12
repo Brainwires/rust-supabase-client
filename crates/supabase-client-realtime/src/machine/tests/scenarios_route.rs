@@ -7,6 +7,11 @@
 //! the driver's business (phase 4), so the panic tests port as ordering
 //! tests.
 
+// On wasm32 these scenarios run under `wasm-bindgen-test` in Node
+// (`make wasm-test-machine`); the import shadows the built-in `#[test]`.
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
 use serde_json::{json, Value};
 
 use super::harness::{ms, secs, spec, Harness, JOIN_TIMEOUT};

@@ -720,10 +720,7 @@ fn run(config: RealtimeConfig, steps: Vec<Step>) -> Result<(), TestCaseError> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: 768,
-        .. ProptestConfig::default()
-    })]
+    #![proptest_config(super::proptest_config(768))]
 
     /// Random interleavings of channel commands, server frames, connection
     /// events and clock movements keep the channel invariants (see the

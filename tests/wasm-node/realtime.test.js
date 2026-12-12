@@ -1,5 +1,6 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
+const net = require('node:net');
 
 const { WasmSupabaseClient } = require('../../pkg/node/supabase_client_wasm.js');
 
@@ -26,6 +27,52 @@ describe('Realtime client', () => {
     });
     realtime.free();
     client.free();
+  });
+
+  it('disconnect during a connect tears down the half-open socket', async () => {
+    // A TCP server that accepts the connection but never answers the
+    // WebSocket upgrade, so the connect stays in flight.
+    const sockets = [];
+    let accepted;
+    const acceptedP = new Promise((resolve) => { accepted = resolve; });
+    const server = net.createServer((socket) => {
+      sockets.push(socket);
+      socket.on('error', () => {});
+      accepted(socket);
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    try {
+      const client = new WasmSupabaseClient(`http://127.0.0.1:${port}`, TEST_KEY);
+      const realtime = client.realtime();
+      const connecting = realtime.connect();
+      const socket = await acceptedP;
+      const closed = new Promise((resolve) => socket.on('close', resolve));
+
+      await realtime.disconnect();
+      // The abandoned connect reports the disconnect...
+      await assert.rejects(connecting, (err) => {
+        assert.equal(err.name, 'RealtimeError');
+        return true;
+      });
+      assert.equal(realtime.isConnected(), false);
+      // ...and the client closes the half-open socket instead of leaking it
+      // (and its event handlers) until the process exits.
+      let timer;
+      const timedOut = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('socket not closed after disconnect')), 5000);
+      });
+      try {
+        await Promise.race([closed, timedOut]);
+      } finally {
+        clearTimeout(timer);
+      }
+      realtime.free();
+      client.free();
+    } finally {
+      for (const s of sockets) s.destroy();
+      await new Promise((resolve) => server.close(resolve));
+    }
   });
 
   it('realtime() returns handles to the same client', () => {
