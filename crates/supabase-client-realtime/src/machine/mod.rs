@@ -12,13 +12,15 @@
 //!
 //! Phase 1 implements the connection lifecycle: connect / disconnect,
 //! heartbeat, reconnect backoff, refs, the pending-reply table and the
-//! session-token observation. Channels (phase 2) and routing (phase 3) are
-//! marked `// phase 2` / `// phase 3` where their hooks already exist.
+//! session-token observation. Phase 2 adds the channel lifecycle (join,
+//! rejoin, leave, errors, close, token sync; see `channel.rs`). Routing
+//! (phase 3) is marked `// phase 3` where its hooks already exist.
 
 // Nothing outside this module uses the machine until phase 4 wires the
 // drivers onto it; until then every item here is unused by the crate.
 #![allow(dead_code)]
 
+mod channel;
 mod conn;
 mod timers;
 
@@ -33,11 +35,12 @@ use tracing::{debug, trace};
 
 use crate::error::RealtimeError;
 use crate::types::{
-    BroadcastConfig, PhoenixMessage, PostgresChangePayload, PostgresChangesEvent,
+    BroadcastConfig, ChannelState, PhoenixMessage, PostgresChangePayload, PostgresChangesEvent,
     PostgresChangesFilter, PresenceConfig, PresenceMeta, PresenceState, RealtimeConfig,
     ReconnectConfig, SubscriptionStatus,
 };
 
+pub(crate) use channel::ChannelSm;
 pub(crate) use conn::{ConnState, LostReason};
 pub(crate) use timers::{TimerId, TimerKind, Timers};
 
@@ -86,8 +89,10 @@ pub(crate) struct JoinSpec {
     pub postgres_changes: Vec<PostgresChangesFilter>,
     /// Private channel (RLS-authorized join).
     pub private: bool,
-    /// Access token given for this channel explicitly; it takes precedence
-    /// over the client-level tokens.
+    /// Access token the channel was built with (the handle's snapshot of
+    /// the client token, like today's `ChannelBuilder::access_token`). It
+    /// is the join token while the client manages none (no `set_auth`, no
+    /// session slot); see [`Machine::managed_token`].
     pub access_token: Option<String>,
 }
 
@@ -134,7 +139,7 @@ pub(crate) enum Command {
         /// Pending result.
         op: OpId,
     },
-    /// Register a channel and join it. // phase 2
+    /// Register a channel and join it.
     Subscribe {
         /// Pending result; completes with `OpOk::Subscribed`.
         op: OpId,
@@ -147,7 +152,7 @@ pub(crate) enum Command {
         /// Join (and ack) timeout of the channel.
         timeout: Duration,
     },
-    /// Leave and unregister a channel (also `remove_channel` / `remove_all`). // phase 2
+    /// Leave and unregister a channel (also `remove_channel` / `remove_all`).
     Unsubscribe {
         /// Pending result.
         op: OpId,
@@ -181,14 +186,14 @@ pub(crate) enum Command {
         /// Channel to untrack on.
         channel: ChannelId,
     },
-    /// Set (or clear) the client-level access token. // phase 2
+    /// Set (or clear) the client-level access token.
     SetAuth {
         /// Pending result.
         op: OpId,
         /// New token; `None` clears the `set_auth` override.
         token: Option<String>,
     },
-    /// Set one channel's explicit access token. // phase 2
+    /// Set one channel's explicit access token.
     UpdateChannelToken {
         /// Pending result.
         op: OpId,
@@ -253,7 +258,25 @@ pub(crate) enum SnapshotDelta {
     /// The connection became usable (entering Open) or stopped being usable
     /// (leaving Open, for any reason).
     Connected(bool),
-    // phase 2: Channel { channel, state }
+    /// A channel was registered under `topic` (it shows up in `channels()`).
+    ChannelRegistered {
+        /// The new channel.
+        channel: ChannelId,
+        /// Its topic.
+        topic: String,
+    },
+    /// A channel's state changed.
+    Channel {
+        /// The channel.
+        channel: ChannelId,
+        /// Its new state.
+        state: ChannelState,
+    },
+    /// A channel was unregistered (unsubscribed, rejected join, `phx_close`).
+    ChannelUnregistered {
+        /// The channel.
+        channel: ChannelId,
+    },
     // phase 3: Presence { channel, state }
 }
 
@@ -287,7 +310,7 @@ pub(crate) enum Output {
         /// The event.
         event: DispatchEvent,
     },
-    /// Run a channel's status callback. // phase 2
+    /// Run a channel's status callback.
     Status {
         /// The channel.
         channel: ChannelId,
@@ -306,7 +329,7 @@ pub(crate) enum Output {
 /// with. Heartbeat replies are tracked in [`ConnState::Open`] instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Pending {
-    /// A `phx_join`. // phase 2
+    /// A `phx_join`.
     Join {
         /// Channel being joined.
         channel: ChannelId,
@@ -352,12 +375,16 @@ fn parse_ref(text: &str) -> Option<u64> {
 /// The access tokens the machine knows about.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Tokens {
-    /// Token given with `set_auth`. // phase 2 stores it
+    /// Token given with `set_auth`.
     set_auth: Option<String>,
     /// The followed session slot, as last observed by the driver: `None`
     /// when no slot was ever observed (no session is followed),
     /// `Some(None)` when the slot exists but holds no token (signed out).
     session: Option<Option<String>>,
+    /// Managed token last applied to the channels (`set_auth` or the
+    /// heartbeat sync), the old `synced_token`: the heartbeat pushes the
+    /// managed token to the joined channels only when it differs.
+    synced: Option<String>,
 }
 
 // ── Machine ───────────────────────────────────────────────────────────────────
@@ -375,7 +402,7 @@ pub(crate) struct Machine {
     conn: ConnState,
     /// Number of connections established so far (replaces `conn_gen`):
     /// a channel whose last join belongs to an older connection is
-    /// rejoined on `connected`. // phase 2 reads it
+    /// rejoined on `connected`.
     conn_gen: u64,
     /// The ref the next outgoing frame gets. Starts at 1 like `RefCounter`
     /// and never resets, so refs are unique across reconnects.
@@ -387,10 +414,21 @@ pub(crate) struct Machine {
     timers: Timers,
     /// Access tokens.
     tokens: Tokens,
+    /// Registered channels by identity (insertion order = subscription
+    /// order, which every per-channel loop follows).
+    channels: BTreeMap<ChannelId, ChannelSm>,
+    /// The current channel of each registered topic (frames route by
+    /// topic to it; a removed topic's late frames find nothing).
+    topics: BTreeMap<String, ChannelId>,
+    /// The next `ChannelId`; never reused.
+    next_channel_id: u64,
     /// Outputs not yet drained by the driver, in causal order.
     outputs: VecDeque<Output>,
     /// `now` of the last `handle_timeout` call, for invariant 8.
     last_timeout_now: Now,
+    /// The first channel state transition that left the documented graph
+    /// (invariant 7), if any ever did.
+    bad_transition: Option<String>,
 }
 
 impl Machine {
@@ -407,8 +445,12 @@ impl Machine {
             pending: BTreeMap::new(),
             timers: Timers::new(),
             tokens: Tokens::default(),
+            channels: BTreeMap::new(),
+            topics: BTreeMap::new(),
+            next_channel_id: 1,
             outputs: VecDeque::new(),
             last_timeout_now: Duration::ZERO,
+            bad_transition: None,
         }
     }
 
@@ -419,15 +461,26 @@ impl Machine {
         match cmd {
             Command::Connect { op } => self.cmd_connect(now, op),
             Command::Disconnect { op } => self.cmd_disconnect(now, op),
-            // phase 2
-            Command::Subscribe { op, .. }
-            | Command::Unsubscribe { op, .. }
-            | Command::SetAuth { op, .. }
-            | Command::UpdateChannelToken { op, .. } => self.not_yet_implemented(op),
+            Command::Subscribe {
+                op,
+                topic,
+                join,
+                bindings,
+                timeout,
+            } => self.cmd_subscribe(now, op, topic, join, bindings, timeout),
+            Command::Unsubscribe { op, channel } => self.cmd_unsubscribe(now, op, channel),
+            Command::SetAuth { op, token } => self.cmd_set_auth(now, op, token),
+            Command::UpdateChannelToken { op, channel, token } => {
+                self.cmd_update_channel_token(now, op, channel, token)
+            }
+            Command::Track {
+                op,
+                channel,
+                payload,
+            } => self.cmd_track(now, op, channel, payload),
+            Command::Untrack { op, channel } => self.cmd_untrack(now, op, channel),
             // phase 3
-            Command::Broadcast { op, .. }
-            | Command::Track { op, .. }
-            | Command::Untrack { op, .. } => self.not_yet_implemented(op),
+            Command::Broadcast { op, .. } => self.not_yet_implemented(op),
         }
     }
 
@@ -451,16 +504,17 @@ impl Machine {
     /// is not Open (a race with a close the machine already decided) and
     /// frames nothing waits for are dropped.
     pub(crate) fn handle_frame(&mut self, now: Now, msg: PhoenixMessage) {
-        let _ = now;
         if !self.is_open() {
             debug!(topic = %msg.topic, event = %msg.event, "Frame while not open; dropped");
             return;
         }
         trace!(topic = %msg.topic, event = %msg.event, "Frame");
         match msg.event.as_str() {
-            "phx_reply" => self.on_reply(msg),
+            "phx_reply" => self.on_reply(now, msg),
+            "phx_close" => self.on_phx_close(&msg),
+            "phx_error" => self.on_phx_error(now, &msg),
             // phase 3: postgres_changes, broadcast, presence_state,
-            // presence_diff, phx_close, phx_error, system
+            // presence_diff, system
             other => trace!(event = other, "Unhandled event type"),
         }
     }
@@ -474,10 +528,10 @@ impl Machine {
             match kind {
                 TimerKind::Heartbeat => self.on_heartbeat_deadline(now, id),
                 TimerKind::Backoff => self.on_backoff_deadline(now, id),
-                // phase 2
-                TimerKind::JoinTimeout { .. } | TimerKind::Rejoin { .. } => {
-                    debug!(?kind, "Timer kind not yet implemented");
+                TimerKind::JoinTimeout { channel, reference } => {
+                    self.on_join_timeout(now, id, channel, reference)
                 }
+                TimerKind::Rejoin { channel } => self.on_rejoin_deadline(now, id, channel),
                 // phase 3
                 TimerKind::AckTimeout { .. } => {
                     debug!(?kind, "Timer kind not yet implemented");
@@ -489,7 +543,8 @@ impl Machine {
     /// The driver polled the followed session slot. `token` is the slot's
     /// content: `None` means the slot exists but holds no token (signed
     /// out), which makes the API key the token to use. Syncing a changed
-    /// token to joined channels happens on the heartbeat. // phase 2
+    /// token to joined channels happens on the heartbeat
+    /// (`sync_managed_token`), as in the old client.
     pub(crate) fn observe_session_token(&mut self, now: Now, token: Option<String>) {
         let _ = now;
         if self.tokens.session.as_ref() != Some(&token) {
@@ -543,9 +598,30 @@ impl Machine {
         }
     }
 
+    /// The token last applied to the channels by `set_auth` or the
+    /// heartbeat sync.
+    pub(crate) fn synced_token(&self) -> Option<&str> {
+        self.tokens.synced.as_deref()
+    }
+
     /// The pending replies, by ref.
     pub(crate) fn pending(&self) -> &BTreeMap<u64, Pending> {
         &self.pending
+    }
+
+    /// The registered channels, in subscription order.
+    pub(crate) fn channels(&self) -> &BTreeMap<ChannelId, ChannelSm> {
+        &self.channels
+    }
+
+    /// A registered channel.
+    pub(crate) fn channel(&self, id: ChannelId) -> Option<&ChannelSm> {
+        self.channels.get(&id)
+    }
+
+    /// The current channel registered under `topic`.
+    pub(crate) fn channel_by_topic(&self, topic: &str) -> Option<&ChannelSm> {
+        self.topics.get(topic).and_then(|id| self.channels.get(id))
     }
 
     /// The armed deadlines.
@@ -587,7 +663,7 @@ impl Machine {
 
     /// Route a `phx_reply`: heartbeat acks by ref on the `phoenix` topic,
     /// everything else through the pending table.
-    fn on_reply(&mut self, msg: PhoenixMessage) {
+    fn on_reply(&mut self, now: Now, msg: PhoenixMessage) {
         if msg.topic == "phoenix" {
             self.on_heartbeat_reply(&msg);
             return;
@@ -602,24 +678,27 @@ impl Machine {
         };
         self.timers.cancel(pending.timer());
         match pending {
-            // phase 2: join reply (ok / error / binding mismatch)
-            Pending::Join { .. } => debug!(reference, "Join reply handling not yet implemented"),
+            Pending::Join { channel, .. } => self.on_join_reply(now, channel, reference, &msg),
             // phase 3: ack reply (ok → Complete(Ok), error → ServerError)
             Pending::Ack { op, .. } => self.not_yet_implemented(op),
         }
     }
 
     /// Fail every pending reply because the connection went away (lost or
-    /// intentionally closed): acks complete with `ConnectionClosed`, their
+    /// intentionally closed): acks complete with `ConnectionClosed`, an
+    /// in-flight join fails as the old `fail_join` did (a first subscribe
+    /// completes with `ConnectionClosed` and is unregistered, a rejoin
+    /// leaves the channel Errored for the next connection), and their
     /// deadlines are cancelled.
     fn fail_pending(&mut self) {
         let pending = std::mem::take(&mut self.pending);
         for (reference, entry) in pending {
             self.timers.cancel(entry.timer());
             match entry {
-                // phase 2: the channel's in-flight join fails (Errored or
-                // unregistered, per the first-subscribe / rejoin rules).
-                Pending::Join { .. } => debug!(reference, "Join failed: connection closed"),
+                Pending::Join { channel, .. } => {
+                    debug!(reference, ?channel, "Join failed: connection closed");
+                    self.fail_join_on_loss(channel);
+                }
                 Pending::Ack { op, .. } => self.complete(op, Err(RealtimeError::ConnectionClosed)),
             }
         }
@@ -628,12 +707,14 @@ impl Machine {
     // ── Invariants (brief §8) ─────────────────────────────────────────────
 
     /// Check the structural invariants the machine can see on its own
-    /// (5, 6 and 8 of the brief, plus internal consistency). Invariants 3
-    /// (no `Send` while not Open) and 4 (every `OpId` completes exactly
-    /// once) are about the output stream and are checked by the test
-    /// harness. Returns a description of the first violation.
+    /// (1, 5, 6, 7 and 8 of the brief, plus internal consistency).
+    /// Invariants 2 (the token on every join / access_token frame), 3 (no
+    /// `Send` while not Open) and 4 (every `OpId` completes exactly once)
+    /// are about the output stream and are checked by the test harness.
+    /// Returns a description of the first violation.
     pub(crate) fn check_invariants(&self) -> Result<(), String> {
         self.timers.check_consistency()?;
+        self.check_channel_invariants()?;
 
         // 5: pending replies belong to an Open connection.
         if !self.is_open() && !self.pending.is_empty() {
@@ -668,21 +749,44 @@ impl Machine {
                         }
                     }
                 }
-                TimerKind::JoinTimeout { reference, .. } | TimerKind::AckTimeout { reference } => {
+                TimerKind::JoinTimeout { channel, reference } => {
                     match self.pending.get(reference) {
-                        Some(entry) if entry.timer() == id => {}
-                        _ => {
+                        Some(Pending::Join {
+                            channel: pending_channel,
+                            timer,
+                        }) if *timer == id && pending_channel == channel => {}
+                        other => {
                             return Err(format!(
-                                "reply timer {id:?} for ref {reference} without a pending entry"
+                                "join timer {id:?} for ref {reference} of {channel:?} does not match its pending entry {other:?}"
                             ));
                         }
                     }
                 }
-                // phase 2: registered and Errored channel
+                TimerKind::AckTimeout { reference } => match self.pending.get(reference) {
+                    Some(entry @ Pending::Ack { .. }) if entry.timer() == id => {}
+                    other => {
+                        return Err(format!(
+                            "ack timer {id:?} for ref {reference} does not match its pending entry {other:?}"
+                        ));
+                    }
+                },
                 TimerKind::Rejoin { channel } => {
-                    return Err(format!(
-                        "rejoin timer for {channel:?} before channels exist"
-                    ));
+                    if !self.is_open() {
+                        return Err(format!(
+                            "rejoin timer for {channel:?} while {:?}",
+                            self.conn
+                        ));
+                    }
+                    match self.channels.get(channel) {
+                        Some(sm)
+                            if sm.state == ChannelState::Errored && sm.rejoin_timer == Some(id) => {
+                        }
+                        other => {
+                            return Err(format!(
+                                "rejoin timer {id:?} for {channel:?} without a registered Errored channel holding it: {other:?}"
+                            ));
+                        }
+                    }
                 }
             }
         }

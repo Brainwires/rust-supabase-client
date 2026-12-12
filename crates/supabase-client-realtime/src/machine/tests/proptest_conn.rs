@@ -191,8 +191,8 @@ fn check(
             Output::OpenSocket => prop_assert!(!oracle.open, "OpenSocket while open"),
             Output::CloseSocket => prop_assert!(!oracle.open, "CloseSocket while still open"),
             Output::Complete { .. } => {}
-            other @ (Output::Dispatch { .. } | Output::Status { .. }) => {
-                prop_assert!(false, "channel output before phase 2: {:?}", other);
+            other @ (Output::Dispatch { .. } | Output::Status { .. } | Output::Snapshot(_)) => {
+                prop_assert!(false, "channel output without channels: {:?}", other);
             }
         }
     }

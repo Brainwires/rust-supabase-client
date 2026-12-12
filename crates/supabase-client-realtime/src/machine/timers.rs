@@ -26,7 +26,7 @@ pub(crate) enum TimerKind {
     /// Reconnect backoff elapsed: open the socket again. Exactly one exists
     /// while in Backoff.
     Backoff,
-    /// A `phx_join` with this ref was not answered. // phase 2
+    /// A `phx_join` with this ref was not answered.
     JoinTimeout {
         /// Channel the join belongs to.
         channel: ChannelId,
@@ -38,7 +38,7 @@ pub(crate) enum TimerKind {
         /// Ref of the broadcast.
         reference: u64,
     },
-    /// Rejoin backoff of an Errored channel elapsed. // phase 2
+    /// Rejoin backoff of an Errored channel elapsed.
     Rejoin {
         /// Channel to rejoin.
         channel: ChannelId,

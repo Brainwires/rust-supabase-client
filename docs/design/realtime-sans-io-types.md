@@ -200,6 +200,16 @@ Broadcast send:
 8. `poll_timeout()` is `None` iff no deadlines are armed. It is never earlier than the last `now` for a
    deadline that was already handled.
 
+## 8b. Decisions recorded during phase 2
+- `ChannelState::Leaving` is never entered: a leave is one synchronous machine step (straight to
+  Closed). The public enum keeps the variant.
+- `SnapshotDelta` has `ChannelRegistered { channel, topic }`, `Channel { channel, state }`,
+  `ChannelUnregistered { channel }` and `Connected(bool)`.
+- `phx_error` during an in-flight first join behaves like a join timeout (withdraw, ChannelError,
+  rejoin backoff, subscribe completes Ok).
+- A machine `Send` cannot fail synchronously; write failures surface as `connection_lost`, after which
+  rejoins carry the current token (replaces the old failed-push `synced_token` reset).
+
 ## 9. File layout
 ```
 src/machine/mod.rs        Machine struct, entry points, poll_output/poll_timeout, invariants

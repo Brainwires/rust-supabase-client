@@ -3,7 +3,9 @@
 //!
 //! Replaces the old client's `connected`, `reader_gen`,
 //! `intentional_disconnect`, `pending_heartbeat`, the heartbeat task and the
-//! `attempt_reconnect` loop with one enum and two deadlines.
+//! `attempt_reconnect` loop with one enum and two deadlines. The channel
+//! side of each event (rejoin on connect, close on disconnect, error on
+//! give-up, token sync on heartbeat) lives in `channel.rs`.
 
 use tracing::{debug, info, trace, warn};
 
@@ -110,10 +112,11 @@ impl Machine {
         }
     }
 
-    /// `Disconnect`: close the socket (or abandon the open in flight), fail
+    /// `Disconnect`: close the socket (or abandon the open in flight), close
+    /// every channel (they stay registered for the next `Connect`), fail
     /// every pending operation with `ConnectionClosed`, cancel every
     /// deadline and never reconnect. Idempotent: from Disconnected or
-    /// GaveUp it only completes Ok.
+    /// GaveUp it only completes Ok (channels are already Closed then).
     pub(super) fn cmd_disconnect(&mut self, now: Now, op: OpId) {
         let _ = now;
         debug!(state = ?self.conn, "Disconnecting");
@@ -129,17 +132,18 @@ impl Machine {
                 self.timers.cancel(heartbeat.timer);
                 self.emit(Output::Snapshot(SnapshotDelta::Connected(false)));
                 self.emit(Output::CloseSocket);
-                self.fail_pending();
             }
             ConnState::Backoff { timer, .. } => {
                 self.timers.cancel(timer);
             }
         }
+        // Channels first: an in-flight join is withdrawn there (its channel
+        // reports Closed, a first subscribe fails), then the pending acks.
+        self.close_channels_on_disconnect();
+        self.fail_pending();
         // Every deadline belongs to the connection or to a channel; both
-        // stop here (channels are closed below).
+        // stopped above.
         self.timers.clear();
-        // phase 2: every non-Closed / non-Leaving channel → Closed with
-        // Status(Closed); channels stay registered for the next Connect.
         self.complete(op, Ok(OpOk::Unit));
     }
 
@@ -168,9 +172,7 @@ impl Machine {
                     }
                 }
                 self.emit(Output::Snapshot(SnapshotDelta::Connected(true)));
-                // phase 2: rejoin every registered channel that is not
-                // Leaving and whose last join belongs to an older
-                // connection (`conn_gen`).
+                self.rejoin_channels_on_connected(now);
                 if let ConnectKind::Initial { op } = kind {
                     self.complete(op, Ok(OpOk::Unit));
                 }
@@ -196,6 +198,7 @@ impl Machine {
                 debug!(error = %err, "Connect failed");
                 self.conn = ConnState::Disconnected;
                 self.complete(op, Err(err));
+                self.fail_deferred_subscribes();
             }
             ConnState::Connecting {
                 kind: ConnectKind::Reconnect { attempt },
@@ -250,8 +253,7 @@ impl Machine {
             .arm(deadline(now, self.heartbeat_interval), TimerKind::Heartbeat);
         trace!(reference, "Heartbeat sent");
         self.send(msg);
-        // phase 2: re-check the managed token and sync it to joined
-        // channels if it changed since the last sync.
+        self.sync_managed_token();
     }
 
     /// A `phx_reply` on the `phoenix` topic: acknowledges the outstanding
@@ -285,6 +287,7 @@ impl Machine {
         self.emit(Output::Snapshot(SnapshotDelta::Connected(false)));
         self.emit(Output::CloseSocket);
         self.fail_pending();
+        self.cancel_rejoin_timers_on_loss();
         self.enter_backoff(now, 0);
     }
 
@@ -336,8 +339,7 @@ impl Machine {
     fn give_up(&mut self, attempts: u32) {
         warn!(attempts, "All reconnect attempts exhausted");
         self.conn = ConnState::GaveUp;
-        // phase 2: every Joined / Joining channel → Errored with
-        // Status(ChannelError, ConnectionClosed)
-        // (`reconnect_gives_up_after_max_attempts_and_connect_rejoins`).
+        // (`reconnect_gives_up_after_max_attempts_and_connect_rejoins`)
+        self.error_channels_on_give_up();
     }
 }

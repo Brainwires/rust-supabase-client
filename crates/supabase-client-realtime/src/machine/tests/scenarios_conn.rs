@@ -8,11 +8,8 @@ use serde_json::json;
 use super::harness::{ms, secs, Harness};
 use crate::error::RealtimeError;
 use crate::machine::conn::{ConnectKind, Heartbeat};
-use crate::machine::{
-    BindingSpec, ChannelId, Command, ConnState, JoinSpec, LostReason, OpId, OpOk, Pending,
-    TimerKind,
-};
-use crate::types::{BroadcastConfig, PresenceConfig, ReconnectConfig};
+use crate::machine::{ChannelId, Command, ConnState, LostReason, OpId, OpOk, Pending, TimerKind};
+use crate::types::ReconnectConfig;
 
 /// The default reconnect schedule: intervals then the fallback.
 const DEFAULT_SCHEDULE: [Duration; 6] = [secs(1), secs(2), secs(5), secs(10), secs(10), secs(10)];
@@ -350,7 +347,7 @@ fn reconnect_gives_up_after_max_attempts_and_connect_starts_over() {
         h.connect_refused();
     }
     // Three failed attempts: gave up, nothing scheduled, nothing emitted
-    // (channel errors are phase 2).
+    // (no channel is registered).
     h.expect_nothing();
     assert_eq!(h.machine.conn(), &ConnState::GaveUp);
     assert_eq!(h.machine.poll_timeout(), None);
@@ -816,55 +813,16 @@ fn every_op_completes_exactly_once_across_a_mixed_sequence() {
 fn later_phase_commands_complete_once_with_not_yet_implemented() {
     let mut h = Harness::with_defaults();
     h.connect_ok();
-    let join = JoinSpec {
-        broadcast: BroadcastConfig::default(),
-        presence: PresenceConfig::default(),
-        postgres_changes: vec![],
-        private: false,
-        access_token: None,
-    };
-    let ops = [
-        h.command(|op| Command::Subscribe {
-            op,
-            topic: "realtime:room".to_string(),
-            join: join.clone(),
-            bindings: vec![BindingSpec::System],
-            timeout: secs(10),
-        }),
-        h.command(|op| Command::Unsubscribe {
-            op,
-            channel: ChannelId(1),
-        }),
-        h.command(|op| Command::Broadcast {
-            op,
-            channel: ChannelId(1),
-            event: "e".to_string(),
-            payload: json!({}),
-        }),
-        h.command(|op| Command::Track {
-            op,
-            channel: ChannelId(1),
-            payload: json!({}),
-        }),
-        h.command(|op| Command::Untrack {
-            op,
-            channel: ChannelId(1),
-        }),
-        h.command(|op| Command::SetAuth {
-            op,
-            token: Some("jwt".to_string()),
-        }),
-        h.command(|op| Command::UpdateChannelToken {
-            op,
-            channel: ChannelId(1),
-            token: "jwt".to_string(),
-        }),
-    ];
-    for op in ops {
-        match h.expect_complete_err(op) {
-            RealtimeError::Internal(reason) => assert_eq!(reason, "not yet implemented"),
-            other => panic!("{op:?}: {other:?}"),
-        }
+    // Broadcast (phase 3) is the only command left unimplemented.
+    let op = h.command(|op| Command::Broadcast {
+        op,
+        channel: ChannelId(1),
+        event: "e".to_string(),
+        payload: json!({}),
+    });
+    match h.expect_complete_err(op) {
+        RealtimeError::Internal(reason) => assert_eq!(reason, "not yet implemented"),
+        other => panic!("{op:?}: {other:?}"),
     }
     h.expect_nothing();
     assert!(h.machine.is_open(), "the connection is untouched");

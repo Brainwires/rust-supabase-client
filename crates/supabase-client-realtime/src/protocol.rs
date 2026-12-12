@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Value};
+use tracing::warn;
 
-use crate::types::{JoinPayload, PhoenixMessage};
+use crate::types::{JoinPayload, PhoenixMessage, PostgresChangesFilter};
 
 /// Atomic counter for generating unique message reference IDs.
 pub(crate) struct RefCounter {
@@ -155,6 +157,93 @@ pub(crate) fn build_access_token(
         msg_ref: Some(refs.next_ref()),
         join_ref: Some(join_ref.to_string()),
     }
+}
+
+// ── Replies ───────────────────────────────────────────────────────────────────
+//
+// Pure readers of `phx_reply` frames, shared by the client and the sans-IO
+// machine.
+
+/// The `status` of a reply (`"ok"`, `"error"`), or `""` when absent.
+pub(crate) fn reply_status(reply: &PhoenixMessage) -> &str {
+    reply
+        .payload
+        .get("status")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+}
+
+/// Human-readable reason of an error reply: `response.reason`, otherwise
+/// the whole response.
+pub(crate) fn reply_error_reason(reply: &PhoenixMessage) -> String {
+    let response = reply.payload.get("response");
+    response
+        .and_then(|r| r.get("reason"))
+        .and_then(|r| r.as_str())
+        .map(str::to_owned)
+        .or_else(|| {
+            response
+                .filter(|r| !r.is_null() && r.as_object().is_none_or(|o| !o.is_empty()))
+                .map(|r| r.to_string())
+        })
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// The reason reported when the server's `postgres_changes` list does not
+/// match the client's bindings.
+pub(crate) const BINDING_MISMATCH: &str =
+    "mismatch between server and client bindings for postgres changes";
+
+/// The server's `postgres_changes` list in an `ok` join reply, if any.
+pub(crate) fn join_reply_bindings(reply: &PhoenixMessage) -> Option<&Vec<Value>> {
+    reply
+        .payload
+        .get("response")
+        .and_then(|r| r.get("postgres_changes"))
+        .and_then(|pc| pc.as_array())
+}
+
+/// Match the server's `postgres_changes` list (join reply) against the
+/// client's filters by position, as realtime-js does, and collect the
+/// server ids. The server echoes event/schema/table/filter with an `id`
+/// added; every field must agree. No list from the server means no
+/// postgres_changes bindings to validate.
+pub(crate) fn match_server_bindings(
+    client: &[PostgresChangesFilter],
+    server: Option<&Vec<Value>>,
+) -> Result<HashMap<u64, usize>, String> {
+    let mut id_map = HashMap::new();
+    let Some(server) = server else {
+        return Ok(id_map);
+    };
+    let field = |entry: &Value, name: &str| -> Option<String> {
+        entry.get(name).and_then(|v| v.as_str()).map(str::to_owned)
+    };
+    // `None` and `"*"` both mean "all tables"; an absent filter is no filter.
+    let norm = |v: Option<String>| v.filter(|s| !s.is_empty() && s != "*");
+
+    for (index, filter) in client.iter().enumerate() {
+        let Some(entry) = server.get(index) else {
+            return Err(BINDING_MISMATCH.to_string());
+        };
+        let event_ok = field(entry, "event").is_some_and(|e| e.eq_ignore_ascii_case(&filter.event));
+        let schema_ok = field(entry, "schema").is_some_and(|s| s == filter.schema);
+        let table_ok = norm(field(entry, "table")) == norm(filter.table.clone());
+        let filter_ok = norm(field(entry, "filter")) == norm(filter.filter.clone());
+        if !(event_ok && schema_ok && table_ok && filter_ok) {
+            warn!(
+                index,
+                client = ?filter,
+                server = %entry,
+                "postgres_changes binding returned by the server does not match the client's"
+            );
+            return Err(BINDING_MISMATCH.to_string());
+        }
+        if let Some(server_id) = entry.get("id").and_then(|id| id.as_u64()) {
+            id_map.insert(server_id, index);
+        }
+    }
+    Ok(id_map)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

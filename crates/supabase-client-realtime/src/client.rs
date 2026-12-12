@@ -15,11 +15,11 @@ use crate::callback::Binding;
 use crate::channel::{ChannelBuilder, RealtimeChannel};
 use crate::error::RealtimeError;
 use crate::presence;
-use crate::protocol::{self, RefCounter};
+use crate::protocol::{self, match_server_bindings, reply_error_reason, reply_status, RefCounter};
 use crate::transport::{self, WsMessage, WsRead, WsSink};
 use crate::types::{
     BroadcastConfig, ChannelState, PhoenixMessage, PostgresChangePayload, PostgresChangesEvent,
-    PostgresChangesFilter, PresenceDiff, RealtimeConfig, SubscriptionStatus,
+    PresenceDiff, RealtimeConfig, SubscriptionStatus,
 };
 
 // ── ClientSender ──────────────────────────────────────────────────────────────
@@ -284,30 +284,6 @@ async fn send_message(
     }
 }
 
-fn reply_status(reply: &PhoenixMessage) -> &str {
-    reply
-        .payload
-        .get("status")
-        .and_then(|s| s.as_str())
-        .unwrap_or("")
-}
-
-/// Human-readable reason of an error reply: `response.reason`, otherwise
-/// the whole response.
-fn reply_error_reason(reply: &PhoenixMessage) -> String {
-    let response = reply.payload.get("response");
-    response
-        .and_then(|r| r.get("reason"))
-        .and_then(|r| r.as_str())
-        .map(str::to_owned)
-        .or_else(|| {
-            response
-                .filter(|r| !r.is_null() && r.as_object().is_none_or(|o| !o.is_empty()))
-                .map(|r| r.to_string())
-        })
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
 // ── Join ──────────────────────────────────────────────────────────────────────
 
 /// Send `phx_join` for a registered channel and wait for the reply.
@@ -520,51 +496,6 @@ async fn apply_join_reply(channel: &RealtimeChannel, reply: &PhoenixMessage) -> 
             Err(reason)
         }
     }
-}
-
-const BINDING_MISMATCH: &str = "mismatch between server and client bindings for postgres changes";
-
-/// Match the server's `postgres_changes` list (join reply) against the
-/// client's filters by position, as realtime-js does, and collect the
-/// server ids. The server echoes event/schema/table/filter with an `id`
-/// added; every field must agree. No list from the server means no
-/// postgres_changes bindings to validate.
-fn match_server_bindings(
-    client: &[PostgresChangesFilter],
-    server: Option<&Vec<Value>>,
-) -> Result<HashMap<u64, usize>, String> {
-    let mut id_map = HashMap::new();
-    let Some(server) = server else {
-        return Ok(id_map);
-    };
-    let field = |entry: &Value, name: &str| -> Option<String> {
-        entry.get(name).and_then(|v| v.as_str()).map(str::to_owned)
-    };
-    // `None` and `"*"` both mean "all tables"; an absent filter is no filter.
-    let norm = |v: Option<String>| v.filter(|s| !s.is_empty() && s != "*");
-
-    for (index, filter) in client.iter().enumerate() {
-        let Some(entry) = server.get(index) else {
-            return Err(BINDING_MISMATCH.to_string());
-        };
-        let event_ok = field(entry, "event").is_some_and(|e| e.eq_ignore_ascii_case(&filter.event));
-        let schema_ok = field(entry, "schema").is_some_and(|s| s == filter.schema);
-        let table_ok = norm(field(entry, "table")) == norm(filter.table.clone());
-        let filter_ok = norm(field(entry, "filter")) == norm(filter.filter.clone());
-        if !(event_ok && schema_ok && table_ok && filter_ok) {
-            warn!(
-                index,
-                client = ?filter,
-                server = %entry,
-                "postgres_changes binding returned by the server does not match the client's"
-            );
-            return Err(BINDING_MISMATCH.to_string());
-        }
-        if let Some(server_id) = entry.get("id").and_then(|id| id.as_u64()) {
-            id_map.insert(server_id, index);
-        }
-    }
-    Ok(id_map)
 }
 
 /// Run a user callback, containing a panic so the reader task survives it.
@@ -1929,7 +1860,7 @@ async fn notify_all_channels_errored(inner: &RealtimeClientInner) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::ReconnectConfig;
+    use crate::types::{PostgresChangesFilter, ReconnectConfig};
 
     #[test]
     fn test_redact_url_query_strips_api_key() {
@@ -2189,7 +2120,9 @@ mod reader_fuzz {
     use crate::callback::CallbackRegistry;
     use crate::channel::ChannelInner;
     use crate::protocol::tests::arb_json;
-    use crate::types::{JoinConfig, JoinPayload, PresenceConfig, PresenceState};
+    use crate::types::{
+        JoinConfig, JoinPayload, PostgresChangesFilter, PresenceConfig, PresenceState,
+    };
 
     /// A client with one joined channel `realtime:room` that has every kind
     /// of binding and a postgres_changes id map ({1 → 0}).
