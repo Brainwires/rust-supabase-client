@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-12
+
 ### Migration notes
 
 - realtime: `subscribe()` now connects on its own. Code that calls `connect()` first keeps working unchanged. Code that relied on `subscribe()` failing with `ConnectionClosed` while the client is not connected (never connected, after `disconnect()`, or after the reconnect gave up) must opt out with `RealtimeConfig::with_auto_connect(false)` (or `config.auto_connect = false`).
