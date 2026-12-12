@@ -36,6 +36,9 @@ pub mod channel;
 pub mod client;
 /// Error type returned by Realtime operations.
 pub mod error;
+// Sans-IO protocol state machine (see docs/design/realtime-sans-io-plan.md).
+// Not wired to the client until phase 4 of that plan.
+pub(crate) mod machine;
 pub(crate) mod presence;
 pub(crate) mod protocol;
 pub(crate) mod transport;

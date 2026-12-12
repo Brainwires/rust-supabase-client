@@ -21,13 +21,36 @@ impl RefCounter {
     }
 }
 
+/// Where the `build_*` functions take their message refs from: the client's
+/// shared [`RefCounter`] (`&RefCounter`), or the sans-IO machine's plain
+/// `u64` counter (`&mut u64`), which needs no atomics because the machine
+/// has one owner.
+pub(crate) trait RefSource {
+    /// The next unused ref, as the decimal string the wire carries.
+    fn next_ref(&mut self) -> String;
+}
+
+impl RefSource for &RefCounter {
+    fn next_ref(&mut self) -> String {
+        RefCounter::next(self)
+    }
+}
+
+impl RefSource for &mut u64 {
+    fn next_ref(&mut self) -> String {
+        let reference = **self;
+        **self = reference.wrapping_add(1);
+        reference.to_string()
+    }
+}
+
 /// Build a heartbeat message (sent to topic "phoenix").
-pub(crate) fn build_heartbeat(ref_counter: &RefCounter) -> PhoenixMessage {
+pub(crate) fn build_heartbeat(mut refs: impl RefSource) -> PhoenixMessage {
     PhoenixMessage {
         event: "heartbeat".to_string(),
         topic: "phoenix".to_string(),
         payload: json!({}),
-        msg_ref: Some(ref_counter.next()),
+        msg_ref: Some(refs.next_ref()),
         join_ref: None,
     }
 }
@@ -36,9 +59,9 @@ pub(crate) fn build_heartbeat(ref_counter: &RefCounter) -> PhoenixMessage {
 pub(crate) fn build_join(
     topic: &str,
     join_payload: &JoinPayload,
-    ref_counter: &RefCounter,
+    mut refs: impl RefSource,
 ) -> PhoenixMessage {
-    let ref_id = ref_counter.next();
+    let ref_id = refs.next_ref();
     PhoenixMessage {
         event: "phx_join".to_string(),
         topic: topic.to_string(),
@@ -49,12 +72,12 @@ pub(crate) fn build_join(
 }
 
 /// Build a phx_leave message for a channel.
-pub(crate) fn build_leave(topic: &str, join_ref: &str, ref_counter: &RefCounter) -> PhoenixMessage {
+pub(crate) fn build_leave(topic: &str, join_ref: &str, mut refs: impl RefSource) -> PhoenixMessage {
     PhoenixMessage {
         event: "phx_leave".to_string(),
         topic: topic.to_string(),
         payload: json!({}),
-        msg_ref: Some(ref_counter.next()),
+        msg_ref: Some(refs.next_ref()),
         join_ref: Some(join_ref.to_string()),
     }
 }
@@ -65,7 +88,7 @@ pub(crate) fn build_broadcast(
     event: &str,
     payload: Value,
     join_ref: &str,
-    ref_counter: &RefCounter,
+    mut refs: impl RefSource,
 ) -> PhoenixMessage {
     PhoenixMessage {
         event: "broadcast".to_string(),
@@ -75,7 +98,7 @@ pub(crate) fn build_broadcast(
             "payload": payload,
             "type": "broadcast",
         }),
-        msg_ref: Some(ref_counter.next()),
+        msg_ref: Some(refs.next_ref()),
         join_ref: Some(join_ref.to_string()),
     }
 }
@@ -85,7 +108,7 @@ pub(crate) fn build_presence_track(
     topic: &str,
     payload: Value,
     join_ref: &str,
-    ref_counter: &RefCounter,
+    mut refs: impl RefSource,
 ) -> PhoenixMessage {
     PhoenixMessage {
         event: "presence".to_string(),
@@ -95,7 +118,7 @@ pub(crate) fn build_presence_track(
             "event": "track",
             "payload": payload,
         }),
-        msg_ref: Some(ref_counter.next()),
+        msg_ref: Some(refs.next_ref()),
         join_ref: Some(join_ref.to_string()),
     }
 }
@@ -104,7 +127,7 @@ pub(crate) fn build_presence_track(
 pub(crate) fn build_presence_untrack(
     topic: &str,
     join_ref: &str,
-    ref_counter: &RefCounter,
+    mut refs: impl RefSource,
 ) -> PhoenixMessage {
     PhoenixMessage {
         event: "presence".to_string(),
@@ -113,7 +136,7 @@ pub(crate) fn build_presence_untrack(
             "type": "presence",
             "event": "untrack",
         }),
-        msg_ref: Some(ref_counter.next()),
+        msg_ref: Some(refs.next_ref()),
         join_ref: Some(join_ref.to_string()),
     }
 }
@@ -123,13 +146,13 @@ pub(crate) fn build_access_token(
     topic: &str,
     token: &str,
     join_ref: &str,
-    ref_counter: &RefCounter,
+    mut refs: impl RefSource,
 ) -> PhoenixMessage {
     PhoenixMessage {
         event: "access_token".to_string(),
         topic: topic.to_string(),
         payload: json!({ "access_token": token }),
-        msg_ref: Some(ref_counter.next()),
+        msg_ref: Some(refs.next_ref()),
         join_ref: Some(join_ref.to_string()),
     }
 }
