@@ -2,6 +2,7 @@ use serde::Deserialize;
 
 /// Error response format from the Supabase Storage API.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct StorageApiErrorResponse {
     /// Short error name or code reported by the server (e.g. `"Duplicate"`, `"not_found"`).
     #[serde(default)]

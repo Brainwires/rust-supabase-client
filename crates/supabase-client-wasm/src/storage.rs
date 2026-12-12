@@ -51,6 +51,12 @@ export interface FileOptions {
   upsert?: boolean;
   /** Custom object metadata. */
   metadata?: Record<string, unknown>;
+  /**
+   * Extra request headers. They never replace `content-type`, `content-length`,
+   * `apikey` or `authorization`, nor `cache-control` / `x-upsert` / `x-metadata`
+   * when the matching option above is set.
+   */
+  headers?: Record<string, string>;
 }
 
 /** Options for `list`. */
@@ -149,6 +155,8 @@ struct JsFileOptions {
     upsert: Option<bool>,
     #[serde(default)]
     metadata: Option<JsonValue>,
+    #[serde(default)]
+    headers: Option<std::collections::BTreeMap<String, String>>,
 }
 
 impl From<JsFileOptions> for FileOptions {
@@ -165,6 +173,9 @@ impl From<JsFileOptions> for FileOptions {
         }
         if let Some(metadata) = js.metadata {
             options = options.metadata(metadata);
+        }
+        if let Some(headers) = js.headers {
+            options = options.headers(headers);
         }
         options
     }

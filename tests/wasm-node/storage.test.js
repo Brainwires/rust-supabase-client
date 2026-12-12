@@ -181,6 +181,24 @@ describe('Storage files', () => {
     assert.match(req.headers['cache-control'], /3600/);
   });
 
+  it('upload forwards custom headers without overriding its own', async () => {
+    mock.setResponse('POST', '/storage/v1/object/avatars/', {
+      status: 200,
+      body: { Id: 'obj-2', Key: 'avatars/h.txt' },
+    });
+    await bucket.upload('h.txt', new TextEncoder().encode('hi'), {
+      contentType: 'text/plain',
+      upsert: true,
+      headers: { 'X-Custom': 'yes', 'Content-Type': 'evil/type', 'x-upsert': 'false', apikey: 'evil' },
+    });
+    const req = find('POST', '/storage/v1/object/avatars/h.txt');
+    assert.ok(req, 'request was logged');
+    assert.equal(req.headers['x-custom'], 'yes');
+    assert.equal(req.headers['content-type'], 'text/plain');
+    assert.equal(req.headers['x-upsert'], 'true');
+    assert.equal(req.headers['apikey'], API_KEY);
+  });
+
   it('upload without options defaults to application/octet-stream', async () => {
     await bucket.upload('b.bin', new Uint8Array([1, 2, 3]));
     const req = find('POST', '/storage/v1/object/avatars/b.bin');

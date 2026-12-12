@@ -20,6 +20,7 @@ pub const MAX_VECTOR_BATCH: usize = 500;
 /// Server-side encryption settings of a vector bucket.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct EncryptionConfiguration {
     /// ARN of the KMS key used for encryption, when `sse_type` is a KMS type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -32,6 +33,7 @@ pub struct EncryptionConfiguration {
 /// A vector bucket.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct VectorBucket {
     /// Vector bucket name.
     pub vector_bucket_name: String,
@@ -46,6 +48,7 @@ pub struct VectorBucket {
 /// Options for [`StorageVectorsClient::list_buckets`].
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct ListVectorBucketsOptions {
     /// Only list buckets whose name starts with this prefix.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -58,9 +61,35 @@ pub struct ListVectorBucketsOptions {
     pub next_token: Option<String>,
 }
 
+impl ListVectorBucketsOptions {
+    /// Create empty options (server defaults for everything).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Only list buckets whose name starts with `prefix`.
+    pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefix = Some(prefix.into());
+        self
+    }
+
+    /// Set the maximum number of buckets to return.
+    pub fn max_results(mut self, max_results: u32) -> Self {
+        self.max_results = Some(max_results);
+        self
+    }
+
+    /// Continue from the `next_token` of a previous page.
+    pub fn next_token(mut self, token: impl Into<String>) -> Self {
+        self.next_token = Some(token.into());
+        self
+    }
+}
+
 /// A bucket name in a [`ListVectorBucketsResponse`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct VectorBucketName {
     /// Vector bucket name.
     pub vector_bucket_name: String,
@@ -69,6 +98,7 @@ pub struct VectorBucketName {
 /// Response of [`StorageVectorsClient::list_buckets`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct ListVectorBucketsResponse {
     /// Buckets on this page.
     #[serde(default)]
@@ -81,15 +111,30 @@ pub struct ListVectorBucketsResponse {
 /// Metadata settings of a vector index.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct MetadataConfiguration {
     /// Metadata keys stored with vectors but not usable in filters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub non_filterable_metadata_keys: Option<Vec<String>>,
 }
 
+impl MetadataConfiguration {
+    /// Create an empty configuration (every metadata key filterable).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Metadata keys that are stored but cannot be used in query filters.
+    pub fn non_filterable_metadata_keys(mut self, keys: Vec<String>) -> Self {
+        self.non_filterable_metadata_keys = Some(keys);
+        self
+    }
+}
+
 /// A vector index.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct VectorIndex {
     /// Index name.
     pub index_name: String,
@@ -112,6 +157,7 @@ pub struct VectorIndex {
 /// Options for [`VectorBucketScope::create_index`].
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct CreateIndexOptions {
     /// Index name.
     pub index_name: String,
@@ -140,9 +186,20 @@ impl CreateIndexOptions {
 
     /// Metadata keys that are stored but cannot be used in query filters.
     pub fn non_filterable_metadata_keys(mut self, keys: Vec<String>) -> Self {
-        self.metadata_configuration = Some(MetadataConfiguration {
-            non_filterable_metadata_keys: Some(keys),
-        });
+        self.metadata_configuration =
+            Some(MetadataConfiguration::new().non_filterable_metadata_keys(keys));
+        self
+    }
+
+    /// Set the element type of the index's vectors (default `"float32"`).
+    pub fn data_type(mut self, data_type: impl Into<String>) -> Self {
+        self.data_type = data_type.into();
+        self
+    }
+
+    /// Set the metadata settings of the index.
+    pub fn metadata_configuration(mut self, config: MetadataConfiguration) -> Self {
+        self.metadata_configuration = Some(config);
         self
     }
 }
@@ -150,6 +207,7 @@ impl CreateIndexOptions {
 /// Options for [`VectorBucketScope::list_indexes`].
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct ListIndexesOptions {
     /// Only list indexes whose name starts with this prefix.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -162,9 +220,35 @@ pub struct ListIndexesOptions {
     pub next_token: Option<String>,
 }
 
+impl ListIndexesOptions {
+    /// Create empty options (server defaults for everything).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Only list indexes whose name starts with `prefix`.
+    pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefix = Some(prefix.into());
+        self
+    }
+
+    /// Set the maximum number of indexes to return.
+    pub fn max_results(mut self, max_results: u32) -> Self {
+        self.max_results = Some(max_results);
+        self
+    }
+
+    /// Continue from the `next_token` of a previous page.
+    pub fn next_token(mut self, token: impl Into<String>) -> Self {
+        self.next_token = Some(token.into());
+        self
+    }
+}
+
 /// An index name in a [`ListIndexesResponse`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct VectorIndexName {
     /// Index name.
     pub index_name: String,
@@ -173,6 +257,7 @@ pub struct VectorIndexName {
 /// Response of [`VectorBucketScope::list_indexes`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct ListIndexesResponse {
     /// Indexes on this page.
     #[serde(default)]
@@ -184,6 +269,7 @@ pub struct ListIndexesResponse {
 
 /// Vector values.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct VectorData {
     /// The vector's components as 32-bit floats.
     pub float32: Vec<f32>,
@@ -198,6 +284,7 @@ impl VectorData {
 
 /// A vector to store with [`VectorIndexScope::put_vectors`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct VectorObject {
     /// Unique key of the vector within its index; storing an existing key replaces it.
     pub key: String,
@@ -227,6 +314,7 @@ impl VectorObject {
 
 /// A vector returned by get/list/query operations.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct VectorMatch {
     /// Key of the vector.
     pub key: String,
@@ -244,6 +332,7 @@ pub struct VectorMatch {
 /// Options for [`VectorIndexScope::get_vectors`].
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct GetVectorsOptions {
     /// Keys of the vectors to fetch.
     pub keys: Vec<String>,
@@ -255,8 +344,33 @@ pub struct GetVectorsOptions {
     pub return_metadata: Option<bool>,
 }
 
+impl GetVectorsOptions {
+    /// Fetch the vectors with these `keys` (values and metadata not returned
+    /// unless requested).
+    pub fn new(keys: Vec<String>) -> Self {
+        Self {
+            keys,
+            return_data: None,
+            return_metadata: None,
+        }
+    }
+
+    /// Set whether to include the vector values in the response.
+    pub fn return_data(mut self, value: bool) -> Self {
+        self.return_data = Some(value);
+        self
+    }
+
+    /// Set whether to include the vector metadata in the response.
+    pub fn return_metadata(mut self, value: bool) -> Self {
+        self.return_metadata = Some(value);
+        self
+    }
+}
+
 /// Response of [`VectorIndexScope::get_vectors`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct GetVectorsResponse {
     /// The vectors found for the requested keys.
     #[serde(default)]
@@ -269,6 +383,7 @@ pub struct GetVectorsResponse {
 /// listing so it can be scanned in parallel.
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct ListVectorsOptions {
     /// Maximum number of vectors to return.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -290,9 +405,53 @@ pub struct ListVectorsOptions {
     pub segment_index: Option<u32>,
 }
 
+impl ListVectorsOptions {
+    /// Create empty options (server defaults for everything).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the maximum number of vectors to return.
+    pub fn max_results(mut self, max_results: u32) -> Self {
+        self.max_results = Some(max_results);
+        self
+    }
+
+    /// Continue from the `next_token` of a previous page.
+    pub fn next_token(mut self, token: impl Into<String>) -> Self {
+        self.next_token = Some(token.into());
+        self
+    }
+
+    /// Set whether to include the vector values in the response.
+    pub fn return_data(mut self, value: bool) -> Self {
+        self.return_data = Some(value);
+        self
+    }
+
+    /// Set whether to include the vector metadata in the response.
+    pub fn return_metadata(mut self, value: bool) -> Self {
+        self.return_metadata = Some(value);
+        self
+    }
+
+    /// Split the listing into `count` segments (1-16), for parallel scans.
+    pub fn segment_count(mut self, count: u32) -> Self {
+        self.segment_count = Some(count);
+        self
+    }
+
+    /// Return the zero-based segment `index` (`0..segment_count`).
+    pub fn segment_index(mut self, index: u32) -> Self {
+        self.segment_index = Some(index);
+        self
+    }
+}
+
 /// Response of [`VectorIndexScope::list_vectors`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct ListVectorsResponse {
     /// Vectors on this page.
     #[serde(default)]
@@ -305,6 +464,7 @@ pub struct ListVectorsResponse {
 /// Options for [`VectorIndexScope::query_vectors`].
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct QueryVectorsOptions {
     /// The vector to find neighbours of.
     pub query_vector: VectorData,
@@ -337,6 +497,12 @@ impl QueryVectorsOptions {
         }
     }
 
+    /// Continue from the `next_token` of a previous page.
+    pub fn next_token(mut self, token: impl Into<String>) -> Self {
+        self.next_token = Some(token.into());
+        self
+    }
+
     /// Restrict matches with a metadata filter (JSON).
     pub fn filter(mut self, filter: Value) -> Self {
         self.filter = Some(filter);
@@ -359,6 +525,7 @@ impl QueryVectorsOptions {
 /// Response of [`VectorIndexScope::query_vectors`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct QueryVectorsResponse {
     /// Matches, ordered nearest first.
     #[serde(default)]
@@ -1032,6 +1199,62 @@ mod tests {
             "dimension mismatch",
             None,
             None,
+        );
+    }
+
+    #[test]
+    fn option_builders_serialize_like_struct_literals() {
+        let v = serde_json::to_value(
+            ListVectorBucketsOptions::new()
+                .prefix("e")
+                .max_results(5)
+                .next_token("t"),
+        )
+        .unwrap();
+        assert_eq!(v, json!({"prefix": "e", "maxResults": 5, "nextToken": "t"}));
+        let v = serde_json::to_value(
+            ListIndexesOptions::new()
+                .prefix("i")
+                .max_results(2)
+                .next_token("n"),
+        )
+        .unwrap();
+        assert_eq!(v, json!({"prefix": "i", "maxResults": 2, "nextToken": "n"}));
+        let v = serde_json::to_value(
+            GetVectorsOptions::new(vec!["a".into()])
+                .return_data(true)
+                .return_metadata(false),
+        )
+        .unwrap();
+        assert_eq!(
+            v,
+            json!({"keys": ["a"], "returnData": true, "returnMetadata": false})
+        );
+        let v = serde_json::to_value(
+            ListVectorsOptions::new()
+                .max_results(10)
+                .next_token("n")
+                .return_data(true)
+                .return_metadata(true)
+                .segment_count(4)
+                .segment_index(1),
+        )
+        .unwrap();
+        assert_eq!(
+            v,
+            json!({"maxResults": 10, "nextToken": "n", "returnData": true,
+                   "returnMetadata": true, "segmentCount": 4, "segmentIndex": 1})
+        );
+        let q = QueryVectorsOptions::new(vec![1.0], 3).next_token("p");
+        assert_eq!(q.next_token.as_deref(), Some("p"));
+        let c = CreateIndexOptions::new("i", 3, "cosine")
+            .data_type("float32")
+            .metadata_configuration(
+                MetadataConfiguration::new().non_filterable_metadata_keys(vec!["k".into()]),
+            );
+        assert_eq!(
+            serde_json::to_value(&c).unwrap()["metadataConfiguration"],
+            json!({"nonFilterableMetadataKeys": ["k"]})
         );
     }
 

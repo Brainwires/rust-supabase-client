@@ -604,8 +604,9 @@ async fn rest_csv_format() {
         .csv()
         .execute()
         .await;
-    assert!(csv.is_ok(), "csv format failed: {:?}", csv.err());
-    let csv_text = csv.unwrap();
+    assert!(csv.is_ok(), "csv format failed: {:?}", csv.error);
+    assert_eq!(csv.status, 200);
+    let csv_text = csv.into_data();
     let lines: Vec<&str> = csv_text.trim().lines().collect();
     // Should have header row + 5 data rows
     assert_eq!(

@@ -1,6 +1,6 @@
 use serde::de::DeserializeOwned;
 use sqlx::postgres::PgArguments;
-use sqlx::{Arguments, PgPool};
+use sqlx::{Arguments, AssertSqlSafe, PgPool};
 
 use supabase_client_core::{Row, StatusCode, SupabaseError, SupabaseResponse};
 
@@ -60,6 +60,10 @@ where
         Err(e) => return SupabaseResponse::error(e),
     };
 
+    // `AssertSqlSafe`: the statement text comes from `SqlParts::build_sql`,
+    // which quotes validated identifiers; every value is a bound parameter.
+    let sql = AssertSqlSafe(sql);
+
     // For operations without RETURNING that don't need rows back
     if parts.returning.is_none()
         && matches!(
@@ -70,7 +74,7 @@ where
                 | crate::sql::SqlOperation::Upsert
         )
     {
-        match sqlx::query_with(&sql, args).execute(pool).await {
+        match sqlx::query_with(sql, args).execute(pool).await {
             Ok(result) => {
                 let mut resp = SupabaseResponse::<T>::no_content();
                 resp.count = Some(result.rows_affected() as i64);
@@ -81,7 +85,7 @@ where
     } else {
         // Query as Row (which implements FromRow), then deserialize to T via serde.
         // This makes direct-sql behavior consistent with REST mode (both go through serde).
-        match sqlx::query_as_with::<_, Row, _>(&sql, args)
+        match sqlx::query_as_with::<_, Row, _>(sql, args)
             .fetch_all(pool)
             .await
         {
@@ -170,7 +174,8 @@ async fn count_matching_rows(
     head.offset = None;
     let sql = head.build_sql()?;
     let args = bind_params(params)?;
-    sqlx::query_scalar_with::<_, i64, _>(&sql, args)
+    // Same statement shape as `execute_typed`: validated identifiers, bound values.
+    sqlx::query_scalar_with::<_, i64, _>(AssertSqlSafe(sql), args)
         .fetch_one(pool)
         .await
         .map_err(SupabaseError::from)
@@ -198,12 +203,8 @@ pub(crate) fn build_response<T>(data: Vec<T>, parts: &SqlParts) -> SupabaseRespo
         }
     }
 
-    let mut resp = SupabaseResponse {
-        data,
-        error: None,
-        count: None,
-        status,
-    };
+    let mut resp = SupabaseResponse::ok(data);
+    resp.status = status;
 
     if parts.count == CountOption::Exact {
         resp.count = Some(resp.data.len() as i64);

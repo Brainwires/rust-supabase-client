@@ -6,6 +6,7 @@ use serde::Deserialize;
 
 /// Error response format from Supabase Edge Functions.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct FunctionsApiErrorResponse {
     /// The `error` field of the response body.
     #[serde(default)]

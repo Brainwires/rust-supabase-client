@@ -191,8 +191,12 @@ impl RpcCall {
             Err(e) => return SupabaseResponse::error(e),
         };
 
+        // `AssertSqlSafe`: `build_sql` quotes the validated function name and
+        // identifiers; the arguments and filter values are bound parameters.
+        let sql = sqlx::AssertSqlSafe(sql);
+
         if self.parts.head {
-            let query = sqlx::query_scalar_with::<_, i64, _>(&sql, args);
+            let query = sqlx::query_scalar_with::<_, i64, _>(sql, args);
             let result = if self.rollback {
                 match pool.begin().await {
                     Ok(mut tx) => {
@@ -214,7 +218,7 @@ impl RpcCall {
             };
         }
 
-        let query = sqlx::query_with(&sql, args);
+        let query = sqlx::query_with(sql, args);
         let result = if self.rollback {
             match pool.begin().await {
                 Ok(mut tx) => {

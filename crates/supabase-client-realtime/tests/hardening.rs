@@ -182,11 +182,10 @@ fn config_for(port: u16) -> RealtimeConfig {
     let mut cfg = RealtimeConfig::new(format!("http://127.0.0.1:{port}"), "anon-key");
     cfg.heartbeat_interval = Duration::from_secs(30);
     cfg.subscribe_timeout = Duration::from_secs(3);
-    cfg.reconnect = ReconnectConfig {
-        intervals: vec![Duration::from_millis(50)],
-        fallback: Duration::from_millis(50),
-        max_attempts: None,
-    };
+    cfg.reconnect = ReconnectConfig::default()
+        .with_intervals(vec![Duration::from_millis(50)])
+        .with_fallback(Duration::from_millis(50))
+        .with_max_attempts(None);
     cfg
 }
 

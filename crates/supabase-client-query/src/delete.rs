@@ -345,9 +345,7 @@ mod tests {
             .connect_lazy("postgres://unused@127.0.0.1:1/none")
             .unwrap();
         let builder: DeleteBuilder<JsonValue> = DeleteBuilder {
-            backend: QueryBackend::DirectSql {
-                pool: Arc::new(pool),
-            },
+            backend: QueryBackend::direct_sql(pool),
             parts: SqlParts::new(SqlOperation::Delete, "public", "users"),
             params: ParamStore::new(),
             _marker: PhantomData,
