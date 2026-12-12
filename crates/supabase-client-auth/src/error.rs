@@ -159,6 +159,24 @@ pub enum AuthError {
     /// started by this client, or the store was cleared).
     #[error("PKCE code verifier not found in session storage")]
     PkceVerifierMissing,
+
+    /// A managed `OAuthGrant`'s refresh token was rejected for good
+    /// (`refresh_token_already_used`, `session_not_found`, `invalid_grant`,
+    /// ...): the grant is revoked and every call fails with this until new
+    /// tokens are set. `message` and `error_code` describe GoTrue's
+    /// rejection; `status` is its HTTP status when it was an API error.
+    ///
+    /// `#[non_exhaustive]`: match it with `AuthError::GrantRevoked { .. }`.
+    #[error("OAuth grant revoked: {message}")]
+    #[non_exhaustive]
+    GrantRevoked {
+        /// HTTP status of the rejection, if it was an API error.
+        status: Option<u16>,
+        /// The rejection's message.
+        message: String,
+        /// GoTrue's error code, if it sent one.
+        error_code: Option<AuthErrorCode>,
+    },
 }
 
 impl AuthError {

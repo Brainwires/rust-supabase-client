@@ -63,3 +63,7 @@ totp-rs = "6"
 uuid.workspace = true
 wiremock.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# Model-based property tests of the token state machine (`src/token_machine`).
+proptest = "1"

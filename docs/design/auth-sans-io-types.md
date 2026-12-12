@@ -107,3 +107,25 @@ Ordering contract: for any commit the order is `SyncTokenSink` → `Persist` →
 src/token_machine/{mod.rs, refresh.rs, store.rs, auto.rs, tests/{harness.rs, scenarios_*.rs, proptest_*.rs}}
 src/token_driver/  (phase 2)
 ```
+
+## 10. Decisions recorded in phase 1 (corrections to §3–§8)
+- **Waiters.** After the flight commits, each waiter decides again against the committed state. This is
+  fair-mutex handover parity: on success they see the new tokens; after a *transient* failure the next waiter
+  sends its own request (`waiters_after_a_transient_failure_send_their_own_request`). "Every waiter gets that
+  flight's outcome" holds only for grants' `AccessToken` on success.
+- **Invariant 3 is precise, not absolute.** Today the auto-refresh loop never waited for init, and a caller
+  whose storage load failed proceeds uninitialized. A spent/terminal token may be sent again only when a caller
+  supplies it explicitly (`refresh_session` / store).
+- **`Output::Emit` carries `Change`** = `Session(AuthStateChange)` | `GrantRefreshed(TokenSet)` |
+  `GrantRevoked(reason)`. The session case is byte-identical to today's broadcast.
+- **Extra commands.** `Stored` (the `stored_session()` read) and `InitialSession` (`GetSession` that falls back
+  to the stored tokens and never fails; the subscription's first `next()` uses it).
+- **Grants:**
+  - only refresh results are persist-before-visible; a failed persist holds the tokens and the next decision
+    re-persists rather than re-sending the rotated token;
+  - a `Store` of new tokens is what clears `revoked`, not `Clear`;
+  - the op that hits a terminal error gets `AuthError::GrantRevoked`;
+  - an unknown-arm terminal never clears or revokes.
+- **Bug fix scheduled for phase 2 (deliberate behaviour change).** A `Clear` while the first storage load is in
+  flight must win, so the loaded session is discarded, as a `Store` during the load already does. Today the
+  loaded session is installed after the clear and resurrects it.

@@ -59,6 +59,9 @@ pub mod types;
 
 #[cfg(test)]
 pub(crate) mod test_support;
+/// Sans-IO token state machine behind the session subsystem (phase 1 of
+/// `docs/design/auth-sans-io-plan.md`; not wired into `AuthClient` yet).
+mod token_machine;
 
 // Re-exports for convenient access
 pub use admin::AdminClient;

@@ -1,0 +1,1029 @@
+//! Sans-IO core of the session subsystem: the token lifecycle of an
+//! `AuthClient` session (and, later, of a managed `OAuthGrant`) as a plain,
+//! single-owner state machine (see `docs/design/auth-sans-io-plan.md` and
+//! `auth-sans-io-types.md`).
+//!
+//! The machine never does I/O, never reads a clock, never runs a callback
+//! and never panics on an input. A driver feeds it commands and the results
+//! of the work it asked for (`handle_command`, `refresh_done`,
+//! `storage_loaded`, `persisted`, `handle_timeout`), each stamped with the
+//! wall-clock time `now` (a `Duration` since the UNIX epoch), and drains what
+//! the machine wants done with [`TokenMachine::poll_output`]. The one
+//! deadline the machine owns (the auto-refresh tick) is exposed through
+//! [`TokenMachine::poll_timeout`]. Everything is deterministic: the same
+//! inputs with the same `now` values give the same outputs.
+//!
+//! It reproduces the 0.5.2 `AuthClient` session behaviour exactly: the
+//! single-flight refresh (one request in flight, later callers queue on it
+//! and decide again once it has committed, as they did on the fair
+//! `refresh_lock`), the spent refresh-token history, `get_session`'s
+//! refresh-on-margin and stale fallback, `refresh_session`'s three arms,
+//! the "replaced / signed out while in flight" discards, the lazy storage
+//! load with retry on error, the polling auto-refresh loop with its
+//! skip-based backoff, and the output ordering `SyncTokenSink` → `Persist`
+//! → memory commit → `Emit` → `Complete`.
+//!
+//! `store.rs` holds the token set, the commit primitives and the storage
+//! load, `refresh.rs` the single-flight refresh (queue, decisions,
+//! outcomes), `auto.rs` the auto-refresh loop model.
+
+// Phase 1 of the plan: the machine is complete and tested but nothing in
+// the crate drives it yet; phase 2 moves `AuthClient` onto it.
+#![allow(dead_code)]
+
+mod auto;
+mod refresh;
+mod store;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{AuthError, AuthErrorCode};
+use crate::types::{AuthChangeEvent, AuthStateChange, AutoRefreshConfig, Session, User};
+
+pub(crate) use auto::AutoRefresh;
+// The tests and the driver (phase 2) use these through the module root;
+// `#![allow(dead_code)]` does not cover re-exports.
+#[allow(unused_imports)]
+pub(crate) use refresh::{classify_refresh_error, Flight, Holder, Path, Stage, Waiter};
+#[allow(unused_imports)]
+pub(crate) use store::{
+    fill_expires_at, is_expired, refresh_token_digest, should_refresh, Held, RefreshTokenDigest,
+    SPENT_REFRESH_TOKEN_HISTORY,
+};
+
+// ── Time ──────────────────────────────────────────────────────────────────────
+
+/// Wall-clock time since the UNIX epoch, as the driver observed it when it
+/// produced an input. Expiry is absolute (`expires_at` is unix seconds), so
+/// the machine works in the same clock; sub-second resolution is kept for the
+/// auto-refresh tick (`check_interval` may be milliseconds).
+pub(crate) type Now = Duration;
+
+/// Seconds since the UNIX epoch, the unit of `Session::expires_at`.
+pub(crate) type UnixTime = i64;
+
+/// `now` in whole seconds, truncated exactly like the old `now_secs()`
+/// (`OffsetDateTime::unix_timestamp()`), so `should_refresh` and
+/// `is_expired` compare the same numbers they did.
+pub(crate) fn unix_secs(now: Now) -> UnixTime {
+    i64::try_from(now.as_secs()).unwrap_or(i64::MAX)
+}
+
+/// `now + after`, saturating instead of panicking at the end of time.
+pub(crate) fn deadline(now: Now, after: Duration) -> Now {
+    now.checked_add(after).unwrap_or(Duration::MAX)
+}
+
+// ── Identities ────────────────────────────────────────────────────────────────
+
+/// Identity of a caller's pending operation, allocated by the driver; the
+/// machine echoes it back in exactly one [`Output::Complete`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct OpId(pub(crate) u64);
+
+/// Identity of one refresh request the machine asked for. The driver echoes
+/// it in `refresh_done`; a result for any other attempt is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct AttemptId(pub(crate) u64);
+
+/// Identity of one `Persist` the machine asked for, echoed in `persisted`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct PersistId(pub(crate) u64);
+
+// ── Token kinds ───────────────────────────────────────────────────────────────
+
+/// What the machine manages: an `AuthClient` user session or a managed
+/// third-party `OAuthGrant`. The two differ only where the brief says they
+/// do (token sink and PKCE verifier are session-only; grants persist before
+/// the new tokens become visible and become `Revoked` on a terminal error).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TokenKind {
+    /// An `AuthClient` session: the payload is the `Session` (user, token
+    /// type) and events are `AuthStateChange`s.
+    UserSession,
+    /// A managed OAuth grant: the payload is scope / id_token.
+    OAuthGrant,
+}
+
+/// Static configuration of a machine.
+#[derive(Debug, Clone)]
+pub(crate) struct MachineConfig {
+    /// What is managed.
+    pub kind: TokenKind,
+    /// The margin `GetSession` / `AccessToken` refresh within while no
+    /// auto-refresh configuration is set (`DEFAULT_REFRESH_MARGIN` for
+    /// sessions; the `OAuthGrant` builder's `refresh_margin`). With an
+    /// auto-refresh configuration its `refresh_margin` is used instead, as
+    /// the old `refresh_margin()` did.
+    pub refresh_margin: Duration,
+}
+
+impl MachineConfig {
+    /// The `AuthClient` session machine.
+    pub(crate) fn user_session() -> Self {
+        Self {
+            kind: TokenKind::UserSession,
+            refresh_margin: crate::types::DEFAULT_REFRESH_MARGIN,
+        }
+    }
+
+    /// A managed OAuth grant refreshing within `refresh_margin` of expiry.
+    pub(crate) fn oauth_grant(refresh_margin: Duration) -> Self {
+        Self {
+            kind: TokenKind::OAuthGrant,
+            refresh_margin,
+        }
+    }
+}
+
+/// The grant-specific part of a token set (`OAuthTokens` minus the shared
+/// fields). Phase 3's public `OAuthTokens` maps onto this.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub(crate) struct GrantPayload {
+    /// Token type, normally `bearer`.
+    pub token_type: String,
+    /// Granted scopes, space separated, if the server sent them.
+    pub scope: Option<String>,
+    /// OpenID Connect ID token, if any.
+    pub id_token: Option<String>,
+}
+
+/// What a [`TokenSet`] carries besides the shared fields. The machine never
+/// looks inside it except to build the `Session` it emits and persists.
+#[derive(Clone)]
+pub(crate) enum TokenPayload {
+    /// The session as GoTrue sent it (user, token type kept verbatim). Its
+    /// token fields are a copy; the [`TokenSet`]'s are canonical and are
+    /// written back by [`TokenSet::to_session`].
+    UserSession(Box<Session>),
+    /// A grant's scope / id_token.
+    OAuthGrant(GrantPayload),
+}
+
+impl fmt::Debug for TokenPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UserSession(session) => f.debug_tuple("UserSession").field(session).finish(),
+            Self::OAuthGrant(payload) => f
+                .debug_struct("OAuthGrant")
+                .field("token_type", &payload.token_type)
+                .field("scope", &payload.scope)
+                .field("id_token", &payload.id_token.as_ref().map(|_| "[redacted]"))
+                .finish(),
+        }
+    }
+}
+
+/// The token set the machine stores: the fields every refresh touches plus
+/// the opaque payload. A commit replaces the whole set.
+///
+/// `Debug` redacts the tokens, like `Session`'s.
+#[derive(Clone)]
+pub(crate) struct TokenSet {
+    /// Bearer token.
+    pub access_token: String,
+    /// Token the next refresh spends.
+    pub refresh_token: String,
+    /// Seconds until the access token expires, as of when it was issued.
+    pub expires_in: i64,
+    /// Expiry of the access token in unix seconds; filled in from
+    /// `expires_in` on commit when the server did not send it.
+    pub expires_at: Option<UnixTime>,
+    /// Everything else.
+    pub payload: TokenPayload,
+}
+
+impl fmt::Debug for TokenSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenSet")
+            .field("access_token", &"[redacted]")
+            .field("refresh_token", &"[redacted]")
+            .field("expires_in", &self.expires_in)
+            .field("expires_at", &self.expires_at)
+            .field("payload", &self.payload)
+            .finish()
+    }
+}
+
+// ── Commands (API surface → machine) ──────────────────────────────────────────
+
+/// Why a `Clear` happens; mirrors `emit_signed_out` vs `clear_session_if`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClearReason {
+    /// `clear_session()`: unconditional, stops the auto-refresh task, emits
+    /// `SignedOut` even with nothing stored.
+    Explicit,
+    /// `sign_out` succeeded (or GoTrue answered 401 / 403 / 404) for
+    /// `access_token`: clear only if it is the stored access token, and
+    /// stop the auto-refresh task only then.
+    SignedOut {
+        /// The token that was signed out.
+        access_token: String,
+    },
+}
+
+/// A caller's request. `op` names the result the caller is waiting for; the
+/// machine completes it exactly once.
+#[derive(Debug)]
+pub(crate) enum Command {
+    /// Store `set` as the current tokens and emit `event` with it: every
+    /// sign-in / verify / exchange / MFA / `set_session_unchecked` path
+    /// (`store_session`), or `store_session_spending` with `spent`, the
+    /// refresh token `set` was obtained from (recorded as spent after the
+    /// commit). Resumes the auto-refresh task if it was stopped by a
+    /// sign-out. Never waits for initialization, like today.
+    Store {
+        /// Pending result; completes with `OpOk::Tokens` (the set with
+        /// `expires_at` filled in).
+        op: OpId,
+        /// The tokens.
+        set: TokenSet,
+        /// The event to emit (`SignedIn`, `TokenRefreshed`,
+        /// `PasswordRecovery`, `MfaChallengeVerified`, ...).
+        event: AuthChangeEvent,
+        /// Refresh token `set` descends from, if the caller spent one.
+        spent: Option<String>,
+    },
+    /// `update_user`'s session part: replace the stored session's user if
+    /// `access_token` is the stored access token, then emit `UserUpdated`
+    /// with the updated session (or `None`).
+    ReplaceUser {
+        /// Pending result; completes with `OpOk::Current` (the updated set,
+        /// or `None` when the token did not match).
+        op: OpId,
+        /// The token the update was made with.
+        access_token: String,
+        /// The user GoTrue returned.
+        user: Box<User>,
+    },
+    /// `get_session()`: refresh first if expired or within the margin (or
+    /// invalidated); on a failed refresh return the stored tokens if they
+    /// have not actually expired, else the error.
+    GetSession {
+        /// Pending result; `OpOk::Current`.
+        op: OpId,
+    },
+    /// `stored_session()`: the current tokens after initialization, without
+    /// refreshing.
+    Stored {
+        /// Pending result; `OpOk::Current`.
+        op: OpId,
+    },
+    /// What a new subscription's first `next()` reports as
+    /// `InitialSession`: `GetSession`, falling back to the stored tokens if
+    /// the refresh fails. Never fails.
+    InitialSession {
+        /// Pending result; `OpOk::Current`.
+        op: OpId,
+    },
+    /// `refresh_current_session()`.
+    RefreshCurrent {
+        /// Pending result; `OpOk::Tokens`.
+        op: OpId,
+    },
+    /// `refresh_session(token)`: the stored token refreshes the stored
+    /// chain; a spent token waits for any refresh in flight and returns the
+    /// stored tokens (refreshing them with *their* token if due); any other
+    /// token is sent and its result replaces the stored tokens, starting a
+    /// new chain with `token` recorded as spent.
+    RefreshWith {
+        /// Pending result; `OpOk::Tokens`.
+        op: OpId,
+        /// The refresh token the caller holds.
+        token: String,
+    },
+    /// Drop the tokens: `clear_session()` or a successful `sign_out`.
+    Clear {
+        /// Pending result; `OpOk::Cleared(whether anything was cleared)`.
+        op: OpId,
+        /// Which of the two.
+        reason: ClearReason,
+    },
+    /// `initialize()`: load the tokens from storage once, refreshing them if
+    /// due, then report the current tokens. A storage error fails the op and
+    /// leaves the machine uninitialized (the next call retries).
+    Initialize {
+        /// Pending result; `OpOk::Current`.
+        op: OpId,
+    },
+    /// `start_auto_refresh_with(config)`: (re)start the periodic check.
+    StartAutoRefresh {
+        /// Pending result; `OpOk::Unit`.
+        op: OpId,
+        /// Tick interval, margin, backoff threshold.
+        config: AutoRefreshConfig,
+    },
+    /// `stop_auto_refresh()`.
+    StopAutoRefresh {
+        /// Pending result; `OpOk::Unit`.
+        op: OpId,
+    },
+    /// `OAuthGrant::invalidate()`: the next `AccessToken` / `GetSession`
+    /// refreshes even if the tokens look fresh (a 401 was seen).
+    Invalidate {
+        /// Pending result; `OpOk::Unit`.
+        op: OpId,
+    },
+    /// `OAuthGrant::access_token()`: a fresh access token, refreshing
+    /// single-flight when within the margin or invalidated. On a transient
+    /// failure the stored token is returned while it has not expired (and
+    /// was not invalidated). After a terminal failure every call fails with
+    /// `AuthError::GrantRevoked` until new tokens are stored.
+    AccessToken {
+        /// Pending result; `OpOk::AccessToken`.
+        op: OpId,
+    },
+}
+
+impl Command {
+    /// The pending result this command names.
+    pub(crate) fn op(&self) -> OpId {
+        match self {
+            Command::Store { op, .. }
+            | Command::ReplaceUser { op, .. }
+            | Command::GetSession { op }
+            | Command::Stored { op }
+            | Command::InitialSession { op }
+            | Command::RefreshCurrent { op }
+            | Command::RefreshWith { op, .. }
+            | Command::Clear { op, .. }
+            | Command::Initialize { op }
+            | Command::StartAutoRefresh { op, .. }
+            | Command::StopAutoRefresh { op }
+            | Command::Invalidate { op }
+            | Command::AccessToken { op } => *op,
+        }
+    }
+
+    /// Whether the command runs `ensure_initialized()` first, like its
+    /// `AuthClient` method does. `Store`, `ReplaceUser`, `Clear` and the
+    /// auto-refresh commands act on the in-memory state at once.
+    pub(crate) fn needs_init(&self) -> bool {
+        matches!(
+            self,
+            Command::GetSession { .. }
+                | Command::Stored { .. }
+                | Command::InitialSession { .. }
+                | Command::RefreshCurrent { .. }
+                | Command::RefreshWith { .. }
+                | Command::Initialize { .. }
+                | Command::AccessToken { .. }
+        )
+    }
+}
+
+// ── Inputs from the driver ────────────────────────────────────────────────────
+
+/// Why a refresh failed, as the driver classified it (today's
+/// `is_invalid_refresh_token`, extended for grants; see
+/// [`classify_refresh_error`]).
+#[derive(Debug)]
+pub(crate) enum RefreshError {
+    /// The refresh token itself is no good: retrying cannot help. The
+    /// session is cleared (`SignedOut`) / the grant is revoked, if the
+    /// token is still the stored one.
+    Terminal(AuthError),
+    /// Network, 5xx, timeout, ...: the tokens are kept and retried later.
+    Transient(AuthError),
+}
+
+impl RefreshError {
+    /// The error itself.
+    pub(crate) fn into_inner(self) -> AuthError {
+        match self {
+            Self::Terminal(err) | Self::Transient(err) => err,
+        }
+    }
+
+    /// Whether this is [`RefreshError::Terminal`].
+    pub(crate) fn is_terminal(&self) -> bool {
+        matches!(self, Self::Terminal(_))
+    }
+}
+
+// ── Outputs (machine → driver) ────────────────────────────────────────────────
+
+/// Successful completion of a command.
+#[derive(Debug, Clone)]
+pub(crate) enum OpOk {
+    /// Nothing to return.
+    Unit,
+    /// A refresh or store produced these tokens.
+    Tokens(TokenSet),
+    /// The current tokens (a read), or the updated ones (`ReplaceUser`).
+    Current(Option<TokenSet>),
+    /// Whether `Clear` dropped anything.
+    Cleared(bool),
+    /// A fresh access token (`AccessToken`).
+    AccessToken(String),
+}
+
+/// What made a grant `Revoked`.
+#[derive(Debug)]
+pub(crate) enum RevokedReason {
+    /// `Clear` on a grant (`OAuthGrant::revoke()` / explicit clear).
+    Explicit,
+    /// The refresh was rejected for good.
+    Terminal(AuthError),
+}
+
+/// The terminal error a grant was revoked by, kept to build the
+/// `AuthError::GrantRevoked` every later call fails with (`AuthError` is not
+/// `Clone`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RevokedInfo {
+    /// HTTP status of the rejection, if it was an API error.
+    pub status: Option<u16>,
+    /// The error's message.
+    pub message: String,
+    /// GoTrue's error code, if it sent one.
+    pub error_code: Option<AuthErrorCode>,
+}
+
+impl RevokedInfo {
+    /// Describe `err`.
+    pub(crate) fn of(err: &AuthError) -> Self {
+        Self {
+            status: err.status(),
+            message: err.to_string(),
+            error_code: err.error_code().cloned(),
+        }
+    }
+
+    /// The error every later call fails with.
+    pub(crate) fn to_error(&self) -> AuthError {
+        AuthError::GrantRevoked {
+            status: self.status,
+            message: self.message.clone(),
+            error_code: self.error_code.clone(),
+        }
+    }
+}
+
+/// A state change for the subscribers, run by the driver after the commit
+/// it reports (and after that commit's `Persist`).
+#[derive(Debug)]
+pub(crate) enum Change {
+    /// A user-session event, exactly as `AuthClient` broadcasts it (boxed:
+    /// a `Session` is large and an event is moved once).
+    Session(Box<AuthStateChange>),
+    /// A grant's tokens were stored or refreshed (the new set).
+    GrantRefreshed(Box<TokenSet>),
+    /// A grant was revoked: by a terminal refresh error, or explicitly.
+    GrantRevoked(RevokedReason),
+}
+
+/// What the driver must do next, in causal order.
+#[derive(Debug)]
+pub(crate) enum Output {
+    /// `POST /token?grant_type=refresh_token` (or `/oauth/token`) with
+    /// `refresh_token`; report the outcome with `refresh_done(attempt, ..)`.
+    /// At most one is in flight at a time.
+    Refresh {
+        /// Echoed in `refresh_done`.
+        attempt: AttemptId,
+        /// The token to spend.
+        refresh_token: String,
+    },
+    /// `storage.get_item(storage_key)`; report with `storage_loaded`.
+    LoadStored,
+    /// `storage.set_item(storage_key, value)` (or `remove_item` for
+    /// `None`); report with `persisted(id, ..)`. For sessions the result is
+    /// logged and ignored (the in-memory session keeps working); for grants
+    /// the machine waits for it before the new tokens become visible.
+    Persist {
+        /// Echoed in `persisted`.
+        id: PersistId,
+        /// JSON of the tokens, or `None` to remove them.
+        value: Option<String>,
+    },
+    /// Remove the stored PKCE code verifier (sessions, on sign-out).
+    RemoveCodeVerifier,
+    /// Write the access token (or `None`) to the shared `AccessToken` slot
+    /// (sessions only).
+    SyncTokenSink(Option<String>),
+    /// Notify the subscribers.
+    Emit(Change),
+    /// Resolve a caller's pending result.
+    Complete {
+        /// The operation.
+        op: OpId,
+        /// Its outcome.
+        result: Result<OpOk, AuthError>,
+    },
+}
+
+// ── Initialization state ──────────────────────────────────────────────────────
+
+/// Where the lazy storage load stands (the old `OnceCell<()>` plus the
+/// in-progress `recover_session`).
+#[derive(Debug)]
+pub(crate) enum Init {
+    /// Never loaded. The first command that needs it starts the load, unless
+    /// tokens were stored before (then that session wins and nothing is
+    /// read).
+    NotLoaded,
+    /// `LoadStored` is out; these commands wait for it, in order.
+    Loading(VecDeque<Command>),
+    /// The stored tokens are installed and their refresh (they were due) is
+    /// queued or in flight; these commands wait for it, in order.
+    Recovering(VecDeque<Command>),
+    /// Done (for good: a load never runs twice).
+    Loaded,
+}
+
+impl Init {
+    /// A short name, for test output.
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Init::NotLoaded => "NotLoaded",
+            Init::Loading(_) => "Loading",
+            Init::Recovering(_) => "Recovering",
+            Init::Loaded => "Loaded",
+        }
+    }
+
+    /// Whether a `LoadStored` is outstanding.
+    pub(crate) fn is_loading(&self) -> bool {
+        matches!(self, Init::Loading(_))
+    }
+}
+
+// ── Machine ───────────────────────────────────────────────────────────────────
+
+/// The token state machine. One owner, no I/O, no clock, no locks.
+pub(crate) struct TokenMachine {
+    /// Session or grant.
+    kind: TokenKind,
+    /// `MachineConfig::refresh_margin`.
+    default_margin: Duration,
+    /// Lazy storage load.
+    init: Init,
+    /// The current tokens (`RwLock<Option<Session>>`).
+    tokens: Option<TokenSet>,
+    /// Digests of the refresh tokens the stored chain rotated away from,
+    /// oldest first, at most [`SPENT_REFRESH_TOKEN_HISTORY`].
+    spent: VecDeque<RefreshTokenDigest>,
+    /// The refresh (or, for grants, the persist of its result) in flight:
+    /// the holder of the single-flight lock.
+    flight: Option<Flight>,
+    /// Callers waiting for the lock, in arrival order. Empty whenever
+    /// `flight` is `None`.
+    queue: VecDeque<Waiter>,
+    /// Grants: tokens a refresh produced whose persist failed. Kept out of
+    /// sight until a later persist succeeds, so the rotated refresh token is
+    /// never lost and the spent one is never sent again.
+    held: Option<Held>,
+    /// `Invalidate` was called and no new tokens have been committed since.
+    invalidated: bool,
+    /// Grants: the terminal error the chain was revoked by; `Some` only
+    /// while no tokens are stored.
+    revoked: Option<RevokedInfo>,
+    /// The auto-refresh configuration and loop.
+    auto: AutoRefresh,
+    /// Outputs not yet drained by the driver, in causal order.
+    outputs: VecDeque<Output>,
+    /// The next `AttemptId`.
+    next_attempt: u64,
+    /// The next `PersistId`.
+    next_persist: u64,
+    /// `now` of the last `handle_timeout` call (invariant 8 of realtime,
+    /// kept here: a deadline is never earlier than it).
+    last_timeout_now: Now,
+}
+
+impl fmt::Debug for TokenMachine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenMachine")
+            .field("kind", &self.kind)
+            .field("init", &self.init.name())
+            .field("tokens", &self.tokens)
+            .field("spent", &format_args!("{} digest(s)", self.spent.len()))
+            .field("flight", &self.flight)
+            .field("queue", &self.queue)
+            .field("held", &self.held.is_some())
+            .field("invalidated", &self.invalidated)
+            .field("revoked", &self.revoked)
+            .field("auto", &self.auto)
+            .field("outputs", &self.outputs.len())
+            .finish()
+    }
+}
+
+impl TokenMachine {
+    /// An empty, uninitialized machine.
+    pub(crate) fn new(config: &MachineConfig) -> Self {
+        Self {
+            kind: config.kind,
+            default_margin: config.refresh_margin,
+            init: Init::NotLoaded,
+            tokens: None,
+            spent: VecDeque::new(),
+            flight: None,
+            queue: VecDeque::new(),
+            held: None,
+            invalidated: false,
+            revoked: None,
+            auto: AutoRefresh::default(),
+            outputs: VecDeque::new(),
+            next_attempt: 1,
+            next_persist: 1,
+            last_timeout_now: Duration::ZERO,
+        }
+    }
+
+    // ── Inputs ────────────────────────────────────────────────────────────
+
+    /// A caller's command. Commands that `ensure_initialized()` wait for the
+    /// storage load (started here if it never ran); the rest run at once.
+    pub(crate) fn handle_command(&mut self, now: Now, cmd: Command) {
+        if cmd.needs_init() {
+            if let Some(cmd) = self.gate_init(cmd) {
+                self.run(now, cmd);
+            }
+        } else {
+            self.run(now, cmd);
+        }
+    }
+
+    /// Fire the auto-refresh tick if it is due. A late call (with `now`
+    /// well past the deadline) behaves as if the tick fired at `now`.
+    pub(crate) fn handle_timeout(&mut self, now: Now) {
+        self.last_timeout_now = self.last_timeout_now.max(now);
+        if self.auto.take_due(now) {
+            self.auto_tick(now);
+        }
+    }
+
+    /// The outcome of the `Refresh` with `attempt`. Results for any other
+    /// attempt (a duplicate, or one the machine no longer waits for) are
+    /// dropped.
+    pub(crate) fn refresh_done(
+        &mut self,
+        now: Now,
+        attempt: AttemptId,
+        result: Result<TokenSet, RefreshError>,
+    ) {
+        self.on_refresh_done(now, attempt, result);
+    }
+
+    /// The outcome of `LoadStored`. Dropped when no load is outstanding.
+    pub(crate) fn storage_loaded(&mut self, now: Now, result: Result<Option<String>, AuthError>) {
+        self.on_storage_loaded(now, result);
+    }
+
+    /// The outcome of the `Persist` with `id`. Only a grant's
+    /// refresh-result persist changes anything; the rest (session persists,
+    /// unknown ids) are logged by the driver and dropped here.
+    pub(crate) fn persisted(&mut self, now: Now, id: PersistId, result: Result<(), AuthError>) {
+        self.on_persisted(now, id, result);
+    }
+
+    // ── Outputs ───────────────────────────────────────────────────────────
+
+    /// The next output, in causal order. The driver drains until `None`
+    /// after every input.
+    pub(crate) fn poll_output(&mut self) -> Option<Output> {
+        self.outputs.pop_front()
+    }
+
+    /// The auto-refresh tick's deadline, if the loop is sleeping.
+    pub(crate) fn poll_timeout(&self) -> Option<Now> {
+        self.auto.deadline()
+    }
+
+    // ── Read-only state ───────────────────────────────────────────────────
+
+    /// Session or grant.
+    pub(crate) fn kind(&self) -> TokenKind {
+        self.kind
+    }
+
+    /// The current tokens.
+    pub(crate) fn tokens(&self) -> Option<&TokenSet> {
+        self.tokens.as_ref()
+    }
+
+    /// Where the storage load stands.
+    pub(crate) fn init(&self) -> &Init {
+        &self.init
+    }
+
+    /// Whether the storage load has completed (for good).
+    pub(crate) fn is_initialized(&self) -> bool {
+        matches!(self.init, Init::Loaded)
+    }
+
+    /// The refresh (or grant persist) in flight.
+    pub(crate) fn flight(&self) -> Option<&Flight> {
+        self.flight.as_ref()
+    }
+
+    /// Callers waiting for the single-flight lock, in order.
+    pub(crate) fn queue(&self) -> &VecDeque<Waiter> {
+        &self.queue
+    }
+
+    /// Whether `refresh_token` is one the stored chain rotated away from.
+    pub(crate) fn is_spent(&self, refresh_token: &str) -> bool {
+        self.spent.contains(&refresh_token_digest(refresh_token))
+    }
+
+    /// The spent digests, oldest first.
+    pub(crate) fn spent(&self) -> &VecDeque<RefreshTokenDigest> {
+        &self.spent
+    }
+
+    /// Grants: tokens whose persist failed, waiting for a retry.
+    pub(crate) fn held(&self) -> Option<&Held> {
+        self.held.as_ref()
+    }
+
+    /// `Invalidate` was called and nothing was committed since.
+    pub(crate) fn is_invalidated(&self) -> bool {
+        self.invalidated
+    }
+
+    /// Grants: why the chain was revoked, if it was.
+    pub(crate) fn revoked(&self) -> Option<&RevokedInfo> {
+        self.revoked.as_ref()
+    }
+
+    /// `is_auto_refresh_running()`: a loop exists (sleeping or refreshing).
+    pub(crate) fn is_auto_refresh_running(&self) -> bool {
+        self.auto.is_running()
+    }
+
+    /// The auto-refresh state.
+    pub(crate) fn auto(&self) -> &AutoRefresh {
+        &self.auto
+    }
+
+    /// The margin `GetSession` / `AccessToken` refresh within: the
+    /// auto-refresh configuration's if one is set, else the machine's.
+    pub(crate) fn margin(&self) -> Duration {
+        self.auto.margin().unwrap_or(self.default_margin)
+    }
+
+    // ── Helpers ───────────────────────────────────────────────────────────
+
+    /// Queue an output.
+    fn emit(&mut self, output: Output) {
+        self.outputs.push_back(output);
+    }
+
+    /// Complete a caller's operation.
+    fn complete(&mut self, op: OpId, result: Result<OpOk, AuthError>) {
+        self.emit(Output::Complete { op, result });
+    }
+
+    /// The error a read of missing tokens gets: `GrantRevoked` while a grant
+    /// is revoked, else `NoSession`.
+    fn no_tokens_error(&self) -> AuthError {
+        match &self.revoked {
+            Some(info) => info.to_error(),
+            None => AuthError::NoSession,
+        }
+    }
+
+    /// Run a command that is past the initialization gate.
+    fn run(&mut self, now: Now, cmd: Command) {
+        match cmd {
+            Command::Store {
+                op,
+                set,
+                event,
+                spent,
+            } => self.cmd_store(now, op, set, event, spent),
+            Command::ReplaceUser {
+                op,
+                access_token,
+                user,
+            } => self.cmd_replace_user(op, &access_token, *user),
+            Command::GetSession { op } => self.cmd_read_refreshing(now, Path::GetSession(op)),
+            Command::Stored { op } => {
+                let current = self.tokens.clone();
+                self.complete(op, Ok(OpOk::Current(current)));
+            }
+            Command::InitialSession { op } => {
+                self.cmd_read_refreshing(now, Path::InitialSession(op))
+            }
+            Command::RefreshCurrent { op } => self.cmd_refresh_current(now, op),
+            Command::RefreshWith { op, token } => self.enqueue(now, Waiter::With { op, token }),
+            Command::Clear { op, reason } => self.cmd_clear(now, op, reason),
+            Command::Initialize { op } => {
+                let current = self.tokens.clone();
+                self.complete(op, Ok(OpOk::Current(current)));
+            }
+            Command::StartAutoRefresh { op, config } => {
+                self.start_auto_refresh(now, config);
+                self.complete(op, Ok(OpOk::Unit));
+            }
+            Command::StopAutoRefresh { op } => {
+                self.stop_auto_refresh();
+                self.complete(op, Ok(OpOk::Unit));
+            }
+            Command::Invalidate { op } => {
+                self.invalidated = true;
+                self.complete(op, Ok(OpOk::Unit));
+            }
+            Command::AccessToken { op } => self.cmd_access_token(now, op),
+        }
+    }
+
+    /// `get_session()` / the `InitialSession` read: refresh first when the
+    /// tokens are expired, within the margin or invalidated.
+    fn cmd_read_refreshing(&mut self, now: Now, path: Path) {
+        let op = path.op().unwrap_or(OpId(0));
+        let Some(set) = &self.tokens else {
+            self.complete(op, Ok(OpOk::Current(None)));
+            return;
+        };
+        if !self.invalidated && !should_refresh(set, self.margin(), now) {
+            let current = Some(set.clone());
+            self.complete(op, Ok(OpOk::Current(current)));
+            return;
+        }
+        let used = set.refresh_token.clone();
+        self.enqueue(now, Waiter::Stored { used, path });
+    }
+
+    /// `refresh_current_session()`.
+    fn cmd_refresh_current(&mut self, now: Now, op: OpId) {
+        let Some(set) = &self.tokens else {
+            let err = self.no_tokens_error();
+            self.complete(op, Err(err));
+            return;
+        };
+        let used = set.refresh_token.clone();
+        self.enqueue(
+            now,
+            Waiter::Stored {
+                used,
+                path: Path::RefreshCurrent(op),
+            },
+        );
+    }
+
+    /// `OAuthGrant::access_token()`.
+    fn cmd_access_token(&mut self, now: Now, op: OpId) {
+        let Some(set) = &self.tokens else {
+            let err = self.no_tokens_error();
+            self.complete(op, Err(err));
+            return;
+        };
+        if !self.invalidated && !should_refresh(set, self.margin(), now) {
+            let token = set.access_token.clone();
+            self.complete(op, Ok(OpOk::AccessToken(token)));
+            return;
+        }
+        let used = set.refresh_token.clone();
+        self.enqueue(
+            now,
+            Waiter::Stored {
+                used,
+                path: Path::AccessToken(op),
+            },
+        );
+    }
+
+    // ── Invariants (brief §8; checked by the tests after every step) ──────
+
+    #[cfg(test)]
+    /// Check the structural invariants the machine can see on its own
+    /// (1, 6 and the internal consistency behind 2, 3 and 4). The output
+    /// stream properties (the token on every `Refresh`, exactly-once
+    /// completion, `Persist` before `Emit`, no `Refresh` while the stored
+    /// tokens are unknown or after a terminal outcome) are checked by the
+    /// test harness. Returns a description of the first violation.
+    pub(crate) fn check_invariants(&self) -> Result<(), String> {
+        // 1: at most one refresh in flight is the type; the queue is drained
+        // whenever the lock is free.
+        if self.flight.is_none() && !self.queue.is_empty() {
+            return Err(format!(
+                "{} waiters queued with no refresh in flight",
+                self.queue.len()
+            ));
+        }
+        if let Some(flight) = &self.flight {
+            // The request carries the holder's token.
+            let expected = match &flight.holder {
+                Holder::Stored { used, .. } => used,
+                Holder::Unknown { token, .. } => token,
+            };
+            match &flight.stage {
+                Stage::Requesting { token, .. } if token != expected => {
+                    return Err("in-flight refresh token differs from its holder's".to_string());
+                }
+                Stage::Persisting { .. } if self.kind != TokenKind::OAuthGrant => {
+                    return Err("a session machine is waiting for a persist".to_string());
+                }
+                _ => {}
+            }
+        }
+
+        // Spent history: bounded, deduplicated.
+        if self.spent.len() > SPENT_REFRESH_TOKEN_HISTORY {
+            return Err(format!("{} spent digests", self.spent.len()));
+        }
+        for (i, digest) in self.spent.iter().enumerate() {
+            if self.spent.iter().skip(i + 1).any(|d| d == digest) {
+                return Err("duplicate spent digest".to_string());
+            }
+        }
+
+        // Grant-only state.
+        if self.kind != TokenKind::OAuthGrant {
+            if self.held.is_some() {
+                return Err("held tokens on a session machine".to_string());
+            }
+            if self.revoked.is_some() {
+                return Err("revoked session machine".to_string());
+            }
+        }
+        if self.revoked.is_some() && self.tokens.is_some() {
+            return Err("revoked with tokens stored".to_string());
+        }
+
+        // Initialization: exactly one Recover waiter while Recovering, none
+        // otherwise; nothing waits while NotLoaded or Loaded.
+        let recovers = self
+            .queue
+            .iter()
+            .filter(|w| {
+                matches!(
+                    w,
+                    Waiter::Stored {
+                        path: Path::Recover,
+                        ..
+                    }
+                )
+            })
+            .count()
+            + usize::from(matches!(
+                self.flight.as_ref().map(|f| &f.holder),
+                Some(Holder::Stored {
+                    path: Path::Recover,
+                    ..
+                })
+            ));
+        let expected = usize::from(matches!(self.init, Init::Recovering(_)));
+        if recovers != expected {
+            return Err(format!(
+                "{recovers} recover waiters while {}",
+                self.init.name()
+            ));
+        }
+
+        // 6: a deadline only while a loop sleeps; a running loop has a
+        // configuration; a refreshing loop has exactly one Auto waiter.
+        self.auto.check_consistency()?;
+        if let Some(generation) = self.auto.refreshing_generation() {
+            let autos = self
+                .queue
+                .iter()
+                .filter(
+                    |w| matches!(w, Waiter::Stored { path: Path::Auto(g), .. } if *g == generation),
+                )
+                .count()
+                + usize::from(matches!(
+                    self.flight.as_ref().map(|f| &f.holder),
+                    Some(Holder::Stored { path: Path::Auto(g), .. }) if *g == generation
+                ));
+            if autos != 1 {
+                return Err(format!(
+                    "{autos} auto waiters for the refreshing loop (generation {generation})"
+                ));
+            }
+        } else if let Some(generation) = self.auto.generation() {
+            let autos = self
+                .queue
+                .iter()
+                .filter(
+                    |w| matches!(w, Waiter::Stored { path: Path::Auto(g), .. } if *g == generation),
+                )
+                .count();
+            if autos != 0 {
+                return Err(format!(
+                    "{autos} auto waiters for a sleeping loop (generation {generation})"
+                ));
+            }
+        }
+        if let Some(at) = self.poll_timeout() {
+            if at < self.last_timeout_now {
+                return Err(format!(
+                    "deadline {at:?} earlier than the last handled now {:?}",
+                    self.last_timeout_now
+                ));
+            }
+        }
+        Ok(())
+    }
+}
