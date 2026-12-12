@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 # Minimum supported Rust version: uuid 1.29 (and so the default dependency
@@ -25,15 +25,15 @@ authors = ["Brainwires"]
 
 [workspace.dependencies]
 # Internal crates
-supabase-client-core = { path = "crates/supabase-client-core", version = "0.4.1", default-features = false }
-supabase-client-query = { path = "crates/supabase-client-query", version = "0.4.1", default-features = false }
-supabase-client-derive = { path = "crates/supabase-client-derive", version = "0.4.1", default-features = false }
-supabase-client-auth = { path = "crates/supabase-client-auth", version = "0.4.1", default-features = false }
-supabase-client-realtime = { path = "crates/supabase-client-realtime", version = "0.4.1", default-features = false }
-supabase-client-storage = { path = "crates/supabase-client-storage", version = "0.4.1", default-features = false }
-supabase-client-functions = { path = "crates/supabase-client-functions", version = "0.4.1", default-features = false }
-supabase-client-graphql = { path = "crates/supabase-client-graphql", version = "0.4.1", default-features = false }
-supabase-client-sdk = { path = "crates/supabase-client-sdk", version = "0.4.1", default-features = false }
+supabase-client-core = { path = "crates/supabase-client-core", version = "0.5.0", default-features = false }
+supabase-client-query = { path = "crates/supabase-client-query", version = "0.5.0", default-features = false }
+supabase-client-derive = { path = "crates/supabase-client-derive", version = "0.5.0", default-features = false }
+supabase-client-auth = { path = "crates/supabase-client-auth", version = "0.5.0", default-features = false }
+supabase-client-realtime = { path = "crates/supabase-client-realtime", version = "0.5.0", default-features = false }
+supabase-client-storage = { path = "crates/supabase-client-storage", version = "0.5.0", default-features = false }
+supabase-client-functions = { path = "crates/supabase-client-functions", version = "0.5.0", default-features = false }
+supabase-client-graphql = { path = "crates/supabase-client-graphql", version = "0.5.0", default-features = false }
+supabase-client-sdk = { path = "crates/supabase-client-sdk", version = "0.5.0", default-features = false }
 
 # Database. No TLS feature here: supabase-client-core's `rustls` / `native-tls`
 # features pick sqlx's TLS backend (`tls-rustls-aws-lc-rs` / `tls-native-tls`)
