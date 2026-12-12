@@ -157,3 +157,22 @@ Only the white-box lib tests of internals (the `reader_fuzz` setup) may be porte
 - **wasm `!Send` transport.** The driver is generic over the transport; the machine is `Send`.
 - **Size.** About 2.3k lines of `client.rs` get rewritten. Keep the old module until phase 4 passes,
   then delete it in one commit.
+
+## Follow-ups after the swap (decided 2026-12-12)
+The rewrite keeps today's behaviour exactly, so the old suites prove equivalence. Deliberate behaviour
+changes come afterwards as normal changes. They use runtime options, never Cargo feature flags:
+Cargo features unify across the dependency graph and must be purely additive.
+
+1. **Auto-connect on subscribe (realtime-js parity).**
+   - Next minor release: an opt-in `RealtimeConfig::with_auto_connect(true)`. `subscribe()` while
+     Disconnected registers the channel, starts a connect, and joins once connected (the spec's
+     original §3 semantics).
+   - 0.6.0: make it the default.
+2. **Token precedence: no change.** Client-wide (`set_auth` / session) beats per-channel, as realtime-js
+   `setAuth` does. Document on `RealtimeChannel::update_access_token` that a client-wide token
+   overwrites it at the next sync.
+3. **`ChannelState::Leaving`.** It is never observable after the rewrite. Deprecate it in the next minor
+   release; remove it in 0.6.0.
+4. **Redundant first token push.** The first heartbeat sync after a session slot is observed re-pushes the
+   token that every channel already joined with (the old `synced_token` starts empty). Seed the synced
+   token when joins go out. This changes observable frames, so update the hardening test that pins it.
