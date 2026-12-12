@@ -366,3 +366,76 @@ async fn invoke_full_lifecycle() {
         .expect("echo-binary invoke failed");
     assert_eq!(resp.bytes(), &input);
 }
+
+// ─── 0.4.1: client-wide default region ────────────────────────
+//
+// The local edge runtime does not route by region; it only sees the
+// `x-region` header (echoed by `echo-headers`). These tests check that a
+// region-pinned client still invokes successfully and that the per-call
+// region and `FunctionRegion::Any` behave as documented.
+
+#[tokio::test]
+async fn invoke_with_client_default_region() {
+    if should_skip() {
+        return;
+    }
+    let client = functions_client().with_region(FunctionRegion::EuWest2);
+    let response = client
+        .invoke("echo-headers", InvokeOptions::new())
+        .await
+        .expect("invoke with a client-wide region failed");
+    assert_eq!(response.status(), 200);
+    let data: serde_json::Value = response.json().unwrap();
+    assert_eq!(data["headers"]["x-region"], "eu-west-2");
+
+    // A body-carrying call to another function also succeeds.
+    let resp = client
+        .invoke(
+            "hello",
+            InvokeOptions::new().body(serde_json::json!({"name": "Region"})),
+        )
+        .await
+        .expect("hello with a client-wide region failed");
+    let data: serde_json::Value = resp.json().unwrap();
+    assert_eq!(data["message"], "Hello Region!");
+}
+
+#[tokio::test]
+async fn invoke_per_call_region_overrides_client_default() {
+    if should_skip() {
+        return;
+    }
+    let client = functions_client().with_region(FunctionRegion::EuWest2);
+    let response = client
+        .invoke(
+            "echo-headers",
+            InvokeOptions::new().region(FunctionRegion::UsEast1),
+        )
+        .await
+        .expect("invoke with a per-call region failed");
+    assert_eq!(response.status(), 200);
+    let data: serde_json::Value = response.json().unwrap();
+    assert_eq!(data["headers"]["x-region"], "us-east-1");
+}
+
+#[tokio::test]
+async fn invoke_region_any_sends_no_region() {
+    if should_skip() {
+        return;
+    }
+    let client = functions_client().with_region(FunctionRegion::EuWest2);
+    let response = client
+        .invoke(
+            "echo-headers",
+            InvokeOptions::new().region(FunctionRegion::Any),
+        )
+        .await
+        .expect("invoke with FunctionRegion::Any failed");
+    assert_eq!(response.status(), 200);
+    let data: serde_json::Value = response.json().unwrap();
+    assert!(
+        data["headers"].get("x-region").is_none(),
+        "x-region should not be sent: {}",
+        data["headers"]
+    );
+}

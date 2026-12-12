@@ -1286,3 +1286,206 @@ mod integration_tests {
         assert!(storage.get_bucket(&name).await.is_err());
     }
 }
+
+// ─── 0.4.1 additions (require local Supabase) ────────────────
+
+#[cfg(test)]
+mod integration_0_4_1 {
+    use super::*;
+    use supabase_client_storage::{
+        BucketLifecycleConfiguration, LifecycleRule, LifecycleRuleStatus,
+        NoncurrentVersionExpiration, VersioningStatus,
+    };
+
+    // ─── TUS resumable upload with contentEncoding ───────────
+
+    #[tokio::test]
+    async fn resumable_upload_with_content_encoding_then_download() {
+        let storage = storage_client();
+        let name = test_bucket_name("tus-enc");
+        storage
+            .create_bucket(&name, BucketOptions::new())
+            .await
+            .expect("create_bucket failed");
+
+        let file_api = storage.from(&name);
+        // Opaque bytes: the client has no gzip decoding enabled, so the
+        // download must return exactly what was stored.
+        let content: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+
+        let result = file_api
+            .resumable_upload("enc/data.bin", content.clone())
+            .content_type("application/octet-stream")
+            .content_encoding("gzip")
+            .send()
+            .await;
+        let result = match result {
+            Ok(r) => r,
+            Err(e) => {
+                cleanup_bucket(&storage, &name).await;
+                panic!("resumable upload with content_encoding failed: {:?}", e);
+            }
+        };
+        assert_eq!(result.path, "enc/data.bin");
+        assert_eq!(result.size, content.len() as u64);
+
+        let downloaded = file_api.download("enc/data.bin").await;
+        cleanup_bucket(&storage, &name).await;
+        assert_eq!(downloaded.expect("download failed"), content);
+    }
+
+    // ─── Path validation (no request is sent) ────────────────
+
+    /// Ids and paths with a tab, CR or LF are rejected with `InvalidPath`
+    /// before any request: the same calls on a client pointed at a closed
+    /// port fail with `InvalidPath`, not a connection error, and against the
+    /// live server nothing is created.
+    #[tokio::test]
+    async fn path_with_tab_or_newline_rejected_locally() {
+        let dead = StorageClient::new("http://127.0.0.1:9", &service_role_key()).unwrap();
+        let live = storage_client();
+        let name = test_bucket_name("ctl-path");
+        live.create_bucket(&name, BucketOptions::new())
+            .await
+            .expect("create_bucket failed");
+
+        for client in [&dead, &live] {
+            for bad in ["a\tb.txt", "dir/.\t./x.txt", "line\nbreak.txt", "cr\r.txt"] {
+                let err = client
+                    .from(&name)
+                    .upload(bad, b"x".to_vec(), FileOptions::new())
+                    .await
+                    .expect_err("upload with a control character must fail");
+                assert!(
+                    matches!(err, StorageError::InvalidPath(_)),
+                    "upload {:?}: expected InvalidPath, got {:?}",
+                    bad,
+                    err
+                );
+                let err = client
+                    .from(&name)
+                    .download(bad)
+                    .await
+                    .expect_err("download with a control character must fail");
+                assert!(
+                    matches!(err, StorageError::InvalidPath(_)),
+                    "download {:?}: expected InvalidPath, got {:?}",
+                    bad,
+                    err
+                );
+            }
+            for bad_bucket in [".\t.", "bucket\n", "b\rx"] {
+                let err = client
+                    .get_bucket(bad_bucket)
+                    .await
+                    .expect_err("bucket id with a control character must fail");
+                assert!(
+                    matches!(err, StorageError::InvalidPath(_)),
+                    "get_bucket {:?}: expected InvalidPath, got {:?}",
+                    bad_bucket,
+                    err
+                );
+                let err = client
+                    .from(bad_bucket)
+                    .upload("ok.txt", b"x".to_vec(), FileOptions::new())
+                    .await
+                    .expect_err("upload into an invalid bucket id must fail");
+                assert!(
+                    matches!(err, StorageError::InvalidPath(_)),
+                    "from({:?}).upload: expected InvalidPath, got {:?}",
+                    bad_bucket,
+                    err
+                );
+            }
+        }
+
+        // Nothing reached the live bucket (`"a\tb.txt"` would have been
+        // stored as `ab.txt` if the tab had been stripped and sent).
+        let listed = live
+            .from(&name)
+            .list(None, None)
+            .await
+            .expect("list failed");
+        cleanup_bucket(&live, &name).await;
+        assert!(listed.is_empty(), "unexpected objects: {:?}", listed);
+    }
+
+    // ─── Bucket lifecycle ────────────────────────────────────
+
+    /// Bucket lifecycle get/update/delete against the real storage-api.
+    ///
+    /// The lifecycle routes exist in the storage-api the Supabase CLI pins
+    /// (v1.106.5 with CLI 3.6.0), but they are gated on
+    /// `STORAGE_VERSIONING_ENABLED`, which the CLI's local stack does not set:
+    /// all three routes answer `FeatureNotEnabled` there (HTTP 400 with
+    /// `"statusCode": "409"` in the body, verified with curl against
+    /// `supabase start`). In that case the test checks that each
+    /// call reaches the route and surfaces that exact code through
+    /// `StorageError::code()`. Where the feature is on, it runs the full
+    /// round trip instead.
+    #[tokio::test]
+    async fn bucket_lifecycle_round_trip_or_feature_disabled() {
+        let storage = storage_client();
+        let name = test_bucket_name("lifecycle");
+        storage
+            .create_bucket(&name, BucketOptions::new())
+            .await
+            .expect("create_bucket failed");
+
+        let config = || {
+            BucketLifecycleConfiguration::new().rule(
+                LifecycleRule::new(LifecycleRuleStatus::Enabled)
+                    .id("expire-history")
+                    .noncurrent_version_expiration(
+                        NoncurrentVersionExpiration::new(30).newer_noncurrent_versions(2),
+                    ),
+            )
+        };
+
+        let first = storage.get_bucket_lifecycle(&name).await;
+        match first {
+            Err(e) if e.code() == Some("FeatureNotEnabled") => {
+                // Local stack: lifecycle disabled (see the doc comment).
+                let put = storage.update_bucket_lifecycle(&name, config()).await;
+                let del = storage.delete_bucket_lifecycle(&name).await;
+                cleanup_bucket(&storage, &name).await;
+                let put = put.expect_err("update must fail while the feature is off");
+                assert_eq!(put.code(), Some("FeatureNotEnabled"), "{put:?}");
+                let del = del.expect_err("delete must fail while the feature is off");
+                assert_eq!(del.code(), Some("FeatureNotEnabled"), "{del:?}");
+            }
+            Err(e) if e.code() == Some("NoSuchLifecycleConfiguration") => {
+                // Lifecycle enabled: rules need versioning on the bucket.
+                let result = async {
+                    storage
+                        .update_bucket(
+                            &name,
+                            BucketOptions::new().versioning_status(VersioningStatus::Enabled),
+                        )
+                        .await?;
+                    let stored = storage.update_bucket_lifecycle(&name, config()).await?;
+                    let fetched = storage.get_bucket_lifecycle(&name).await?;
+                    storage.delete_bucket_lifecycle(&name).await?;
+                    let after = storage.get_bucket_lifecycle(&name).await;
+                    Ok::<_, StorageError>((stored, fetched, after))
+                }
+                .await;
+                cleanup_bucket(&storage, &name).await;
+                let (stored, fetched, after) = result.expect("lifecycle round trip failed");
+                assert_eq!(stored.rules.len(), 1);
+                assert_eq!(stored.rules[0].id.as_deref(), Some("expire-history"));
+                assert_eq!(stored.rules[0].status, LifecycleRuleStatus::Enabled);
+                assert_eq!(fetched, stored);
+                let after = after.expect_err("policy must be gone after delete");
+                assert_eq!(after.code(), Some("NoSuchLifecycleConfiguration"));
+            }
+            other => {
+                cleanup_bucket(&storage, &name).await;
+                panic!(
+                    "get_bucket_lifecycle on a new bucket: expected \
+                     NoSuchLifecycleConfiguration or FeatureNotEnabled, got {other:?}"
+                );
+            }
+        }
+    }
+}

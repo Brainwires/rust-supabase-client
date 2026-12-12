@@ -5,30 +5,47 @@ use uuid::Uuid;
 /// Type-erased SQL parameter for dynamic query building.
 #[derive(Debug, Clone)]
 pub enum SqlParam {
+    /// SQL `NULL` (JSON `null` over PostgREST).
     Null,
+    /// A `boolean`.
     Bool(bool),
+    /// A `smallint` (`i16`).
     I16(i16),
+    /// An `integer` (`i32`).
     I32(i32),
+    /// A `bigint` (`i64`).
     I64(i64),
+    /// A `real` (`f32`).
     F32(f32),
+    /// A `double precision` (`f64`).
     F64(f64),
+    /// A `text` / `varchar` string.
     Text(String),
+    /// A `uuid`.
     Uuid(Uuid),
     /// `timestamp` (without time zone).
     Timestamp(PrimitiveDateTime),
     /// `timestamptz`. Sent to PostgREST in UTC (`+00:00`).
     TimestampTz(OffsetDateTime),
+    /// A `date`.
     Date(Date),
+    /// A `time` (without time zone).
     Time(Time),
+    /// A `json` / `jsonb` value.
     Json(JsonValue),
+    /// A `bytea` value.
     ByteArray(Vec<u8>),
+    /// A `text[]` array.
     TextArray(Vec<String>),
+    /// An `integer[]` array.
     I32Array(Vec<i32>),
+    /// A `bigint[]` array.
     I64Array(Vec<i64>),
 }
 
 /// Trait for converting Rust types into `SqlParam`.
 pub trait IntoSqlParam {
+    /// Convert `self` into a type-erased [`SqlParam`].
     fn into_sql_param(self) -> SqlParam;
 }
 
@@ -398,6 +415,7 @@ pub enum PatternQuantifier {
 }
 
 impl PatternQuantifier {
+    /// The SQL keyword (`ALL` / `ANY`).
     pub fn as_sql(&self) -> &'static str {
         match self {
             Self::All => "ALL",
@@ -432,15 +450,21 @@ impl PatternOperator {
     }
 }
 
+/// Value tested by the `IS` filter (`is.null`, `is.true`, ...).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IsValue {
+    /// `IS NULL`.
     Null,
+    /// `IS NOT NULL`.
     NotNull,
+    /// `IS TRUE`.
     True,
+    /// `IS FALSE`.
     False,
 }
 
 impl IsValue {
+    /// The SQL predicate (`IS NULL`, `IS NOT NULL`, `IS TRUE`, `IS FALSE`).
     pub fn as_sql(&self) -> &'static str {
         match self {
             Self::Null => "IS NULL",
@@ -451,10 +475,14 @@ impl IsValue {
     }
 }
 
+/// Text-search flavour, selecting the tsquery parser (postgrest-js `type`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextSearchType {
+    /// `plainto_tsquery` (PostgREST `plfts`): plain text, terms are AND-ed.
     Plain,
+    /// `phraseto_tsquery` (PostgREST `phfts`): terms must appear as a phrase.
     Phrase,
+    /// `websearch_to_tsquery` (PostgREST `wfts`): web-search-style syntax (quotes, `or`, `-`).
     Websearch,
     /// `to_tsquery` (PostgREST `fts`, the postgrest-js default): the query
     /// uses tsquery syntax (`'fat' & 'rat'`).
@@ -462,6 +490,7 @@ pub enum TextSearchType {
 }
 
 impl TextSearchType {
+    /// The PostgreSQL function that parses the query for this search type.
     pub fn function_name(&self) -> &'static str {
         match self {
             Self::Tsquery => "to_tsquery",
@@ -514,13 +543,17 @@ pub struct OrderClause {
     pub nulls: Option<NullsPosition>,
 }
 
+/// Sort direction of an `ORDER BY` clause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrderDirection {
+    /// Ascending order (`ASC`).
     Ascending,
+    /// Descending order (`DESC`).
     Descending,
 }
 
 impl OrderDirection {
+    /// The SQL keyword (`ASC` / `DESC`).
     pub fn as_sql(&self) -> &'static str {
         match self {
             Self::Ascending => "ASC",
@@ -529,13 +562,17 @@ impl OrderDirection {
     }
 }
 
+/// Placement of `NULL` values in an `ORDER BY` clause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NullsPosition {
+    /// `NULLS FIRST`.
     First,
+    /// `NULLS LAST`.
     Last,
 }
 
 impl NullsPosition {
+    /// The SQL clause (`NULLS FIRST` / `NULLS LAST`).
     pub fn as_sql(&self) -> &'static str {
         match self {
             Self::First => "NULLS FIRST",
@@ -651,6 +688,7 @@ pub struct ExplainOptions {
     pub buffers: bool,
     /// Include WAL record generation (`WAL`, requires `analyze`).
     pub wal: bool,
+    /// Output format of the plan (default [`ExplainFormat::Json`]).
     pub format: ExplainFormat,
 }
 
@@ -689,9 +727,13 @@ impl ExplainOptions {
 /// Output format for EXPLAIN.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExplainFormat {
+    /// Plain text plan (`FORMAT TEXT`).
     Text,
+    /// JSON plan (`FORMAT JSON`), the default.
     Json,
+    /// XML plan (`FORMAT XML`).
     Xml,
+    /// YAML plan (`FORMAT YAML`).
     Yaml,
 }
 
@@ -706,6 +748,7 @@ impl ExplainFormat {
         }
     }
 
+    /// The SQL `FORMAT` keyword (`TEXT`, `JSON`, `XML`, `YAML`).
     pub fn as_sql(&self) -> &'static str {
         match self {
             Self::Text => "TEXT",

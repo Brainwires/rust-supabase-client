@@ -33,6 +33,7 @@ use crate::types::SortOrder;
 /// An analytics bucket.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnalyticBucket {
+    /// Bucket name.
     pub name: String,
     /// Always `"ANALYTICS"`.
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
@@ -40,8 +41,10 @@ pub struct AnalyticBucket {
     /// Table format, e.g. `"iceberg"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
+    /// Creation timestamp (ISO 8601), when returned by the server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+    /// Last-update timestamp (ISO 8601), when returned by the server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
 }
@@ -49,35 +52,44 @@ pub struct AnalyticBucket {
 /// Options for [`StorageAnalyticsClient::list_buckets`].
 #[derive(Debug, Clone, Default)]
 pub struct ListAnalyticsBucketsOptions {
+    /// Maximum number of buckets to return.
     pub limit: Option<u32>,
+    /// Number of buckets to skip.
     pub offset: Option<u32>,
     /// `"name"`, `"created_at"` or `"updated_at"`.
     pub sort_column: Option<String>,
+    /// Sort direction.
     pub sort_order: Option<SortOrder>,
+    /// Only return buckets whose name matches this search text.
     pub search: Option<String>,
 }
 
 impl ListAnalyticsBucketsOptions {
+    /// Create empty options (server defaults for everything).
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Set the maximum number of buckets to return.
     pub fn limit(mut self, limit: u32) -> Self {
         self.limit = Some(limit);
         self
     }
 
+    /// Set the number of buckets to skip.
     pub fn offset(mut self, offset: u32) -> Self {
         self.offset = Some(offset);
         self
     }
 
+    /// Sort by `column` (`"name"`, `"created_at"` or `"updated_at"`) in the given order.
     pub fn sort_by(mut self, column: &str, order: SortOrder) -> Self {
         self.sort_column = Some(column.to_string());
         self.sort_order = Some(order);
         self
     }
 
+    /// Filter buckets by name search text.
     pub fn search(mut self, search: &str) -> Self {
         self.search = Some(search.to_string());
         self
@@ -192,20 +204,24 @@ pub struct ListNamespacesOptions {
 }
 
 impl ListNamespacesOptions {
+    /// Create empty options (list every top-level namespace, server page size).
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// List only children of this namespace, given as its levels.
     pub fn parent(mut self, parent: &[&str]) -> Self {
         self.parent = Some(parent.iter().map(|s| s.to_string()).collect());
         self
     }
 
+    /// Continue from a `next_page_token` returned by a previous page.
     pub fn page_token(mut self, token: &str) -> Self {
         self.page_token = Some(token.to_string());
         self
     }
 
+    /// Set the maximum number of results per page.
     pub fn page_size(mut self, size: u32) -> Self {
         self.page_size = Some(size);
         self
@@ -218,6 +234,7 @@ pub struct ListNamespacesResponse {
     /// Each namespace as its list of levels, e.g. `["analytics", "events"]`.
     #[serde(default)]
     pub namespaces: Vec<Vec<String>>,
+    /// Token to pass as `page_token` to fetch the next page, or `None` on the last page.
     #[serde(
         default,
         rename = "next-page-token",
@@ -229,7 +246,9 @@ pub struct ListNamespacesResponse {
 /// A namespace and its properties.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NamespaceMetadata {
+    /// The namespace as its list of levels.
     pub namespace: Vec<String>,
+    /// Namespace properties (key/value strings).
     #[serde(default)]
     pub properties: HashMap<String, String>,
 }
@@ -237,8 +256,10 @@ pub struct NamespaceMetadata {
 /// Response of [`AnalyticsCatalog::update_namespace_properties`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UpdateNamespacePropertiesResponse {
+    /// Property keys that were added or changed.
     #[serde(default)]
     pub updated: Vec<String>,
+    /// Property keys that were removed.
     #[serde(default)]
     pub removed: Vec<String>,
     /// Keys asked to be removed that did not exist.
@@ -249,20 +270,25 @@ pub struct UpdateNamespacePropertiesResponse {
 /// Options for [`AnalyticsCatalog::list_tables`].
 #[derive(Debug, Clone, Default)]
 pub struct ListTablesOptions {
+    /// Continuation token from a previous page.
     pub page_token: Option<String>,
+    /// Maximum number of results per page.
     pub page_size: Option<u32>,
 }
 
 impl ListTablesOptions {
+    /// Create empty options (server page size, first page).
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Continue from a `next_page_token` returned by a previous page.
     pub fn page_token(mut self, token: &str) -> Self {
         self.page_token = Some(token.to_string());
         self
     }
 
+    /// Set the maximum number of results per page.
     pub fn page_size(mut self, size: u32) -> Self {
         self.page_size = Some(size);
         self
@@ -272,15 +298,19 @@ impl ListTablesOptions {
 /// A table's namespace and name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableIdentifier {
+    /// Namespace levels containing the table.
     pub namespace: Vec<String>,
+    /// Table name.
     pub name: String,
 }
 
 /// Response of [`AnalyticsCatalog::list_tables`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ListTablesResponse {
+    /// Tables in the requested namespace.
     #[serde(default)]
     pub identifiers: Vec<TableIdentifier>,
+    /// Token to pass as `page_token` to fetch the next page, or `None` on the last page.
     #[serde(
         default,
         rename = "next-page-token",
@@ -295,21 +325,29 @@ pub struct ListTablesResponse {
 /// e.g. `{"type": "struct", "schema-id": 0, "fields": [...]}`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CreateTableRequest {
+    /// Table name.
     pub name: String,
+    /// Iceberg table schema as JSON.
     pub schema: Value,
+    /// Base location for the table's data; the server chooses one when omitted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
+    /// Iceberg partition spec as JSON (`partition-spec`).
     #[serde(rename = "partition-spec", skip_serializing_if = "Option::is_none")]
     pub partition_spec: Option<Value>,
+    /// Iceberg sort order as JSON (`write-order`).
     #[serde(rename = "write-order", skip_serializing_if = "Option::is_none")]
     pub write_order: Option<Value>,
+    /// When `true`, stage the table creation without committing it (`stage-create`).
     #[serde(rename = "stage-create", skip_serializing_if = "Option::is_none")]
     pub stage_create: Option<bool>,
+    /// Table properties (key/value strings).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub properties: Option<HashMap<String, String>>,
 }
 
 impl CreateTableRequest {
+    /// Create a request for table `name` with the given Iceberg `schema`.
     pub fn new(name: &str, schema: Value) -> Self {
         Self {
             name: name.to_string(),
@@ -322,26 +360,31 @@ impl CreateTableRequest {
         }
     }
 
+    /// Set the table's base location.
     pub fn location(mut self, location: &str) -> Self {
         self.location = Some(location.to_string());
         self
     }
 
+    /// Set the Iceberg partition spec.
     pub fn partition_spec(mut self, spec: Value) -> Self {
         self.partition_spec = Some(spec);
         self
     }
 
+    /// Set the Iceberg write (sort) order.
     pub fn write_order(mut self, order: Value) -> Self {
         self.write_order = Some(order);
         self
     }
 
+    /// Set whether the table creation is staged rather than committed.
     pub fn stage_create(mut self, stage: bool) -> Self {
         self.stage_create = Some(stage);
         self
     }
 
+    /// Set the table properties.
     pub fn properties(mut self, properties: HashMap<String, String>) -> Self {
         self.properties = Some(properties);
         self
@@ -351,6 +394,7 @@ impl CreateTableRequest {
 /// A loaded or created table (Iceberg `LoadTableResult`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoadTableResult {
+    /// Location of the current metadata file (`metadata-location`).
     #[serde(
         default,
         rename = "metadata-location",
@@ -362,6 +406,7 @@ pub struct LoadTableResult {
     /// Table-specific configuration, e.g. storage endpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<HashMap<String, String>>,
+    /// Vended storage credentials for the table (`storage-credentials`), as JSON.
     #[serde(
         default,
         rename = "storage-credentials",
@@ -373,12 +418,14 @@ pub struct LoadTableResult {
 /// Response of [`AnalyticsCatalog::commit_table`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommitTableResponse {
+    /// Location of the committed metadata file (`metadata-location`).
     #[serde(
         default,
         rename = "metadata-location",
         skip_serializing_if = "Option::is_none"
     )]
     pub metadata_location: Option<String>,
+    /// Updated Iceberg table metadata.
     pub metadata: Value,
 }
 

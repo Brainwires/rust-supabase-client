@@ -3,18 +3,26 @@ use serde::{Deserialize, Serialize};
 /// A storage bucket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Bucket {
+    /// Unique bucket id.
     pub id: String,
+    /// Bucket name (equal to the id for buckets created through the API).
     pub name: String,
+    /// Id of the user that owns the bucket, when returned by the server.
     #[serde(default)]
     pub owner: Option<String>,
+    /// Whether objects are readable without authentication through the public URL.
     #[serde(default)]
     pub public: bool,
+    /// Maximum allowed object size in bytes, if a limit is set.
     #[serde(default)]
     pub file_size_limit: Option<i64>,
+    /// MIME types accepted for uploads (wildcards such as `image/*` allowed), if restricted.
     #[serde(default)]
     pub allowed_mime_types: Option<Vec<String>>,
+    /// Creation timestamp (ISO 8601), when returned by the server.
     #[serde(default)]
     pub created_at: Option<String>,
+    /// Last-update timestamp (ISO 8601), when returned by the server.
     #[serde(default)]
     pub updated_at: Option<String>,
     /// Bucket type: `"STANDARD"` or `"ANALYTICS"` (see [`BUCKET_TYPE_STANDARD`]
@@ -40,12 +48,16 @@ pub const BUCKET_TYPE_ANALYTICS: &str = "ANALYTICS";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum VersioningStatus {
+    /// Versioning is off (the default for new buckets).
     Disabled,
+    /// Versioning is on; overwritten and deleted objects keep previous versions.
     Enabled,
+    /// Versioning was enabled and is now paused; existing versions are kept.
     Suspended,
 }
 
 impl VersioningStatus {
+    /// The server's uppercase string for this status (`"DISABLED"`, `"ENABLED"` or `"SUSPENDED"`).
     pub fn as_str(&self) -> &'static str {
         match self {
             VersioningStatus::Disabled => "DISABLED",
@@ -61,10 +73,13 @@ impl VersioningStatus {
 /// [`create_bucket`](crate::StorageClient::create_bucket).
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct BucketOptions {
+    /// Whether the bucket is public.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public: Option<bool>,
+    /// Maximum object size in bytes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_size_limit: Option<i64>,
+    /// Allowed MIME types for uploads (wildcards such as `image/*` allowed).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_mime_types: Option<Vec<String>>,
     /// Bucket type (`type`): [`BUCKET_TYPE_STANDARD`] (the server default)
@@ -77,20 +92,24 @@ pub struct BucketOptions {
 }
 
 impl BucketOptions {
+    /// Create empty options (server defaults for everything).
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Set whether the bucket is public.
     pub fn public(mut self, public: bool) -> Self {
         self.public = Some(public);
         self
     }
 
+    /// Set the maximum object size in bytes.
     pub fn file_size_limit(mut self, limit: i64) -> Self {
         self.file_size_limit = Some(limit);
         self
     }
 
+    /// Set the allowed upload MIME types.
     pub fn allowed_mime_types(mut self, types: Vec<String>) -> Self {
         self.allowed_mime_types = Some(types);
         self
@@ -102,6 +121,7 @@ impl BucketOptions {
         self
     }
 
+    /// Set the object versioning status.
     pub fn versioning_status(mut self, status: VersioningStatus) -> Self {
         self.versioning_status = Some(status);
         self
@@ -111,15 +131,21 @@ impl BucketOptions {
 /// A file object returned from list/remove operations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileObject {
+    /// Object name (file or folder name within the listed prefix).
     pub name: String,
+    /// Object id; `None` for folders.
     #[serde(default)]
     pub id: Option<String>,
+    /// Last-update timestamp (ISO 8601); `None` for folders.
     #[serde(default)]
     pub updated_at: Option<String>,
+    /// Creation timestamp (ISO 8601); `None` for folders.
     #[serde(default)]
     pub created_at: Option<String>,
+    /// Last-access timestamp (ISO 8601); `None` for folders.
     #[serde(default)]
     pub last_accessed_at: Option<String>,
+    /// Object metadata (e.g. size, MIME type, ETag); `None` for folders.
     #[serde(default)]
     pub metadata: Option<serde_json::Value>,
 }
@@ -135,33 +161,43 @@ pub struct FileObject {
 /// `"gzip"` for pre-compressed data; needs Storage v1.80.0+).
 #[derive(Debug, Clone, Default)]
 pub struct FileOptions {
+    /// `Cache-Control` for the object; digits-only values mean seconds and become `max-age=<n>`. The server default is `max-age=3600`.
     pub cache_control: Option<String>,
+    /// Content type of the upload; derived from the file name or data when unset.
     pub content_type: Option<String>,
+    /// Overwrite an existing object at the same path instead of failing (`x-upsert`).
     pub upsert: Option<bool>,
+    /// Custom JSON metadata stored with the object.
     pub metadata: Option<serde_json::Value>,
+    /// `Content-Encoding` of the uploaded bytes (e.g. `"gzip"`).
     pub content_encoding: Option<String>,
 }
 
 impl FileOptions {
+    /// Create empty options (server defaults for everything).
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Set the `Cache-Control` value (digits-only means seconds).
     pub fn cache_control(mut self, value: &str) -> Self {
         self.cache_control = Some(value.to_string());
         self
     }
 
+    /// Set the content type of the upload.
     pub fn content_type(mut self, value: &str) -> Self {
         self.content_type = Some(value.to_string());
         self
     }
 
+    /// Set whether an existing object may be overwritten.
     pub fn upsert(mut self, value: bool) -> Self {
         self.upsert = Some(value);
         self
     }
 
+    /// Set custom JSON metadata for the object.
     pub fn metadata(mut self, value: serde_json::Value) -> Self {
         self.metadata = Some(value);
         self
@@ -186,15 +222,18 @@ pub struct MoveOptions {
 }
 
 impl MoveOptions {
+    /// Create empty options (same bucket, latest version).
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Move into `bucket` instead of the source bucket.
     pub fn destination_bucket(mut self, bucket: &str) -> Self {
         self.destination_bucket = Some(bucket.to_string());
         self
     }
 
+    /// Move the given version of a versioned object.
     pub fn source_version_id(mut self, version_id: &str) -> Self {
         self.source_version_id = Some(version_id.to_string());
         self
@@ -210,6 +249,7 @@ pub struct CopyObjectMetadata {
     /// Full `Cache-Control` header value, e.g. `"max-age=3600"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<String>,
+    /// `Content-Encoding` of the copy, e.g. `"gzip"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_encoding: Option<String>,
     /// Content type of the copy.
@@ -218,20 +258,24 @@ pub struct CopyObjectMetadata {
 }
 
 impl CopyObjectMetadata {
+    /// Create empty metadata (no overrides).
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Set the full `Cache-Control` header value of the copy.
     pub fn cache_control(mut self, value: &str) -> Self {
         self.cache_control = Some(value.to_string());
         self
     }
 
+    /// Set the `Content-Encoding` of the copy.
     pub fn content_encoding(mut self, value: &str) -> Self {
         self.content_encoding = Some(value.to_string());
         self
     }
 
+    /// Set the content type of the copy.
     pub fn mimetype(mut self, value: &str) -> Self {
         self.mimetype = Some(value.to_string());
         self
@@ -256,20 +300,24 @@ pub struct CopyOptions {
 }
 
 impl CopyOptions {
+    /// Create empty options (same bucket, latest version, server-default metadata handling).
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Copy into `bucket` instead of the source bucket.
     pub fn destination_bucket(mut self, bucket: &str) -> Self {
         self.destination_bucket = Some(bucket.to_string());
         self
     }
 
+    /// Copy the given version of a versioned object.
     pub fn source_version_id(mut self, version_id: &str) -> Self {
         self.source_version_id = Some(version_id.to_string());
         self
     }
 
+    /// Set whether the copy keeps the source object's metadata.
     pub fn copy_metadata(mut self, copy: bool) -> Self {
         self.copy_metadata = Some(copy);
         self
@@ -293,10 +341,12 @@ pub struct PurgeCacheOptions {
 }
 
 impl PurgeCacheOptions {
+    /// Create options that do not purge transformations.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Set whether cached image transformations are purged too.
     pub fn transformations(mut self, transformations: bool) -> Self {
         self.transformations = transformations;
         self
@@ -316,31 +366,39 @@ pub(crate) fn cache_control_header(value: &str) -> String {
 /// Options for listing files in a bucket.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SearchOptions {
+    /// Maximum number of entries to return.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+    /// Number of entries to skip.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<u32>,
+    /// Sort column and direction.
     #[serde(skip_serializing_if = "Option::is_none", rename = "sortBy")]
     pub sort_by: Option<SortBy>,
+    /// Only return entries whose name matches this search text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<String>,
 }
 
 impl SearchOptions {
+    /// Create empty options (server defaults for everything).
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Set the maximum number of entries to return.
     pub fn limit(mut self, limit: u32) -> Self {
         self.limit = Some(limit);
         self
     }
 
+    /// Set the number of entries to skip.
     pub fn offset(mut self, offset: u32) -> Self {
         self.offset = Some(offset);
         self
     }
 
+    /// Sort by `column` (e.g. `"name"`, `"updated_at"`, `"created_at"`) in the given order.
     pub fn sort_by(mut self, column: &str, order: SortOrder) -> Self {
         self.sort_by = Some(SortBy {
             column: column.to_string(),
@@ -349,6 +407,7 @@ impl SearchOptions {
         self
     }
 
+    /// Filter entries by name search text.
     pub fn search(mut self, search: &str) -> Self {
         self.search = Some(search.to_string());
         self
@@ -358,18 +417,23 @@ impl SearchOptions {
 /// Sort configuration for file listing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SortBy {
+    /// Column to sort by (e.g. `"name"`, `"updated_at"`, `"created_at"`).
     pub column: String,
+    /// Sort direction, `"asc"` or `"desc"`.
     pub order: String,
 }
 
 /// Sort direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortOrder {
+    /// Ascending order.
     Asc,
+    /// Descending order.
     Desc,
 }
 
 impl SortOrder {
+    /// The server's lowercase string for this order (`"asc"` or `"desc"`).
     pub fn as_str(&self) -> &str {
         match self {
             SortOrder::Asc => "asc",
@@ -387,8 +451,10 @@ impl std::fmt::Display for SortOrder {
 /// Response from upload/update operations.
 #[derive(Debug, Clone, Deserialize)]
 pub struct UploadResponse {
+    /// Id of the stored object, when returned by the server.
     #[serde(default, rename = "Id")]
     pub id: Option<String>,
+    /// Full object key (`bucket/path`) of the stored object.
     #[serde(default, rename = "Key")]
     pub key: Option<String>,
 }
@@ -396,6 +462,7 @@ pub struct UploadResponse {
 /// Response from create_signed_url.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SignedUrlResponse {
+    /// Signed URL for the object, as returned by the server.
     #[serde(rename = "signedURL")]
     pub signed_url: String,
 }
@@ -403,10 +470,13 @@ pub struct SignedUrlResponse {
 /// Entry in a batch signed URL response.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SignedUrlBatchEntry {
+    /// Error message if signing this path failed.
     #[serde(default)]
     pub error: Option<String>,
+    /// Path of the object this entry is for.
     #[serde(default)]
     pub path: Option<String>,
+    /// Signed URL for the path, or `None` if signing failed.
     #[serde(default, rename = "signedURL")]
     pub signed_url: Option<String>,
 }
@@ -420,8 +490,11 @@ pub struct SignedUrlBatchEntry {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(from = "RawSignedUploadUrlResponse")]
 pub struct SignedUploadUrlResponse {
+    /// Server-relative upload URL carrying the `token` query parameter.
     pub url: Option<String>,
+    /// Token to pass to the signed upload; empty if the server returned neither a token nor a URL with one.
     pub token: String,
+    /// Object path the signed upload targets, when returned by the server.
     pub path: Option<String>,
 }
 
@@ -469,10 +542,12 @@ pub struct SignedUploadUrlOptions {
 }
 
 impl SignedUploadUrlOptions {
+    /// Create options that do not overwrite existing objects.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Set whether the signed upload may overwrite an existing object.
     pub fn upsert(mut self, upsert: bool) -> Self {
         self.upsert = upsert;
         self
@@ -510,10 +585,12 @@ pub struct DownloadOptions {
 }
 
 impl DownloadOptions {
+    /// Create empty options (no transform, inline display, latest version).
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Request a server-side image transformation.
     pub fn transform(mut self, transform: TransformOptions) -> Self {
         self.transform = Some(transform);
         self
@@ -525,11 +602,13 @@ impl DownloadOptions {
         self
     }
 
+    /// Set a cache-busting value appended as `cacheNonce`.
     pub fn cache_nonce(mut self, nonce: &str) -> Self {
         self.cache_nonce = Some(nonce.to_string());
         self
     }
 
+    /// Request a specific version of a versioned object.
     pub fn version_id(mut self, version_id: &str) -> Self {
         self.version_id = Some(version_id.to_string());
         self
@@ -548,6 +627,7 @@ impl DownloadOptions {
 pub struct SortByV2 {
     /// `"name"`, `"updated_at"` or `"created_at"`.
     pub column: String,
+    /// Sort direction, `"asc"` or `"desc"`; the server default applies when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order: Option<String>,
 }
@@ -568,30 +648,36 @@ pub struct SearchV2Options {
     /// Group keys by `/` into folders (hierarchical listing).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub with_delimiter: Option<bool>,
+    /// Sort order of the listing.
     #[serde(rename = "sortBy", skip_serializing_if = "Option::is_none")]
     pub sort_by: Option<SortByV2>,
 }
 
 impl SearchV2Options {
+    /// Create empty options (server defaults for everything).
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Set the maximum number of entries to return.
     pub fn limit(mut self, limit: u32) -> Self {
         self.limit = Some(limit);
         self
     }
 
+    /// Only list keys starting with `prefix`.
     pub fn prefix(mut self, prefix: &str) -> Self {
         self.prefix = Some(prefix.to_string());
         self
     }
 
+    /// Continue from the `next_cursor` of a previous page.
     pub fn cursor(mut self, cursor: &str) -> Self {
         self.cursor = Some(cursor.to_string());
         self
     }
 
+    /// Set whether keys are grouped by `/` into folders.
     pub fn with_delimiter(mut self, with_delimiter: bool) -> Self {
         self.with_delimiter = Some(with_delimiter);
         self
@@ -610,20 +696,27 @@ impl SearchV2Options {
 /// An object entry in a [`SearchV2Result`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchV2Object {
+    /// Object name (last path segment).
     pub name: String,
     /// Full object key.
     #[serde(default)]
     pub key: Option<String>,
+    /// Object id.
     #[serde(default)]
     pub id: Option<String>,
+    /// Last-update timestamp (ISO 8601).
     #[serde(default)]
     pub updated_at: Option<String>,
+    /// Creation timestamp (ISO 8601).
     #[serde(default)]
     pub created_at: Option<String>,
+    /// Last-access timestamp (ISO 8601).
     #[serde(default)]
     pub last_accessed_at: Option<String>,
+    /// Object metadata (e.g. size, MIME type, ETag).
     #[serde(default)]
     pub metadata: Option<serde_json::Value>,
+    /// Object version id, for versioned buckets.
     #[serde(default)]
     pub version: Option<String>,
 }
@@ -631,6 +724,7 @@ pub struct SearchV2Object {
 /// A folder (common prefix) entry in a [`SearchV2Result`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchV2Folder {
+    /// Folder name (last path segment).
     pub name: String,
     /// Full folder key.
     #[serde(default)]
@@ -640,10 +734,13 @@ pub struct SearchV2Folder {
 /// One page of [`list_v2`](crate::StorageBucketApi::list_v2) results.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchV2Result {
+    /// Whether more results are available after this page.
     #[serde(default, rename = "hasNext")]
     pub has_next: bool,
+    /// Folders (common prefixes) on this page.
     #[serde(default)]
     pub folders: Vec<SearchV2Folder>,
+    /// Objects on this page.
     #[serde(default)]
     pub objects: Vec<SearchV2Object>,
     /// Pass as [`SearchV2Options::cursor`] to fetch the next page.
@@ -654,6 +751,7 @@ pub struct SearchV2Result {
 /// Response from bucket creation.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateBucketResponse {
+    /// Name of the created bucket.
     pub name: String,
 }
 
@@ -669,6 +767,7 @@ pub enum ResizeMode {
 }
 
 impl ResizeMode {
+    /// The lowercase string sent to the server (`"cover"`, `"contain"` or `"fill"`).
     pub fn as_str(&self) -> &str {
         match self {
             ResizeMode::Cover => "cover",
@@ -692,6 +791,7 @@ pub enum ImageFormat {
 }
 
 impl ImageFormat {
+    /// The string sent to the server (`"origin"`).
     pub fn as_str(&self) -> &str {
         match self {
             ImageFormat::Origin => "origin",
@@ -711,38 +811,49 @@ impl std::fmt::Display for ImageFormat {
 /// `createSignedUrl()`, and `createSignedUrls()`.
 #[derive(Debug, Clone, Default)]
 pub struct TransformOptions {
+    /// Target width in pixels.
     pub width: Option<u32>,
+    /// Target height in pixels.
     pub height: Option<u32>,
+    /// How the image is fitted to the dimensions (server default `cover`).
     pub resize: Option<ResizeMode>,
+    /// Image quality, 20-100 (server default 80).
     pub quality: Option<u8>,
+    /// Output format (server default is the original format).
     pub format: Option<ImageFormat>,
 }
 
 impl TransformOptions {
+    /// Create empty options (no transformation).
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Set the target width in pixels.
     pub fn width(mut self, width: u32) -> Self {
         self.width = Some(width);
         self
     }
 
+    /// Set the target height in pixels.
     pub fn height(mut self, height: u32) -> Self {
         self.height = Some(height);
         self
     }
 
+    /// Set the resize mode.
     pub fn resize(mut self, resize: ResizeMode) -> Self {
         self.resize = Some(resize);
         self
     }
 
+    /// Set the image quality, 20-100.
     pub fn quality(mut self, quality: u8) -> Self {
         self.quality = Some(quality);
         self
     }
 
+    /// Set the output format.
     pub fn format(mut self, format: ImageFormat) -> Self {
         self.format = Some(format);
         self
@@ -807,26 +918,37 @@ impl TransformOptions {
 /// Matches the response from Supabase Storage `info` endpoint.
 #[derive(Debug, Clone, Deserialize)]
 pub struct FileInfo {
+    /// Object id.
     #[serde(default)]
     pub id: Option<String>,
+    /// Object name (path within the bucket).
     #[serde(default)]
     pub name: Option<String>,
+    /// Object version id, for versioned buckets.
     #[serde(default)]
     pub version: Option<String>,
+    /// Object size in bytes.
     #[serde(default)]
     pub size: Option<i64>,
+    /// Content type (MIME type) of the object.
     #[serde(default)]
     pub content_type: Option<String>,
+    /// `Cache-Control` header value of the object.
     #[serde(default)]
     pub cache_control: Option<String>,
+    /// Entity tag of the object.
     #[serde(default)]
     pub etag: Option<String>,
+    /// Last-modified timestamp.
     #[serde(default)]
     pub last_modified: Option<String>,
+    /// Creation timestamp (ISO 8601).
     #[serde(default)]
     pub created_at: Option<String>,
+    /// Id of the bucket containing the object.
     #[serde(default)]
     pub bucket_id: Option<String>,
+    /// Custom object metadata.
     #[serde(default)]
     pub metadata: Option<serde_json::Value>,
 }

@@ -14,14 +14,19 @@ use crate::types::{
 /// `Debug` redacts `password` and `nonce`.
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct UpdateUserParams {
+    /// New email address.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    /// New phone number in E.164 format.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phone: Option<String>,
+    /// New password.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+    /// Custom user metadata, replacing `user_metadata`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<JsonValue>,
+    /// Nonce used to authorize a password change (reauthentication).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nonce: Option<String>,
 }
@@ -44,13 +49,18 @@ impl fmt::Debug for UpdateUserParams {
 /// `token` and `token_hash`.
 #[derive(Clone, Serialize)]
 pub struct VerifyOtpParams {
+    /// The one-time code received by the user.
     pub token: String,
+    /// Kind of OTP being verified.
     #[serde(rename = "type")]
     pub otp_type: OtpType,
+    /// Email the code was sent to (email OTP types).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    /// Phone the code was sent to (SMS OTP types).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phone: Option<String>,
+    /// Hash of the token from a confirmation link, used instead of `token` and `email`/`phone`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_hash: Option<String>,
 }
@@ -219,20 +229,28 @@ impl UpdateUserOptions {
 /// `Debug` redacts `password`.
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct AdminCreateUserParams {
+    /// Email address of the new user.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    /// Phone number of the new user in E.164 format.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phone: Option<String>,
+    /// Password of the new user.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+    /// Mark the email as confirmed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub email_confirm: Option<bool>,
+    /// Mark the phone as confirmed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phone_confirm: Option<bool>,
+    /// Metadata the user can edit (`user_metadata`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_metadata: Option<JsonValue>,
+    /// Server-only metadata (`app_metadata`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_metadata: Option<JsonValue>,
+    /// Ban duration in Go duration syntax (e.g. `24h`); `none` lifts the ban.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ban_duration: Option<String>,
 }
@@ -285,20 +303,28 @@ fn debug_admin_user_params(
 /// `Debug` redacts `password`.
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct AdminUpdateUserParams {
+    /// New email address.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    /// New phone number in E.164 format.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phone: Option<String>,
+    /// New password.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+    /// Mark the email as confirmed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub email_confirm: Option<bool>,
+    /// Mark the phone as confirmed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phone_confirm: Option<bool>,
+    /// Metadata the user can edit (`user_metadata`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_metadata: Option<JsonValue>,
+    /// Server-only metadata (`app_metadata`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_metadata: Option<JsonValue>,
+    /// Ban duration in Go duration syntax (e.g. `24h`); `none` lifts the ban.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ban_duration: Option<String>,
 }
@@ -323,13 +349,18 @@ impl fmt::Debug for AdminUpdateUserParams {
 /// Parameters for generating a link (admin). `Debug` redacts `password`.
 #[derive(Clone, Serialize)]
 pub struct GenerateLinkParams {
+    /// Kind of link to generate.
     #[serde(rename = "type")]
     pub link_type: GenerateLinkType,
+    /// Email address of the user the link is for.
     pub email: String,
+    /// Password for the new user (`Signup` links only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+    /// Custom user metadata for the new user.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<JsonValue>,
+    /// URL to redirect to after the flow completes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub redirect_to: Option<String>,
 }
@@ -381,13 +412,19 @@ impl fmt::Debug for GenerateLinkParams {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GenerateLinkType {
+    /// Email confirmation for a new user.
     Signup,
+    /// Invitation for a new user.
     Invite,
+    /// Passwordless sign-in link.
     #[serde(rename = "magiclink")]
     MagicLink,
+    /// Password recovery link.
     Recovery,
+    /// Confirmation link for the new email address.
     #[serde(rename = "email_change_new")]
     EmailChangeNew,
+    /// Confirmation link for the current email address.
     #[serde(rename = "email_change_current")]
     EmailChangeCurrent,
 }
@@ -399,11 +436,15 @@ pub enum GenerateLinkType {
 /// Use `MfaEnrollParams::totp()` or `MfaEnrollParams::phone(number)` to create.
 #[derive(Debug, Clone, Serialize)]
 pub struct MfaEnrollParams {
+    /// Kind of factor to enroll.
     pub factor_type: FactorType,
+    /// Human-readable name of the factor.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub friendly_name: Option<String>,
+    /// Issuer name shown in the authenticator app (TOTP).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issuer: Option<String>,
+    /// Phone number to enroll (phone factors).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phone: Option<String>,
 }
@@ -445,7 +486,9 @@ impl MfaEnrollParams {
 /// Parameters for verifying an MFA challenge. `Debug` redacts `code`.
 #[derive(Clone, Serialize)]
 pub struct MfaVerifyParams {
+    /// ID of the challenge being answered.
     pub challenge_id: String,
+    /// The code from the authenticator app or SMS.
     pub code: String,
 }
 
@@ -483,16 +526,21 @@ pub struct MfaChallengeParams {
 /// Use `SsoSignInParams::domain(d)` or `SsoSignInParams::provider_id(id)` to create.
 #[derive(Debug, Clone, Serialize)]
 pub struct SsoSignInParams {
+    /// Email domain of the organization to sign in to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
+    /// ID of the SSO provider.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_id: Option<String>,
+    /// URL to redirect to after the flow completes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub redirect_to: Option<String>,
     /// Always true for REST clients (prevents HTTP redirect).
     pub skip_http_redirect: bool,
+    /// PKCE code challenge.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code_challenge: Option<String>,
+    /// PKCE code challenge method (`s256` or `plain`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code_challenge_method: Option<String>,
 }
@@ -544,11 +592,15 @@ impl SsoSignInParams {
 /// redacts `id_token`, `access_token` and `nonce`.
 #[derive(Clone, Serialize)]
 pub struct SignInWithIdTokenParams {
+    /// Provider that issued the token (e.g. `google`, `apple`).
     pub provider: String,
+    /// The provider-issued ID token.
     #[serde(rename = "id_token")]
     pub id_token: String,
+    /// Provider access token, when the ID token carries an `at_hash` claim.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
+    /// Raw nonce whose hash is in the ID token.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nonce: Option<String>,
 }
@@ -594,9 +646,13 @@ impl SignInWithIdTokenParams {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResendType {
+    /// Resend the sign-up confirmation email.
     Signup,
+    /// Resend the email-change confirmation.
     EmailChange,
+    /// Resend the SMS OTP.
     Sms,
+    /// Resend the phone-change OTP.
     PhoneChange,
 }
 
@@ -614,10 +670,13 @@ impl std::fmt::Display for ResendType {
 /// Parameters for resending an OTP or confirmation.
 #[derive(Debug, Clone, Serialize)]
 pub struct ResendParams {
+    /// Kind of message to resend.
     #[serde(rename = "type")]
     pub resend_type: ResendType,
+    /// Email to resend to (`Signup`, `EmailChange`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    /// Phone to resend to (`Sms`, `PhoneChange`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phone: Option<String>,
 }
@@ -647,14 +706,20 @@ impl ResendParams {
 /// Parameters for creating an OAuth client (admin).
 #[derive(Debug, Clone, Serialize)]
 pub struct CreateOAuthClientParams {
+    /// Display name of the OAuth client (required).
     pub client_name: String,
+    /// Allowed redirect URIs (required).
     pub redirect_uris: Vec<String>,
+    /// URL of the client's home page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_uri: Option<String>,
+    /// OAuth grant types the client may use.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grant_types: Option<Vec<OAuthClientGrantType>>,
+    /// OAuth response types the client may use.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_types: Option<Vec<OAuthClientResponseType>>,
+    /// Space-separated OAuth scopes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
 }
@@ -700,14 +765,19 @@ impl CreateOAuthClientParams {
 /// Parameters for updating an OAuth client (admin).
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct UpdateOAuthClientParams {
+    /// Display name of the OAuth client.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_name: Option<String>,
+    /// URL of the client's home page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_uri: Option<String>,
+    /// URL of the client's logo.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logo_uri: Option<String>,
+    /// Allowed redirect URIs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub redirect_uris: Option<Vec<String>>,
+    /// OAuth grant types the client may use.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grant_types: Option<Vec<OAuthClientGrantType>>,
 }
@@ -754,11 +824,17 @@ impl UpdateOAuthClientParams {
 /// Parameters for building an OAuth authorization URL.
 #[derive(Debug, Clone)]
 pub struct OAuthAuthorizeUrlParams {
+    /// OAuth client identifier.
     pub client_id: String,
+    /// Where the authorization server redirects back to.
     pub redirect_uri: String,
+    /// Space-separated OAuth scopes.
     pub scope: Option<String>,
+    /// Opaque value echoed back to guard against CSRF.
     pub state: Option<String>,
+    /// PKCE code challenge.
     pub code_challenge: Option<String>,
+    /// PKCE code challenge method (`s256` or `plain`).
     pub code_challenge_method: Option<String>,
 }
 
@@ -807,10 +883,15 @@ impl OAuthAuthorizeUrlParams {
 /// `Debug` redacts `code`, `client_secret` and `code_verifier`.
 #[derive(Clone)]
 pub struct OAuthTokenExchangeParams {
+    /// Authorization code received at the redirect URI.
     pub code: String,
+    /// Redirect URI.
     pub redirect_uri: String,
+    /// OAuth client identifier.
     pub client_id: String,
+    /// Client secret (confidential clients).
     pub client_secret: Option<String>,
+    /// PKCE code verifier matching the challenge sent at authorization.
     pub code_verifier: Option<String>,
 }
 
@@ -865,8 +946,11 @@ impl OAuthTokenExchangeParams {
 /// `Debug` redacts `password` and `captcha_token`.
 #[derive(Clone)]
 pub struct SignUpParams {
+    /// Email address to sign up with.
     pub email: Option<String>,
+    /// Phone number to sign up with, in E.164 format.
     pub phone: Option<String>,
+    /// Password for the new user.
     pub password: String,
     /// Custom user metadata (`options.data`).
     pub data: Option<JsonValue>,
@@ -951,9 +1035,13 @@ impl fmt::Debug for SignUpParams {
 /// `Debug` redacts `password` and `captcha_token`.
 #[derive(Clone)]
 pub struct SignInWithPasswordParams {
+    /// Email address to sign in with.
     pub email: Option<String>,
+    /// Phone number to sign in with, in E.164 format.
     pub phone: Option<String>,
+    /// Password.
     pub password: String,
+    /// CAPTCHA token from the configured provider.
     pub captcha_token: Option<String>,
 }
 
@@ -1002,7 +1090,9 @@ impl fmt::Debug for SignInWithPasswordParams {
 /// `Debug` redacts `captcha_token`.
 #[derive(Clone)]
 pub struct SignInWithOtpParams {
+    /// Email to send the OTP or magic link to.
     pub email: Option<String>,
+    /// Phone number to send the OTP to, in E.164 format.
     pub phone: Option<String>,
     /// Where the magic link lands (`options.emailRedirectTo`). Email only.
     pub email_redirect_to: Option<String>,
@@ -1011,6 +1101,7 @@ pub struct SignInWithOtpParams {
     pub should_create_user: Option<bool>,
     /// Metadata for a user created by this call (`options.data`).
     pub data: Option<JsonValue>,
+    /// CAPTCHA token from the configured provider.
     pub captcha_token: Option<String>,
     /// Delivery channel for phone OTP (`options.channel`, default `sms`).
     pub channel: Option<OtpChannel>,
@@ -1096,6 +1187,7 @@ impl fmt::Debug for SignInWithOtpParams {
 pub struct SignInAnonymouslyParams {
     /// Metadata for the new anonymous user (`options.data`).
     pub data: Option<JsonValue>,
+    /// CAPTCHA token from the configured provider.
     pub captcha_token: Option<String>,
 }
 

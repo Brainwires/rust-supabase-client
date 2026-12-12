@@ -22,10 +22,14 @@
 //! ```
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
+#![warn(missing_docs)]
 
 pub mod analytics;
+/// Bucket-scoped file API ([`StorageBucketApi`]): upload, download, list, copy/move, remove and URL generation.
 pub mod bucket_api;
+/// Storage HTTP client ([`StorageClient`]): bucket management and the entry point to the other storage APIs.
 pub mod client;
+/// Storage error types.
 pub mod error;
 mod path;
 #[cfg(not(target_arch = "wasm32"))]
@@ -34,6 +38,7 @@ pub mod resumable;
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(docsrs, doc(cfg(not(target_arch = "wasm32"))))]
 pub mod stream;
+/// Request and response types shared by the storage APIs.
 pub mod types;
 pub mod vectors;
 

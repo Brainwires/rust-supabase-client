@@ -52,15 +52,24 @@
 //! (`Field::collection`).
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
+#![warn(missing_docs)]
 
+/// The [`GraphqlClient`] that sends requests to `/graphql/v1`.
 pub mod client;
+/// Error types.
 pub mod error;
+/// Filters for collection queries and mutations.
 pub mod filter;
+/// Insert, update and delete mutation builders.
 pub mod mutation;
+/// Ordering of collection results.
 pub mod order;
+/// The collection query builder.
 pub mod query;
 pub(crate) mod render;
+/// Field selections for queries and mutations.
 pub mod selection;
+/// Response types such as connections and mutation results.
 pub mod types;
 
 // Re-exports for convenient access

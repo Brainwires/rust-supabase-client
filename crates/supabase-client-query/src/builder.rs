@@ -24,6 +24,7 @@ pub struct QueryBuilder {
 }
 
 impl QueryBuilder {
+    /// Create a builder for `table` in `schema` on the given backend.
     pub fn new(backend: QueryBackend, schema: String, table: String) -> Self {
         Self {
             backend,
@@ -178,6 +179,7 @@ pub struct TypedQueryBuilder<T: Table> {
 }
 
 impl<T: Table> TypedQueryBuilder<T> {
+    /// Create a typed builder for the table `T` in `schema` on the given backend.
     pub fn new(backend: QueryBackend, schema: String) -> Self {
         Self {
             backend,

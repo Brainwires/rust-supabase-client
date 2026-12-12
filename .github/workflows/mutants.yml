@@ -45,12 +45,12 @@ jobs:
           - name: auth
             args: >-
               -p supabase-client-auth --all-features
-              -- --lib
+              -- --lib --test hardening
           - name: realtime-protocol
             args: >-
               -p supabase-client-realtime --all-features
               --file crates/supabase-client-realtime/src/protocol.rs
-              -- --lib --test protocol_regressions
+              -- --lib --test protocol_regressions --test hardening
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)

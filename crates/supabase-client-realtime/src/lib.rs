@@ -26,14 +26,20 @@
 // boxing it would change the public variant for little gain.
 #![allow(clippy::result_large_err)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
+#![warn(missing_docs)]
 
+/// Callback type aliases for channel event handlers.
 pub mod callback;
+/// Channel builder and the subscribed channel handle.
 pub mod channel;
+/// The Realtime WebSocket client, its configuration and connection handling.
 pub mod client;
+/// Error type returned by Realtime operations.
 pub mod error;
 pub(crate) mod presence;
 pub(crate) mod protocol;
 pub(crate) mod transport;
+/// Protocol, configuration and payload types.
 pub mod types;
 
 // Re-exports for convenient access

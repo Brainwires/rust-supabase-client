@@ -155,7 +155,8 @@ impl ChannelBuilder {
     }
 
     /// Set the subscribe timeout for this channel. It also bounds broadcast
-    /// acknowledgements and the HTTP broadcast fallback.
+    /// acknowledgements. (HTTP broadcasts are bounded by
+    /// [`RealtimeConfig::send_timeout`](crate::types::RealtimeConfig::send_timeout).)
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.subscribe_timeout = timeout;
         self
@@ -163,7 +164,19 @@ impl ChannelBuilder {
 
     /// Subscribe to the channel. Sends `phx_join` and waits for acknowledgement.
     ///
-    /// The `status_callback` is called when subscription status changes.
+    /// The `status_callback` is called when subscription status changes:
+    /// `Subscribed` once the server accepts the join, and later `Closed`,
+    /// `ChannelError` or `TimedOut` as the channel's life goes on.
+    ///
+    /// A join the server does not answer within the channel
+    /// [`timeout`](Self::timeout) is reported as
+    /// [`SubscriptionStatus::TimedOut`] and retried with the client's
+    /// [`ReconnectConfig`](crate::types::ReconnectConfig) backoff until it
+    /// succeeds (then `Subscribed`) or the channel is unsubscribed, like
+    /// realtime-js. `subscribe` then still returns `Ok(channel)`; the channel
+    /// is `Errored` until a retry succeeds. A join the server rejects is not
+    /// retried: the callback gets `ChannelError`, the channel is forgotten
+    /// and the error is returned.
     pub async fn subscribe<F>(self, status_callback: F) -> Result<RealtimeChannel, RealtimeError>
     where
         F: Fn(SubscriptionStatus, Option<RealtimeError>) + Send + Sync + 'static,
@@ -265,7 +278,7 @@ pub(crate) struct ChannelInner {
     pub(crate) rejoin_gen: AtomicU64,
     /// Consecutive rejoin attempts, indexes the backoff schedule.
     pub(crate) rejoin_attempt: AtomicU32,
-    /// Subscribe / ack / HTTP-fallback timeout.
+    /// Subscribe / ack timeout.
     pub(crate) timeout: Duration,
     pub(crate) client_sender: crate::client::ClientSender,
 }
@@ -326,13 +339,7 @@ impl RealtimeChannel {
             _ => {
                 self.inner
                     .client_sender
-                    .send_broadcast_http(
-                        &self.inner.name,
-                        event,
-                        payload,
-                        is_private,
-                        self.inner.timeout,
-                    )
+                    .send_broadcast_http(&self.inner.name, event, payload, is_private)
                     .await
             }
         }
@@ -348,21 +355,16 @@ impl RealtimeChannel {
     /// carries the `apikey` header and `Authorization: Bearer <token>`, where
     /// the token is the client's current access token (from
     /// [`set_auth`](crate::RealtimeClient::set_auth) or the followed session)
-    /// or else the API key. It fails after the channel timeout with
-    /// [`RealtimeError::SendTimeout`], and with
+    /// or else the API key. It fails after
+    /// [`RealtimeConfig::send_timeout`](crate::types::RealtimeConfig::send_timeout)
+    /// with [`RealtimeError::SendTimeout`], and with
     /// [`RealtimeError::ServerError`] when the server answers with a
     /// non-success status.
     pub async fn http_send(&self, event: &str, payload: Value) -> Result<(), RealtimeError> {
         let is_private = self.inner.join_payload.read().await.config.private;
         self.inner
             .client_sender
-            .send_broadcast_http(
-                &self.inner.name,
-                event,
-                payload,
-                is_private,
-                self.inner.timeout,
-            )
+            .send_broadcast_http(&self.inner.name, event, payload, is_private)
             .await
     }
 

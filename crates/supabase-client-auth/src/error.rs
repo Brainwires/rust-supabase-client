@@ -6,18 +6,23 @@ use std::fmt;
 /// GoTrue may return errors in different shapes; this covers the common fields.
 #[derive(Debug, Clone, Deserialize)]
 pub struct GoTrueErrorResponse {
+    /// OAuth-style error identifier (e.g. `invalid_grant`).
     #[serde(default)]
     pub error: Option<String>,
+    /// OAuth-style human-readable description accompanying `error`.
     #[serde(default)]
     pub error_description: Option<String>,
+    /// Human-readable message (the usual GoTrue `msg` field).
     #[serde(default)]
     pub msg: Option<String>,
+    /// Human-readable message (alternate `message` field).
     #[serde(default)]
     pub message: Option<String>,
     /// GoTrue sends the HTTP status here as a number in most versions, and
     /// an error code string in some, so it is kept as raw JSON.
     #[serde(default)]
     pub code: Option<serde_json::Value>,
+    /// Machine-readable GoTrue error code (e.g. `invalid_credentials`).
     #[serde(default)]
     pub error_code: Option<String>,
 }
@@ -64,8 +69,11 @@ pub enum AuthError {
     /// GoTrue API returned an error response.
     #[error("Auth API error ({status}): {message}")]
     Api {
+        /// HTTP status code of the response.
         status: u16,
+        /// Most informative message extracted from the response body.
         message: String,
+        /// Machine-readable GoTrue error code, when the response carried one.
         #[source]
         error_code: Option<AuthErrorCode>,
     },
@@ -134,40 +142,71 @@ impl AuthError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AuthErrorCode {
+    /// Wrong email/phone or password (`invalid_credentials`).
     InvalidCredentials,
+    /// No user matches the request (`user_not_found`).
     UserNotFound,
+    /// A user with this email or phone already exists (`user_already_exists`).
     UserAlreadyExists,
+    /// The email address has not been confirmed yet (`email_not_confirmed`).
     EmailNotConfirmed,
+    /// The phone number has not been confirmed yet (`phone_not_confirmed`).
     PhoneNotConfirmed,
+    /// The session no longer exists, e.g. after sign-out (`session_not_found`).
     SessionNotFound,
+    /// The refresh token is unknown or was already used (`refresh_token_not_found`).
     RefreshTokenNotFound,
+    /// The one-time password or magic link has expired (`otp_expired`).
     OtpExpired,
+    /// One-time-password sign-in is disabled (`otp_disabled`).
     OtpDisabled,
+    /// The password does not meet the strength requirements (`weak_password`).
     WeakPassword,
+    /// The new password equals the current one (`same_password`).
     SamePassword,
+    /// The request body failed validation (`validation_failed`).
     ValidationFailed,
+    /// Too many requests; the rate limit was hit (`over_request_rate_limit`).
     OverRequestRateLimit,
     // MFA error codes
+    /// A factor with this friendly name already exists (`mfa_factor_name_conflict`).
     MfaFactorNameConflict,
+    /// The MFA factor does not exist (`mfa_factor_not_found`).
     MfaFactorNotFound,
+    /// The MFA challenge has expired (`mfa_challenge_expired`).
     MfaChallengeExpired,
+    /// The MFA code was incorrect (`mfa_verification_failed`).
     MfaVerificationFailed,
+    /// The MFA verification was rejected (`mfa_verification_rejected`).
     MfaVerificationRejected,
+    /// The challenge was created from a different IP address (`mfa_ip_address_mismatch`).
     MfaIpAddressMismatch,
+    /// MFA enrollment is disabled for this factor type (`mfa_enroll_not_enabled`).
     MfaEnrollNotEnabled,
+    /// MFA verification is disabled for this factor type (`mfa_verify_not_enabled`).
     MfaVerifyNotEnabled,
     // SSO error codes
+    /// The SSO provider does not exist (`sso_provider_not_found`).
     SsoProviderNotFound,
+    /// The SSO domain is already registered (`sso_domain_already_exists`).
     SsoDomainAlreadyExists,
     // Identity error codes
+    /// The identity is already linked to a user (`identity_already_exists`).
     IdentityAlreadyExists,
+    /// The identity does not exist (`identity_not_found`).
     IdentityNotFound,
+    /// Manual identity linking is disabled (`manual_linking_disabled`).
     ManualLinkingDisabled,
+    /// A user's only identity cannot be unlinked (`single_identity_not_deletable`).
     SingleIdentityNotDeletable,
     // OAuth server error codes
+    /// The OAuth client does not exist (`oauth_client_not_found`).
     OAuthClientNotFound,
+    /// The OAuth client already exists (`oauth_client_already_exists`).
     OAuthClientAlreadyExists,
+    /// The OAuth grant is invalid or expired (`oauth_invalid_grant`).
     OAuthInvalidGrant,
+    /// A code this crate does not know; carries the raw string.
     Unknown(String),
 }
 

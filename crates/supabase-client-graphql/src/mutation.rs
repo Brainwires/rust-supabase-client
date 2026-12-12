@@ -11,8 +11,11 @@ use crate::types::MutationResult;
 /// The kind of mutation operation.
 #[derive(Debug, Clone, Copy)]
 pub enum MutationKind {
+    /// An `insertInto` mutation.
     Insert,
+    /// An `update` mutation.
     Update,
+    /// A `deleteFrom` mutation.
     Delete,
 }
 

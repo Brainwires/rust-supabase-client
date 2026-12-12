@@ -1,4 +1,14 @@
+//! Derive macros for the `supabase-client` crate family.
+//!
+//! Provides `#[derive(Table)]`, which maps a struct to a Supabase/PostgreSQL
+//! table. See [`Table`](macro@Table) for the supported `#[table(...)]`,
+//! `#[primary_key]` and `#[column(...)]` attributes.
+//!
+//! Most users get this through `supabase-client-sdk` rather than depending on
+//! this crate directly.
+
 #![cfg_attr(docsrs, feature(doc_cfg))]
+#![warn(missing_docs)]
 
 extern crate proc_macro;
 

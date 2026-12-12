@@ -28,12 +28,18 @@ pub(crate) fn redact_opt<T>(value: &Option<T>) -> &'static str {
 /// The `Debug` output redacts `access_token` and `refresh_token`.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
+    /// JWT access token.
     pub access_token: String,
+    /// Token used to obtain a new session.
     pub refresh_token: String,
+    /// Seconds until the access token expires, as of when it was issued.
     pub expires_in: i64,
+    /// Expiry of the access token as a Unix timestamp in seconds.
     #[serde(default)]
     pub expires_at: Option<i64>,
+    /// Token type, normally `bearer`.
     pub token_type: String,
+    /// The user.
     pub user: User,
 }
 
@@ -55,37 +61,54 @@ impl fmt::Debug for Session {
 /// Matches the Supabase `User` type from the JS/C# client libraries.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
+    /// User ID (UUID).
     pub id: String,
+    /// Audience, normally `authenticated`.
     #[serde(default)]
     pub aud: Option<String>,
+    /// Postgres role of the user, normally `authenticated`.
     #[serde(default)]
     pub role: Option<String>,
+    /// Email address.
     #[serde(default)]
     pub email: Option<String>,
+    /// Phone number.
     #[serde(default)]
     pub phone: Option<String>,
+    /// When the email was confirmed.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub email_confirmed_at: Option<OffsetDateTime>,
+    /// When the phone was confirmed.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub phone_confirmed_at: Option<OffsetDateTime>,
+    /// When the confirmation message was last sent.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub confirmation_sent_at: Option<OffsetDateTime>,
+    /// When the recovery message was last sent.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub recovery_sent_at: Option<OffsetDateTime>,
+    /// When the user last signed in.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub last_sign_in_at: Option<OffsetDateTime>,
+    /// When the record was created.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub created_at: Option<OffsetDateTime>,
+    /// When the record was last updated.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub updated_at: Option<OffsetDateTime>,
+    /// Metadata the user can edit (`raw_user_meta_data`).
     #[serde(default)]
     pub user_metadata: Option<JsonValue>,
+    /// Metadata only the server can edit (`raw_app_meta_data`), e.g. `provider` and `providers`.
     #[serde(default)]
     pub app_metadata: Option<JsonValue>,
+    /// Linked identities (OAuth providers, email, phone).
     #[serde(default)]
     pub identities: Option<Vec<Identity>>,
+    /// Enrolled MFA factors.
     #[serde(default)]
     pub factors: Option<Vec<Factor>>,
+    /// Whether this is an anonymous user.
     #[serde(default)]
     pub is_anonymous: Option<bool>,
 }
@@ -93,17 +116,25 @@ pub struct User {
 /// A linked auth provider identity.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Identity {
+    /// Identity ID.
     pub id: String,
+    /// ID of the user this identity belongs to.
     pub user_id: String,
+    /// Provider-supplied profile data.
     #[serde(default)]
     pub identity_data: Option<JsonValue>,
+    /// Provider name (e.g. `email`, `github`).
     pub provider: String,
+    /// Stable ID of the identity, used to unlink it.
     #[serde(default)]
     pub identity_id: Option<String>,
+    /// When the user last signed in.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub last_sign_in_at: Option<OffsetDateTime>,
+    /// When the record was created.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub created_at: Option<OffsetDateTime>,
+    /// When the record was last updated.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub updated_at: Option<OffsetDateTime>,
 }
@@ -111,17 +142,25 @@ pub struct Identity {
 /// An MFA factor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Factor {
+    /// Factor ID.
     pub id: String,
+    /// Human-readable name of the factor.
     #[serde(default)]
     pub friendly_name: Option<String>,
+    /// Factor kind (`totp` or `phone`).
     pub factor_type: String,
+    /// Verification status (`verified` or `unverified`).
     pub status: String,
+    /// Phone number (phone factors).
     #[serde(default)]
     pub phone: Option<String>,
+    /// When the factor was last challenged.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub last_challenged_at: Option<OffsetDateTime>,
+    /// When the record was created.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub created_at: Option<OffsetDateTime>,
+    /// When the record was last updated.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub updated_at: Option<OffsetDateTime>,
 }
@@ -130,7 +169,9 @@ pub struct Factor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FactorType {
+    /// Time-based one-time password (authenticator app).
     Totp,
+    /// One-time code sent by SMS.
     Phone,
 }
 
@@ -147,7 +188,9 @@ impl fmt::Display for FactorType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FactorStatus {
+    /// Enrolled but not yet verified.
     Unverified,
+    /// Enrolled and verified.
     Verified,
 }
 
@@ -181,13 +224,18 @@ impl fmt::Display for AuthenticatorAssuranceLevel {
 /// Response from MFA enroll.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MfaEnrollResponse {
+    /// ID of the new factor.
     pub id: String,
+    /// Factor kind (`totp` or `phone`).
     #[serde(rename = "type")]
     pub factor_type: String,
+    /// Human-readable name of the factor.
     #[serde(default)]
     pub friendly_name: Option<String>,
+    /// TOTP enrollment data (TOTP factors).
     #[serde(default)]
     pub totp: Option<MfaTotpInfo>,
+    /// Enrolled phone number (phone factors).
     #[serde(default)]
     pub phone: Option<String>,
 }
@@ -198,8 +246,11 @@ pub struct MfaEnrollResponse {
 /// the shared secret.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct MfaTotpInfo {
+    /// QR code as an SVG data URI.
     pub qr_code: String,
+    /// Shared secret for manual entry.
     pub secret: String,
+    /// `otpauth://` URI for the authenticator app.
     pub uri: String,
 }
 
@@ -216,9 +267,12 @@ impl fmt::Debug for MfaTotpInfo {
 /// Response from MFA challenge.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MfaChallengeResponse {
+    /// Challenge ID, passed to verify.
     pub id: String,
+    /// Kind of factor challenged.
     #[serde(default, rename = "type")]
     pub factor_type: Option<String>,
+    /// Challenge expiry as a Unix timestamp in seconds.
     #[serde(default)]
     pub expires_at: Option<i64>,
 }
@@ -226,29 +280,38 @@ pub struct MfaChallengeResponse {
 /// Response from MFA unenroll.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MfaUnenrollResponse {
+    /// ID of the removed factor.
     pub id: String,
 }
 
 /// Categorized list of enrolled MFA factors.
 #[derive(Debug, Clone)]
 pub struct MfaListFactorsResponse {
+    /// Verified TOTP factors.
     pub totp: Vec<Factor>,
+    /// Verified phone factors.
     pub phone: Vec<Factor>,
+    /// All factors, verified or not.
     pub all: Vec<Factor>,
 }
 
 /// Authenticator assurance level info.
 #[derive(Debug, Clone)]
 pub struct AuthenticatorAssuranceLevelInfo {
+    /// Assurance level of the current session.
     pub current_level: Option<AuthenticatorAssuranceLevel>,
+    /// Highest level the user can reach with their enrolled factors.
     pub next_level: Option<AuthenticatorAssuranceLevel>,
+    /// Methods used to authenticate the current session.
     pub current_authentication_methods: Vec<AmrEntry>,
 }
 
 /// Authentication Method Reference entry from the JWT.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AmrEntry {
+    /// Authentication method (e.g. `password`, `totp`, `oauth`).
     pub method: String,
+    /// When the method was used, as a Unix timestamp in seconds.
     #[serde(default)]
     pub timestamp: Option<i64>,
 }
@@ -256,12 +319,14 @@ pub struct AmrEntry {
 /// Response from SSO sign-in.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SsoSignInResponse {
+    /// Identity provider URL to redirect the user to.
     pub url: String,
 }
 
 /// Response from identity link (returns redirect URL).
 #[derive(Debug, Clone)]
 pub struct LinkIdentityResponse {
+    /// Provider URL to redirect the user to in order to link the identity.
     pub url: String,
 }
 
@@ -277,7 +342,9 @@ pub struct LinkIdentityResponse {
 /// The explicit `{ "session": ..., "user": ... }` shape is accepted too.
 #[derive(Debug, Clone, Serialize)]
 pub struct AuthResponse {
+    /// The session; `None` when email confirmation is still pending.
     pub session: Option<Session>,
+    /// The user, when GoTrue returned one.
     pub user: Option<User>,
 }
 
@@ -335,13 +402,18 @@ impl<'de> Deserialize<'de> for AuthResponse {
 /// Paginated list of users returned by admin endpoints.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AdminUserListResponse {
+    /// Users on this page.
     pub users: Vec<User>,
+    /// Audience of the listed users.
     #[serde(default)]
     pub aud: Option<String>,
+    /// Next page number, if any.
     #[serde(default, rename = "nextPage")]
     pub next_page: Option<u32>,
+    /// Last page number.
     #[serde(default, rename = "lastPage")]
     pub last_page: Option<u32>,
+    /// Total number of users.
     #[serde(default)]
     pub total: Option<u64>,
 }
@@ -351,28 +423,51 @@ pub struct AdminUserListResponse {
 /// Matches the provider strings accepted by Supabase GoTrue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OAuthProvider {
+    /// Apple.
     Apple,
+    /// Azure.
     Azure,
+    /// Bitbucket.
     Bitbucket,
+    /// Discord.
     Discord,
+    /// Facebook.
     Facebook,
+    /// Figma.
     Figma,
+    /// Fly.
     Fly,
+    /// GitHub.
     GitHub,
+    /// GitLab.
     GitLab,
+    /// Google.
     Google,
+    /// Kakao.
     Kakao,
+    /// Keycloak.
     Keycloak,
+    /// LinkedIn.
     LinkedIn,
+    /// LinkedIn (OpenID Connect).
     LinkedInOidc,
+    /// Notion.
     Notion,
+    /// Slack.
     Slack,
+    /// Slack (OpenID Connect).
     SlackOidc,
+    /// Spotify.
     Spotify,
+    /// Twitch.
     Twitch,
+    /// Twitter.
     Twitter,
+    /// WorkOS.
     WorkOS,
+    /// Zoom.
     Zoom,
+    /// Any other provider, by its GoTrue name.
     Custom(String),
 }
 
@@ -411,8 +506,10 @@ impl fmt::Display for OAuthProvider {
 /// OAuth client grant type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OAuthClientGrantType {
+    /// `authorization_code` grant.
     #[serde(rename = "authorization_code")]
     AuthorizationCode,
+    /// `refresh_token` grant.
     #[serde(rename = "refresh_token")]
     RefreshToken,
 }
@@ -420,6 +517,7 @@ pub enum OAuthClientGrantType {
 /// OAuth client response type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OAuthClientResponseType {
+    /// `code` response type.
     #[serde(rename = "code")]
     Code,
 }
@@ -428,7 +526,9 @@ pub enum OAuthClientResponseType {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OAuthClientType {
+    /// Public client that cannot keep a secret.
     Public,
+    /// Confidential client with a client secret.
     Confidential,
 }
 
@@ -436,7 +536,9 @@ pub enum OAuthClientType {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OAuthClientRegistrationType {
+    /// Registered through dynamic client registration.
     Dynamic,
+    /// Registered manually, e.g. by an admin.
     Manual,
 }
 
@@ -445,23 +547,37 @@ pub enum OAuthClientRegistrationType {
 /// The `Debug` output redacts `client_secret`.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct OAuthClient {
+    /// OAuth client identifier.
     pub client_id: String,
+    /// Display name of the OAuth client.
     pub client_name: String,
+    /// Client secret; only returned when the client is created or its secret regenerated.
     #[serde(default)]
     pub client_secret: Option<String>,
+    /// Whether the client is public or confidential.
     pub client_type: OAuthClientType,
+    /// Client authentication method at the token endpoint.
     pub token_endpoint_auth_method: String,
+    /// How the client was registered.
     pub registration_type: OAuthClientRegistrationType,
+    /// URL of the client's home page.
     #[serde(default)]
     pub client_uri: Option<String>,
+    /// URL of the client's logo.
     #[serde(default)]
     pub logo_uri: Option<String>,
+    /// Allowed redirect URIs.
     pub redirect_uris: Vec<String>,
+    /// OAuth grant types the client may use.
     pub grant_types: Vec<OAuthClientGrantType>,
+    /// OAuth response types the client may use.
     pub response_types: Vec<OAuthClientResponseType>,
+    /// Space-separated OAuth scopes.
     #[serde(default)]
     pub scope: Option<String>,
+    /// Creation time (RFC 3339).
     pub created_at: String,
+    /// Last update time (RFC 3339).
     pub updated_at: String,
 }
 
@@ -492,7 +608,9 @@ impl fmt::Debug for OAuthClient {
 /// Paginated list of OAuth clients.
 #[derive(Debug, Clone, Deserialize)]
 pub struct OAuthClientListResponse {
+    /// The OAuth clients.
     pub clients: Vec<OAuthClient>,
+    /// Audience claim.
     #[serde(default)]
     pub aud: Option<String>,
 }
@@ -500,10 +618,14 @@ pub struct OAuthClientListResponse {
 /// OAuth authorization client info (subset shown during consent).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthAuthorizationClient {
+    /// Client ID.
     pub id: String,
+    /// Client display name.
     pub name: String,
+    /// Client home page URL.
     #[serde(default)]
     pub uri: Option<String>,
+    /// URL of the client's logo.
     #[serde(default)]
     pub logo_uri: Option<String>,
 }
@@ -511,7 +633,9 @@ pub struct OAuthAuthorizationClient {
 /// User info in authorization details.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthAuthorizationUser {
+    /// User ID.
     pub id: String,
+    /// User email address.
     #[serde(default)]
     pub email: Option<String>,
 }
@@ -519,10 +643,15 @@ pub struct OAuthAuthorizationUser {
 /// OAuth authorization details (consent screen data).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthAuthorizationDetails {
+    /// ID of the pending authorization request.
     pub authorization_id: String,
+    /// Redirect URI.
     pub redirect_uri: String,
+    /// Client requesting access.
     pub client: OAuthAuthorizationClient,
+    /// User being asked to consent.
     pub user: OAuthAuthorizationUser,
+    /// Space-separated OAuth scopes.
     #[serde(default)]
     pub scope: Option<String>,
 }
@@ -530,6 +659,7 @@ pub struct OAuthAuthorizationDetails {
 /// Redirect response from authorization consent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthRedirect {
+    /// URL to redirect the user to.
     pub redirect_url: String,
 }
 
@@ -546,8 +676,11 @@ pub enum OAuthAuthorizationDetailsResponse {
 /// A granted OAuth permission.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthGrant {
+    /// Client that was granted access.
     pub client: OAuthAuthorizationClient,
+    /// Granted scopes.
     pub scopes: Vec<String>,
+    /// When access was granted (RFC 3339).
     pub granted_at: String,
 }
 
@@ -602,7 +735,9 @@ impl fmt::Display for PkceCodeChallenge {
 /// `Debug` redacts the verifier.
 #[derive(Debug, Clone)]
 pub struct PkcePair {
+    /// Code verifier; keep secret and send at token exchange.
     pub verifier: PkceCodeVerifier,
+    /// Code challenge derived from the verifier; send at authorization.
     pub challenge: PkceCodeChallenge,
 }
 
@@ -611,14 +746,20 @@ pub struct PkcePair {
 /// `Debug` redacts `access_token`, `refresh_token` and `id_token`.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct OAuthTokenResponse {
+    /// Access token (JWT).
     pub access_token: String,
+    /// Token type, normally `bearer`.
     pub token_type: String,
+    /// Seconds until the access token expires.
     #[serde(default)]
     pub expires_in: Option<i64>,
+    /// Refresh token, if issued.
     #[serde(default)]
     pub refresh_token: Option<String>,
+    /// Space-separated OAuth scopes.
     #[serde(default)]
     pub scope: Option<String>,
+    /// OpenID Connect ID token, when the `openid` scope was granted.
     #[serde(default)]
     pub id_token: Option<String>,
 }
@@ -641,28 +782,42 @@ impl fmt::Debug for OAuthTokenResponse {
 /// Fetched from `/.well-known/openid-configuration`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenIdConfiguration {
+    /// Issuer identifier.
     pub issuer: String,
+    /// Authorization endpoint URL.
     pub authorization_endpoint: String,
+    /// Token endpoint URL.
     pub token_endpoint: String,
+    /// URL of the JSON Web Key Set.
     pub jwks_uri: String,
+    /// UserInfo endpoint URL.
     #[serde(default)]
     pub userinfo_endpoint: Option<String>,
+    /// Supported scopes.
     #[serde(default)]
     pub scopes_supported: Vec<String>,
+    /// Supported response types.
     #[serde(default)]
     pub response_types_supported: Vec<String>,
+    /// Supported response modes.
     #[serde(default)]
     pub response_modes_supported: Vec<String>,
+    /// Supported grant types.
     #[serde(default)]
     pub grant_types_supported: Vec<String>,
+    /// Supported subject identifier types.
     #[serde(default)]
     pub subject_types_supported: Vec<String>,
+    /// Supported ID token signing algorithms.
     #[serde(default)]
     pub id_token_signing_alg_values_supported: Vec<String>,
+    /// Supported token endpoint authentication methods.
     #[serde(default)]
     pub token_endpoint_auth_methods_supported: Vec<String>,
+    /// Supported claims.
     #[serde(default)]
     pub claims_supported: Vec<String>,
+    /// Supported PKCE code challenge methods.
     #[serde(default)]
     pub code_challenge_methods_supported: Vec<String>,
 }
@@ -672,6 +827,7 @@ pub struct OpenIdConfiguration {
 /// Fetched from the `jwks_uri` in the OIDC discovery document.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JwksResponse {
+    /// The signing keys.
     pub keys: Vec<Jwk>,
 }
 
@@ -718,7 +874,9 @@ pub struct Jwk {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OtpChannel {
+    /// Deliver the OTP by SMS.
     Sms,
+    /// Deliver the OTP by WhatsApp.
     Whatsapp,
 }
 
@@ -735,7 +893,9 @@ impl fmt::Display for OtpChannel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Web3Chain {
+    /// Ethereum (EIP-4361 sign-in).
     Ethereum,
+    /// Solana (sign-in with Solana).
     Solana,
 }
 
@@ -751,14 +911,20 @@ impl fmt::Display for Web3Chain {
 /// Parameters for signing in with a Web3 wallet.
 #[derive(Debug, Clone, Serialize)]
 pub struct Web3SignInParams {
+    /// Blockchain the wallet belongs to.
     pub chain: Web3Chain,
+    /// Wallet address.
     pub address: String,
+    /// The message the wallet signed.
     pub message: String,
+    /// Signature of `message`.
     pub signature: String,
+    /// Nonce included in the signed message.
     pub nonce: String,
 }
 
 impl Web3SignInParams {
+    /// Create sign-in params from a wallet signature.
     pub fn new(
         chain: Web3Chain,
         address: impl Into<String>,
@@ -809,7 +975,9 @@ impl fmt::Display for FlowType {
 /// `Debug` redacts the link, the OTP and the hashed token.
 #[derive(Clone, Serialize)]
 pub struct GenerateLinkResponse {
+    /// The generated link and its tokens.
     pub properties: GenerateLinkProperties,
+    /// The user the link was generated for.
     pub user: User,
 }
 
@@ -916,15 +1084,23 @@ impl fmt::Display for SignOutScope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OtpType {
+    /// Email OTP.
     Email,
+    /// SMS OTP.
     Sms,
+    /// Phone number change confirmation.
     #[serde(rename = "phone_change")]
     PhoneChange,
+    /// Email address change confirmation.
     #[serde(rename = "email_change")]
     EmailChange,
+    /// Sign-up confirmation.
     Signup,
+    /// Password recovery.
     Recovery,
+    /// Invitation acceptance.
     Invite,
+    /// Magic link sign-in.
     #[serde(rename = "magiclink")]
     MagicLink,
 }
@@ -987,7 +1163,9 @@ impl fmt::Display for AuthChangeEvent {
 /// An auth state change notification, containing the event type and optional session.
 #[derive(Debug, Clone)]
 pub struct AuthStateChange {
+    /// The event that occurred.
     pub event: AuthChangeEvent,
+    /// The session after the event; `None` when signed out.
     pub session: Option<Session>,
 }
 

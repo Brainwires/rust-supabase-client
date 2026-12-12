@@ -48,10 +48,15 @@ impl fmt::Debug for SupabaseConfig {
 #[cfg_attr(docsrs, doc(cfg(feature = "direct-sql")))]
 #[derive(Debug, Clone)]
 pub struct PoolConfig {
+    /// Maximum number of connections the pool keeps open.
     pub max_connections: u32,
+    /// Minimum number of connections the pool keeps open.
     pub min_connections: u32,
+    /// How long to wait to acquire a connection before failing.
     pub acquire_timeout: Duration,
+    /// How long a connection may sit idle before being closed (`None` for no limit).
     pub idle_timeout: Option<Duration>,
+    /// Maximum lifetime of a connection before it is recycled (`None` for no limit).
     pub max_lifetime: Option<Duration>,
 }
 

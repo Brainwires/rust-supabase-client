@@ -3,16 +3,27 @@ use serde_json::{json, Value};
 /// Filter operators supported by pg_graphql.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FilterOp {
+    /// Equal (`eq`).
     Eq,
+    /// Not equal (`neq`).
     Neq,
+    /// Greater than (`gt`).
     Gt,
+    /// Greater than or equal (`gte`).
     Gte,
+    /// Less than (`lt`).
     Lt,
+    /// Less than or equal (`lte`).
     Lte,
+    /// Value is in a list (`in`).
     In,
+    /// Null/boolean check (`is`).
     Is,
+    /// Case-sensitive pattern match (`like`).
     Like,
+    /// Case-insensitive pattern match (`ilike`).
     Ilike,
+    /// Prefix match (`startsWith`).
     StartsWith,
 }
 
@@ -38,9 +49,13 @@ impl FilterOp {
 /// Values that can be used with the `is` filter operator.
 #[derive(Debug, Clone, PartialEq)]
 pub enum IsValue {
+    /// `NULL`.
     Null,
+    /// `NOT_NULL`.
     NotNull,
+    /// `TRUE`.
     True,
+    /// `FALSE`.
     False,
 }
 
@@ -78,12 +93,20 @@ impl IsValue {
 pub enum GqlFilter {
     /// A field-level comparison: `{ column: { op: value } }`.
     Field {
+        /// Column name.
         column: String,
+        /// Comparison operator.
         op: FilterOp,
+        /// Value to compare against.
         value: Value,
     },
     /// An `is` filter for null/boolean checks: `{ column: { is: NULL } }`.
-    Is { column: String, value: IsValue },
+    Is {
+        /// Column name.
+        column: String,
+        /// The null/boolean value to test for.
+        value: IsValue,
+    },
     /// Logical AND of multiple filters.
     And(Vec<GqlFilter>),
     /// Logical OR of multiple filters.

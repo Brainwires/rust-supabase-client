@@ -7,8 +7,10 @@ use serde::Deserialize;
 /// Error response format from Supabase Edge Functions.
 #[derive(Debug, Clone, Deserialize)]
 pub struct FunctionsApiErrorResponse {
+    /// The `error` field of the response body.
     #[serde(default)]
     pub error: Option<String>,
+    /// The `message` field of the response body.
     #[serde(default)]
     pub message: Option<String>,
 }
@@ -115,8 +117,11 @@ pub enum FunctionsError {
     /// `context` holds the response headers and body.
     #[error("Functions HTTP error ({status}): {message}")]
     HttpError {
+        /// HTTP status code of the response.
         status: u16,
+        /// Error message extracted from the response.
         message: String,
+        /// The response headers and body.
         context: Box<FunctionsErrorContext>,
     },
 
@@ -125,8 +130,11 @@ pub enum FunctionsError {
     /// `context` holds the response headers and body.
     #[error("Functions relay error ({status}): {message}")]
     RelayError {
+        /// HTTP status code of the response.
         status: u16,
+        /// Error message extracted from the response.
         message: String,
+        /// The response headers and body.
         context: Box<FunctionsErrorContext>,
     },
 
@@ -148,7 +156,10 @@ pub enum FunctionsError {
 
     /// The response body is larger than the configured limit.
     #[error("Response body exceeds the {limit} byte limit")]
-    ResponseTooLarge { limit: u64 },
+    ResponseTooLarge {
+        /// The configured limit, in bytes.
+        limit: u64,
+    },
 }
 
 impl FunctionsError {

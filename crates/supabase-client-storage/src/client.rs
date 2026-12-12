@@ -1,7 +1,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, AUTHORIZATION};
 use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -128,7 +128,12 @@ impl StorageClient {
                 })?,
             );
         }
-        default_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        // No default `Content-Type`: a default fills every request that does
+        // not set one, and storage-api rejects an empty-body request that
+        // claims `application/json` (the TUS create `POST /upload/resumable`
+        // got 400). JSON bodies get theirs from `.json()`, uploads set the
+        // file's type, TUS PATCH sets `application/offset+octet-stream`
+        // (storage-js parity: content type only with a body).
 
         // Standalone: the crate family's defaults (same-origin redirects only,
         // so the `apikey` header is never sent to another origin, and a
@@ -1578,6 +1583,261 @@ mod tests {
         assert_eq!(
             st.endpoint(&["iceberg", "v1", ".\t.", ".\r\n."]).path(),
             "/storage/v1/iceberg/v1"
+        );
+    }
+}
+
+/// `Content-Type` is sent only with a body: JSON bodies carry
+/// `application/json`, uploads their file type, TUS chunks
+/// `application/offset+octet-stream`, and body-less requests none at all
+/// (storage-api answers a body-less `application/json` request with 400, which
+/// broke every TUS create in 0.4.0).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod content_type_tests {
+    use super::*;
+    use wiremock::matchers::{any, method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    /// A server answering every request with `200 {}`.
+    async fn catch_all() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// The `Content-Type` values of the one request matching `method` and `path`.
+    fn content_types(reqs: &[Request], method: &str, path: &str) -> Vec<String> {
+        let matching: Vec<_> = reqs
+            .iter()
+            .filter(|r| r.method.as_str() == method && r.url.path() == path)
+            .collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "expected one {method} {path}, got {matching:?}"
+        );
+        matching[0]
+            .headers
+            .get_all("content-type")
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn client_has_no_default_content_type() {
+        let st = StorageClient::new("https://example.supabase.co", "k").unwrap();
+        assert!(st.http.default_headers().get("content-type").is_none());
+        assert!(st.http.default_headers().get("apikey").is_some());
+    }
+
+    #[tokio::test]
+    async fn bodyless_requests_send_no_content_type() {
+        let server = catch_all().await;
+        let st = StorageClient::new(&server.uri(), "k").unwrap();
+        let _ = st.list_buckets().await;
+        let _ = st.get_bucket("b").await;
+        let _ = st.get_bucket_lifecycle("b").await;
+        let api = st.from("b");
+        let _ = api.download("dir/f.txt").await;
+        let _ = api.info("dir/f.txt").await;
+        let _ = api.exists("dir/f.txt").await;
+        let catalog = st.analytics().from("ab");
+        let _ = catalog.list_namespaces(Default::default()).await;
+        let _ = catalog.drop_namespace(&["ns"]).await;
+
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 8, "{reqs:?}");
+        for r in &reqs {
+            assert!(r.body.is_empty(), "{} {} has a body", r.method, r.url);
+            assert!(
+                r.headers.get("content-type").is_none(),
+                "{} {} sent content-type {:?}",
+                r.method,
+                r.url,
+                r.headers.get("content-type")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn json_requests_send_exactly_application_json() {
+        let server = catch_all().await;
+        let st = StorageClient::new(&server.uri(), "k").unwrap();
+        let _ = st.create_bucket("b", BucketOptions::default()).await;
+        let _ = st.empty_bucket("b").await;
+        let _ = st.delete_bucket("b").await;
+        let _ = st
+            .update_bucket_lifecycle("b", BucketLifecycleConfiguration::default())
+            .await;
+        let api = st.from("b");
+        let _ = api.list(None, None).await;
+        let _ = api.move_file("a.txt", "c.txt").await;
+        let _ = api.copy("a.txt", "d.txt").await;
+        let _ = api.remove(vec!["a.txt"]).await;
+        let _ = api.create_signed_url("a.txt", 60).await;
+        let _ = api.create_signed_urls(vec!["a.txt"], 60).await;
+        let _ = st.vectors().list_buckets(Default::default()).await;
+
+        let reqs = server.received_requests().await.unwrap();
+        let json = vec!["application/json".to_string()];
+        for (m, p) in [
+            ("POST", "/storage/v1/bucket"),
+            ("POST", "/storage/v1/bucket/b/empty"),
+            ("DELETE", "/storage/v1/bucket/b"),
+            ("PUT", "/storage/v1/bucket/b/lifecycle"),
+            ("POST", "/storage/v1/object/list/b"),
+            ("POST", "/storage/v1/object/move"),
+            ("POST", "/storage/v1/object/copy"),
+            ("DELETE", "/storage/v1/object/b"),
+            ("POST", "/storage/v1/object/sign/b/a.txt"),
+            ("POST", "/storage/v1/object/sign/b"),
+        ] {
+            assert_eq!(content_types(&reqs, m, p), json, "{m} {p}");
+        }
+        let vector: Vec<_> = reqs
+            .iter()
+            .filter(|r| r.url.path().starts_with("/storage/v1/vector/"))
+            .collect();
+        assert_eq!(vector.len(), 1, "{reqs:?}");
+        assert_eq!(vector[0].headers.get_all("content-type").iter().count(), 1);
+        assert_eq!(
+            vector[0].headers.get("content-type").unwrap(),
+            "application/json"
+        );
+        for r in &reqs {
+            assert!(
+                !r.body.is_empty(),
+                "{} {} has no JSON body",
+                r.method,
+                r.url
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn uploads_keep_their_file_content_type() {
+        let server = catch_all().await;
+        let st = StorageClient::new(&server.uri(), "k").unwrap();
+        let api = st.from("b");
+        let _ = api
+            .upload(
+                "pic.png",
+                b"png".to_vec(),
+                FileOptions::new().content_type("image/png"),
+            )
+            .await;
+        let _ = api
+            .update(
+                "doc.txt",
+                b"txt".to_vec(),
+                Some(FileOptions::new().content_type("text/plain")),
+            )
+            .await;
+
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(
+            content_types(&reqs, "POST", "/storage/v1/object/b/pic.png"),
+            vec!["image/png"]
+        );
+        assert_eq!(
+            content_types(&reqs, "PUT", "/storage/v1/object/b/doc.txt"),
+            vec!["text/plain"]
+        );
+    }
+
+    #[tokio::test]
+    async fn tus_create_and_head_send_no_content_type_and_patch_is_octet_stream() {
+        const UPLOAD: &str = "/storage/v1/upload/resumable/up-1";
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/upload/resumable"))
+            .respond_with(ResponseTemplate::new(201).insert_header("location", UPLOAD))
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path(UPLOAD))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("upload-offset", "0")
+                    .insert_header("upload-length", "4"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path(UPLOAD))
+            .respond_with(ResponseTemplate::new(204).insert_header("upload-offset", "4"))
+            .mount(&server)
+            .await;
+        let st = StorageClient::new(&server.uri(), "k").unwrap();
+
+        st.from("b")
+            .resumable_upload("v.mp4", b"abcd".to_vec())
+            .content_type("video/mp4")
+            .send()
+            .await
+            .unwrap();
+        let reqs = server.received_requests().await.unwrap();
+        let create = content_types(&reqs, "POST", "/storage/v1/upload/resumable");
+        assert!(create.is_empty(), "TUS create sent content-type {create:?}");
+        assert_eq!(
+            content_types(&reqs, "PATCH", UPLOAD),
+            vec!["application/offset+octet-stream"]
+        );
+
+        server.reset().await;
+        Mock::given(method("HEAD"))
+            .and(path(UPLOAD))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("upload-offset", "0")
+                    .insert_header("upload-length", "4"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path(UPLOAD))
+            .respond_with(ResponseTemplate::new(204).insert_header("upload-offset", "4"))
+            .mount(&server)
+            .await;
+        st.from("b")
+            .resumable_upload("v.mp4", b"abcd".to_vec())
+            .resume_from(&format!("{}{UPLOAD}", server.uri()))
+            .send()
+            .await
+            .unwrap();
+        let reqs = server.received_requests().await.unwrap();
+        let head = content_types(&reqs, "HEAD", UPLOAD);
+        assert!(head.is_empty(), "TUS HEAD sent content-type {head:?}");
+        assert_eq!(
+            content_types(&reqs, "PATCH", UPLOAD),
+            vec!["application/offset+octet-stream"]
+        );
+    }
+
+    /// A user's global `Content-Type` is theirs to set: our defaults no longer
+    /// override it, and a JSON body still sends its own.
+    #[tokio::test]
+    async fn global_content_type_is_not_overridden_by_storage_defaults() {
+        let server = catch_all().await;
+        let mut globals = HeaderMap::new();
+        globals.insert("content-type", "text/x-user".parse().unwrap());
+        let shared =
+            HttpClient::with_options(reqwest::Client::new(), globals, None, Default::default());
+        let st = StorageClient::with_http_client(&server.uri(), "k", shared).unwrap();
+        let _ = st.list_buckets().await;
+        let _ = st.create_bucket("b", BucketOptions::default()).await;
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(
+            content_types(&reqs, "GET", "/storage/v1/bucket"),
+            vec!["text/x-user"]
+        );
+        assert_eq!(
+            content_types(&reqs, "POST", "/storage/v1/bucket"),
+            vec!["application/json"]
         );
     }
 }

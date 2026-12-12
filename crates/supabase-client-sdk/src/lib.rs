@@ -76,6 +76,7 @@
 //! or the PKCE flow with `client.auth_with_options(...)`.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
+#![warn(missing_docs)]
 
 #[cfg(all(feature = "direct-sql", target_arch = "wasm32"))]
 compile_error!(

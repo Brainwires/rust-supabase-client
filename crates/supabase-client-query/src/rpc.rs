@@ -348,6 +348,9 @@ impl Modifiable for RpcBuilder {
 }
 
 impl RpcBuilder {
+    /// Create a builder that calls the Postgres function `function` in `schema` with named arguments `args` (a JSON object, or `null` for none).
+    ///
+    /// Returns an error if the function name is not a valid identifier (or an argument name is not), or `args` is neither an object nor `null`.
     pub fn new(
         backend: QueryBackend,
         schema: String,
@@ -437,6 +440,9 @@ impl<T> TypedRpcBuilder<T>
 where
     T: DeserializeOwned + Send,
 {
+    /// Create a builder that calls the Postgres function `function` in `schema` with named arguments `args` (a JSON object, or `null` for none), deserializing the result into `T`.
+    ///
+    /// Returns an error if the function name is not a valid identifier (or an argument name is not), or `args` is neither an object nor `null`.
     pub fn new(
         backend: QueryBackend,
         schema: String,

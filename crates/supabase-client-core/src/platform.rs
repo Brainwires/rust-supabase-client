@@ -22,6 +22,7 @@ where
     }
 }
 
+/// Spawn a future on the current thread (`wasm_bindgen_futures::spawn_local`).
 #[cfg(target_arch = "wasm32")]
 pub fn spawn<F>(future: F) -> SpawnHandle
 where
@@ -53,6 +54,7 @@ impl SpawnHandle {
     }
 }
 
+/// Handle to a spawned background task, allowing cancellation.
 #[cfg(target_arch = "wasm32")]
 pub struct SpawnHandle {
     abort_tx: Option<tokio::sync::oneshot::Sender<()>>,
@@ -79,6 +81,7 @@ pub async fn sleep(duration: Duration) {
     tokio::time::sleep(duration).await;
 }
 
+/// Sleep for the given duration (`gloo_timers::future::sleep`).
 #[cfg(target_arch = "wasm32")]
 pub async fn sleep(duration: Duration) {
     gloo_timers::future::sleep(duration).await;
@@ -112,6 +115,7 @@ where
         .map_err(|_| TimeoutError)
 }
 
+/// Run a future with a timeout (raced against `gloo_timers::future::sleep`).
 #[cfg(target_arch = "wasm32")]
 pub async fn timeout<F, T>(duration: Duration, future: F) -> Result<T, TimeoutError>
 where

@@ -1976,3 +1976,174 @@ mod session_management {
         assert!(matches!(err, Err(AuthError::NoSession)));
     }
 }
+
+// ─── 0.4.1: auth option variants (require local Supabase) ──────
+
+mod options_0_4_1 {
+    use super::*;
+    use std::sync::Arc;
+    use supabase_client_auth::{
+        AuthClientOptions, AuthErrorCode, FlowType, MemoryStore, OtpType, ResetPasswordOptions,
+        SessionStore, UpdateUserOptions, VerifyOtpOptions, VerifyOtpParams,
+    };
+
+    /// Mailpit (`[local_smtp]` in supabase/config.toml).
+    fn mailpit_url() -> String {
+        std::env::var("MAILPIT_URL")
+            .or_else(|_| std::env::var("INBUCKET_URL"))
+            .unwrap_or_else(|_| "http://127.0.0.1:64324".to_string())
+    }
+
+    /// Wait (up to 15 s) for a mail to `to` in Mailpit and return its text
+    /// and HTML bodies concatenated.
+    async fn wait_for_mail(to: &str) -> String {
+        let http = reqwest::Client::new();
+        let base = mailpit_url();
+        for _ in 0..30 {
+            let search: serde_json::Value = match http
+                .get(
+                    url::Url::parse_with_params(
+                        &format!("{base}/api/v1/search"),
+                        &[("query", format!("to:\"{to}\""))],
+                    )
+                    .unwrap(),
+                )
+                .send()
+                .await
+            {
+                Ok(resp) => resp.json().await.unwrap_or_default(),
+                Err(_) => serde_json::Value::Null,
+            };
+            if let Some(id) = search["messages"]
+                .as_array()
+                .and_then(|m| m.first())
+                .and_then(|m| m["ID"].as_str())
+            {
+                let msg: serde_json::Value = http
+                    .get(format!("{base}/api/v1/message/{id}"))
+                    .send()
+                    .await
+                    .expect("mailpit message fetch failed")
+                    .json()
+                    .await
+                    .expect("mailpit message decode failed");
+                return format!(
+                    "{}\n{}",
+                    msg["Text"].as_str().unwrap_or_default(),
+                    msg["HTML"].as_str().unwrap_or_default()
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        panic!("no mail to {to} arrived in Mailpit at {base}");
+    }
+
+    #[tokio::test]
+    async fn reset_password_for_email_with_redirect() {
+        let auth = auth_client();
+        let admin = admin_auth_client();
+        let email = test_email("reset-opts");
+        let user = create_test_user(&admin.admin(), &email, "password123456").await;
+
+        let redirect = "http://127.0.0.1:3000/reset-done";
+        let result = auth
+            .reset_password_for_email_with_options(
+                &email,
+                ResetPasswordOptions::new().redirect_to(redirect),
+            )
+            .await;
+        if let Err(e) = &result {
+            cleanup_user(&admin.admin(), &user.id).await;
+            panic!("reset_password_for_email_with_options failed: {e:?}");
+        }
+
+        // The recovery link in the mail carries the redirect.
+        let body = wait_for_mail(&email).await;
+        cleanup_user(&admin.admin(), &user.id).await;
+        assert!(
+            body.contains("reset-done"),
+            "recovery mail does not carry redirect_to {redirect}: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_otp_with_options_bad_token() {
+        let auth = auth_client();
+        let admin = admin_auth_client();
+        let email = test_email("verify-opts");
+        let user = create_test_user(&admin.admin(), &email, "password123456").await;
+
+        let result = auth
+            .verify_otp_with_options(
+                VerifyOtpParams::email(&email, "000000", OtpType::Email),
+                VerifyOtpOptions::new().redirect_to("http://127.0.0.1:3000/verified"),
+            )
+            .await;
+        cleanup_user(&admin.admin(), &user.id).await;
+
+        let err = result.expect_err("a wrong OTP must be rejected");
+        // GoTrue answers 403 `otp_expired` ("Token has expired or is invalid")
+        // for an unknown token.
+        assert_eq!(
+            err.error_code(),
+            Some(&AuthErrorCode::OtpExpired),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_user_email_change_pkce() {
+        let store = Arc::new(MemoryStore::default());
+        let auth = AuthClient::with_options(
+            &supabase_url(),
+            &anon_key(),
+            AuthClientOptions::new()
+                .flow_type(FlowType::Pkce)
+                .storage(Arc::clone(&store)),
+        )
+        .expect("Failed to create PKCE AuthClient");
+        let admin = admin_auth_client();
+        let email = test_email("pkce-email-old");
+        let new_email = test_email("pkce-email-new");
+        let password = "password123456";
+        let user = create_test_user(&admin.admin(), &email, password).await;
+
+        let session = auth
+            .sign_in_with_password_email(&email, password)
+            .await
+            .expect("sign in failed");
+        let verifier_key = format!("{}-code-verifier", auth.storage_key());
+        assert!(store.get_item(&verifier_key).await.unwrap().is_none());
+
+        let result = auth
+            .update_user_with_options(
+                &session.access_token,
+                UpdateUserParams {
+                    email: Some(new_email.clone()),
+                    ..Default::default()
+                },
+                UpdateUserOptions::new().email_redirect_to("http://127.0.0.1:3000/email-changed"),
+            )
+            .await;
+        let stored_verifier = store.get_item(&verifier_key).await.unwrap();
+        let mail = match &result {
+            Ok(_) => Some(wait_for_mail(&new_email).await),
+            Err(_) => None,
+        };
+        cleanup_user(&admin.admin(), &user.id).await;
+
+        let updated = result.expect("update_user_with_options (PKCE email change) failed");
+        // double_confirm_changes = true: the change waits for confirmation,
+        // so the address is unchanged for now.
+        assert_eq!(updated.email.as_deref(), Some(email.as_str()));
+        assert!(
+            stored_verifier.is_some(),
+            "PKCE verifier was not stored under {verifier_key}"
+        );
+        let mail = mail.unwrap();
+        assert!(
+            mail.contains("email-changed"),
+            "email-change mail does not carry the redirect: {mail}"
+        );
+    }
+}

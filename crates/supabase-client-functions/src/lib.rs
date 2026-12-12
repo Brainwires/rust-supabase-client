@@ -19,10 +19,15 @@
 //! ```
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
+#![warn(missing_docs)]
 
+/// The [`FunctionsClient`] that invokes Edge Functions.
 pub mod client;
+/// Error types.
 pub mod error;
+/// Streaming responses: raw byte streams and Server-Sent Events.
 pub mod stream;
+/// Invocation options, bodies, regions and response types.
 pub mod types;
 
 // Re-exports for convenient access

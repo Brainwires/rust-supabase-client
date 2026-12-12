@@ -15,7 +15,9 @@ pub enum QueryBackend {
         /// The configured transport (connection pool, global headers,
         /// timeout and retry policy) of the `SupabaseClient`.
         http: HttpClient,
+        /// Base URL of the PostgREST endpoint (for example `https://<ref>.supabase.co/rest/v1`).
         base_url: Arc<str>,
+        /// API key sent as the `apikey` header (and as the bearer token when no access token is set).
         api_key: Arc<str>,
         /// Access token (JWT) of the signed-in user. When set it is sent as
         /// `Authorization: Bearer <token>` instead of the API key, so
@@ -23,11 +25,15 @@ pub enum QueryBackend {
         /// the API key. A global `apikey` / `Authorization` header on `http`
         /// is sent instead of the corresponding value (supabase-js parity).
         access_token: Option<Arc<str>>,
+        /// Postgres schema targeted through the `Accept-Profile` / `Content-Profile` headers.
         schema: String,
     },
     /// Direct SQL via sqlx (opt-in with `direct-sql` feature).
     #[cfg(feature = "direct-sql")]
-    DirectSql { pool: Arc<PgPool> },
+    DirectSql {
+        /// Connection pool the queries run on.
+        pool: Arc<PgPool>,
+    },
 }
 
 impl QueryBackend {

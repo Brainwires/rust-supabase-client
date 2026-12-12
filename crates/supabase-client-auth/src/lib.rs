@@ -41,14 +41,20 @@
 //! asymmetric key (`jwt-verify` feature, on by default), otherwise through
 //! GoTrue. `decode_claims_unverified()` only decodes.
 
+#![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+/// Admin (service_role) API: user management, invites, generated links, OAuth clients.
 pub mod admin;
+/// The [`AuthClient`] and its options.
 pub mod client;
+/// Error types and GoTrue error codes.
 pub mod error;
 pub mod jwt;
+/// Request parameter types for the auth endpoints.
 pub mod params;
 pub mod store;
+/// Response and data types returned by GoTrue.
 pub mod types;
 
 #[cfg(test)]

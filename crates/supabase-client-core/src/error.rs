@@ -22,7 +22,9 @@ pub enum SupabaseError {
     /// PostgREST answered with an error status.
     #[error("PostgREST error ({status}): {message}")]
     PostgRest {
+        /// HTTP status code of the response.
         status: u16,
+        /// Error message returned by PostgREST.
         message: String,
         /// PostgREST / PostgreSQL error code (e.g. `PGRST116`, `23505`).
         code: Option<String>,
@@ -32,42 +34,53 @@ pub enum SupabaseError {
     /// built. `status` is set when a response was received.
     #[error("HTTP error{}: {message}", status.map(|s| format!(" ({s})")).unwrap_or_default())]
     Http {
+        /// HTTP status code, when a response was received.
         status: Option<u16>,
+        /// Description of the failure.
         message: String,
         /// The underlying `reqwest::Error`, when there is one.
         #[source]
         source: Option<BoxError>,
     },
 
+    /// The query builder was used incorrectly (invalid or missing parts).
     #[error("Query builder error: {0}")]
     QueryBuilder(String),
 
+    /// Serializing a request or deserializing a response failed.
     #[error("Serialization error: {0}")]
     Serialization(String),
 
+    /// A single-row query (`single()`) returned no rows.
     #[error("Expected exactly one row, but got none")]
     NoRows,
 
+    /// A single-row query returned more than one row (carries the count).
     #[error("Expected at most one row, but got {0}")]
     MultipleRows(usize),
 
+    /// The client configuration is invalid.
     #[error("Configuration error: {0}")]
     Config(String),
 }
 
 impl SupabaseError {
+    /// Creates a [`QueryBuilder`](Self::QueryBuilder) error.
     pub fn query_builder(msg: impl Into<String>) -> Self {
         Self::QueryBuilder(msg.into())
     }
 
+    /// Creates a [`Serialization`](Self::Serialization) error.
     pub fn serialization(msg: impl Into<String>) -> Self {
         Self::Serialization(msg.into())
     }
 
+    /// Creates a [`Config`](Self::Config) error.
     pub fn config(msg: impl Into<String>) -> Self {
         Self::Config(msg.into())
     }
 
+    /// Creates a [`PostgRest`](Self::PostgRest) error.
     pub fn postgrest(status: u16, message: impl Into<String>, code: Option<String>) -> Self {
         Self::PostgRest {
             status,
@@ -171,11 +184,17 @@ pub type SupabaseResult<T> = Result<T, SupabaseError>;
 /// HTTP-like status codes for response metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusCode {
+    /// 200 OK.
     Ok = 200,
+    /// 201 Created.
     Created = 201,
+    /// 204 No Content.
     NoContent = 204,
+    /// 404 Not Found.
     NotFound = 404,
+    /// 409 Conflict.
     Conflict = 409,
+    /// 500 Internal Server Error.
     InternalError = 500,
 }
 

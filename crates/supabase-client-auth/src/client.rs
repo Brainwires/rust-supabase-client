@@ -49,6 +49,18 @@ const PKCE_CHALLENGE_METHOD: &str = "s256";
 /// `supabase-js`).
 const PKCE_RECOVERY_SUFFIX: &str = "recovery";
 
+/// How many spent refresh tokens of the current session chain are remembered
+/// (see [`AuthClient::refresh_session`]).
+const SPENT_REFRESH_TOKEN_HISTORY: usize = 16;
+
+/// SHA-256 digest of a refresh token; the spent-token history keeps these,
+/// never the tokens themselves.
+type RefreshTokenDigest = [u8; 32];
+
+fn refresh_token_digest(token: &str) -> RefreshTokenDigest {
+    Sha256::digest(token.as_bytes()).into()
+}
+
 /// A running auto-refresh loop.
 struct RefreshTask {
     handle: platform::SpawnHandle,
@@ -103,6 +115,11 @@ pub(crate) struct AuthClientInner {
     auto_refresh: std::sync::Mutex<AutoRefreshState>,
     /// Serializes refreshes of the stored session (single-flight).
     refresh_lock: Mutex<()>,
+    /// Digests of the refresh tokens the stored session's chain has rotated
+    /// away from, oldest first, at most [`SPENT_REFRESH_TOKEN_HISTORY`]. Only
+    /// ever changed under the `session` write lock (see `commit_session`);
+    /// the std mutex is never held across an `.await`.
+    spent_refresh_tokens: std::sync::Mutex<std::collections::VecDeque<RefreshTokenDigest>>,
     /// Shared slot that mirrors the stored session's access token, so other
     /// clients built from the same `SupabaseClient` use the user's JWT.
     token_sink: Option<AccessToken>,
@@ -149,10 +166,76 @@ impl AuthClientInner {
         }
     }
 
+    fn spent_refresh_tokens(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::VecDeque<RefreshTokenDigest>> {
+        self.spent_refresh_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Whether `refresh_token` is one the stored session's chain has already
+    /// rotated away from. Read it under the `session` lock for a snapshot
+    /// consistent with the stored session.
+    fn is_spent_refresh_token(&self, refresh_token: &str) -> bool {
+        let digest = refresh_token_digest(refresh_token);
+        self.spent_refresh_tokens().contains(&digest)
+    }
+
+    /// Remember `refresh_token` as rotated away from, dropping the oldest
+    /// entry once the history is full.
+    fn remember_spent_refresh_token(&self, refresh_token: &str) {
+        let digest = refresh_token_digest(refresh_token);
+        let mut spent = self.spent_refresh_tokens();
+        if spent.contains(&digest) {
+            return;
+        }
+        while spent.len() >= SPENT_REFRESH_TOKEN_HISTORY {
+            spent.pop_front();
+        }
+        spent.push_back(digest);
+    }
+
     /// Replace the stored session while holding its write lock: memory, the
     /// shared token slot and persistent storage change together, so no other
     /// writer can interleave between them.
+    ///
+    /// Unless `session` keeps the stored session's refresh token (a user
+    /// update, say), it starts a new session chain and the spent-token
+    /// history is cleared: a sign-in, `set_session`, code exchange, refresh
+    /// of an unrelated token, sign-out or storage reload all land here. A
+    /// refresh of the stored session commits through
+    /// [`commit_refreshed_session`](Self::commit_refreshed_session) instead,
+    /// which continues the chain.
     async fn commit_session(&self, guard: &mut Option<Session>, session: Option<Session>) {
+        let same_chain = matches!(
+            (guard.as_ref(), session.as_ref()),
+            (Some(old), Some(new)) if old.refresh_token == new.refresh_token
+        );
+        if !same_chain {
+            self.spent_refresh_tokens().clear();
+        }
+        self.write_session(guard, session).await;
+    }
+
+    /// Commit `refreshed`, which GoTrue issued for the stored session's
+    /// refresh token `spent`: the chain continues and `spent` is remembered
+    /// as rotated away from, so [`AuthClient::refresh_session`] never sends
+    /// it again.
+    async fn commit_refreshed_session(
+        &self,
+        guard: &mut Option<Session>,
+        refreshed: Session,
+        spent: &str,
+    ) {
+        if refreshed.refresh_token != spent {
+            self.remember_spent_refresh_token(spent);
+        }
+        self.write_session(guard, Some(refreshed)).await;
+    }
+
+    /// The write behind `commit_session` / `commit_refreshed_session`.
+    async fn write_session(&self, guard: &mut Option<Session>, session: Option<Session>) {
         self.sync_token_sink(session.as_ref());
         self.persist(session.as_ref()).await;
         *guard = session;
@@ -431,6 +514,7 @@ impl AuthClient {
                 event_tx,
                 auto_refresh: std::sync::Mutex::new(AutoRefreshState::default()),
                 refresh_lock: Mutex::new(()),
+                spent_refresh_tokens: std::sync::Mutex::new(std::collections::VecDeque::new()),
                 token_sink: options.token_sink,
                 storage: options
                     .storage
@@ -585,7 +669,10 @@ impl AuthClient {
     /// if the access token has not expired its user is fetched from GoTrue
     /// (`GET /user`) and the session is built from it; if it has expired (or
     /// carries no `exp`) the refresh token is used to get a new session,
-    /// which emits `TokenRefreshed` instead.
+    /// which emits `TokenRefreshed` instead. That refresh follows the rules
+    /// of [`refresh_session`](Self::refresh_session): a refresh token this
+    /// client already rotated away from is not sent again; the current
+    /// session is returned and no event is emitted.
     pub async fn set_session(
         &self,
         access_token: &str,
@@ -1140,22 +1227,67 @@ impl AuthClient {
     /// Mirrors `supabase.auth.refreshSession()`.
     /// Stores the new session and emits `TokenRefreshed`.
     ///
-    /// When `refresh_token` belongs to the stored session this goes through
-    /// the same single-flight path as
-    /// [`refresh_current_session`](Self::refresh_current_session).
+    /// GoTrue refresh tokens are single-use: a refresh returns a new one and
+    /// the old one, once its short reuse interval has passed, is treated as
+    /// stolen if it is sent again, and GoTrue revokes the whole session
+    /// family. So `refresh_token` is handled by what this client knows about
+    /// it:
+    ///
+    /// - the stored session's refresh token: refreshed on the same
+    ///   single-flight path as
+    ///   [`refresh_current_session`](Self::refresh_current_session), so
+    ///   concurrent callers (and the auto-refresh task) spend it once;
+    /// - a token this client already rotated away from (the stored session
+    ///   descends from it: an auto-refresh or an earlier call used it): not
+    ///   sent again. Any refresh in flight finishes first, then the stored
+    ///   session is returned as is, or refreshed with *its* refresh token if
+    ///   it has expired or is within the refresh margin. No event is emitted
+    ///   unless that refresh happens;
+    /// - any other token: sent to GoTrue, and the session it returns replaces
+    ///   the stored one (with that token recorded as spent, so sending it
+    ///   here twice makes one request).
+    ///
+    /// The client remembers SHA-256 digests (never the tokens) of the last 16
+    /// tokens it spent on the current session; a sign-in, `set_session`, code
+    /// exchange, sign-out or a refresh of an unrelated token starts a new
+    /// session and forgets the earlier ones.
     #[tracing::instrument(name = "auth.refresh_session", skip_all)]
     pub async fn refresh_session(&self, refresh_token: &str) -> Result<Session, AuthError> {
-        let is_stored = self
-            .stored_session()
-            .await
-            .is_some_and(|s| s.refresh_token == refresh_token);
-        if is_stored {
-            return refresh_stored_session(&self.inner, refresh_token).await;
+        self.ensure_initialized().await;
+        // Decide under the single-flight lock: a refresh in flight has then
+        // committed its result (and recorded the token it spent).
+        let flight = self.inner.refresh_lock.lock().await;
+        let (stored, spent) = {
+            let guard = self.inner.session.read().await;
+            let spent = guard.is_some() && self.inner.is_spent_refresh_token(refresh_token);
+            (guard.clone(), spent)
+        };
+        match stored {
+            Some(s) if s.refresh_token == refresh_token => {
+                refresh_stored_session_locked(&self.inner, refresh_token, &flight).await
+            }
+            Some(s) if spent => {
+                if should_refresh(&s, &self.inner.refresh_margin()) {
+                    refresh_stored_session_locked(&self.inner, &s.refresh_token, &flight).await
+                } else {
+                    Ok(s)
+                }
+            }
+            _ => {
+                // Keep the single-flight lock until the token is recorded as
+                // spent, so a concurrent call with the same token waits and
+                // takes the `spent` arm instead of sending it again.
+                let session = refresh_request(&self.inner, refresh_token).await?;
+                self.store_session_spending(
+                    &session,
+                    AuthChangeEvent::TokenRefreshed,
+                    Some(refresh_token),
+                )
+                .await;
+                drop(flight);
+                Ok(session)
+            }
         }
-        let session = refresh_request(&self.inner, refresh_token).await?;
-        self.store_session(&session, AuthChangeEvent::TokenRefreshed)
-            .await;
-        Ok(session)
     }
 
     // ─── User Management ───────────────────────────────────────
@@ -1552,20 +1684,34 @@ impl AuthClient {
 
     /// Sign in with enterprise SAML SSO.
     ///
-    /// Mirrors `supabase.auth.signInWithSSO()`.
+    /// Mirrors `supabase.auth.signInWithSSO()`. In the PKCE flow a code
+    /// challenge is generated and its verifier stored for
+    /// [`exchange_code_for_session`](Self::exchange_code_for_session), unless
+    /// `params` already carries a caller-managed `code_challenge`.
     #[tracing::instrument(name = "auth.sign_in_with_sso", skip_all)]
     pub async fn sign_in_with_sso(
         &self,
         params: SsoSignInParams,
     ) -> Result<SsoSignInResponse, AuthError> {
         let url = self.fixed_url(&["sso"]);
-        let resp = self.inner.http.post(url).json(&params).send().await?;
-        let status = resp.status().as_u16();
-        if status >= 400 {
-            return Err(self.parse_error(status, resp).await);
+        let caller_challenge = params.code_challenge.is_some();
+        let mut body = serde_json::to_value(&params)?;
+        let pkce = if caller_challenge {
+            false
+        } else {
+            self.add_pkce_to_body(&mut body, false).await?
+        };
+        let result = async {
+            let resp = self.inner.http.post(url).json(&body).send().await?;
+            let status = resp.status().as_u16();
+            if status >= 400 {
+                return Err(self.parse_error(status, resp).await);
+            }
+            let body: SsoSignInResponse = resp.json().await?;
+            Ok(body)
         }
-        let body: SsoSignInResponse = resp.json().await?;
-        Ok(body)
+        .await;
+        self.finish_pkce_request(pkce, result).await
     }
 
     // ─── ID Token ──────────────────────────────────────────────
@@ -1619,12 +1765,18 @@ impl AuthClient {
             if status >= 400 {
                 return Err(self.parse_error(status, resp).await);
             }
-            // The response contains a JSON object with a `url` field
+            // The response contains a JSON object with a `url` field; a
+            // response without one has nothing to redirect to.
             let body: JsonValue = resp.json().await?;
             let redirect_url = body
                 .get("url")
                 .and_then(|v| v.as_str())
-                .unwrap_or_default()
+                .filter(|u| !u.is_empty())
+                .ok_or_else(|| {
+                    AuthError::Serialization(
+                        <serde_json::Error as serde::de::Error>::missing_field("url"),
+                    )
+                })?
                 .to_string();
             Ok(LinkIdentityResponse { url: redirect_url })
         }
@@ -2369,13 +2521,31 @@ impl AuthClient {
 
     /// Store session and emit an auth state change event.
     async fn store_session(&self, session: &Session, event: AuthChangeEvent) {
+        self.store_session_spending(session, event, None).await;
+    }
+
+    /// [`store_session`](Self::store_session), where `session` was obtained
+    /// by refreshing `spent` (a token the stored session did not hold): the
+    /// new chain starts with `spent` already rotated away from, so
+    /// [`refresh_session`](Self::refresh_session) never sends it again.
+    async fn store_session_spending(
+        &self,
+        session: &Session,
+        event: AuthChangeEvent,
+        spent: Option<&str>,
+    ) {
         let mut session = session.clone();
         fill_expires_at(&mut session);
         {
             let mut guard = self.inner.session.write().await;
+            // Clears the history (new chain), then the spent token is recorded
+            // under the same write lock.
             self.inner
                 .commit_session(&mut guard, Some(session.clone()))
                 .await;
+            if let Some(spent) = spent.filter(|spent| *spent != session.refresh_token) {
+                self.inner.remember_spent_refresh_token(spent);
+            }
         }
         let _ = self.inner.event_tx.send(AuthStateChange {
             event,
@@ -2641,7 +2811,9 @@ async fn recover_session(inner: &Arc<AuthClientInner>) -> Result<(), AuthError> 
         if guard.is_some() {
             return Ok(());
         }
-        // Came from storage, so no need to write it back.
+        // Came from storage, so no need to write it back. A new chain: no
+        // refresh token has been spent on it yet.
+        inner.spent_refresh_tokens().clear();
         inner.sync_token_sink(Some(&session));
         *guard = Some(session.clone());
     }
@@ -2670,8 +2842,17 @@ async fn recover_session(inner: &Arc<AuthClientInner>) -> Result<(), AuthError> 
 /// On an invalid-refresh-token error the session is cleared, again only if it
 /// is still the one that was used.
 async fn refresh_stored_session(inner: &AuthClientInner, used: &str) -> Result<Session, AuthError> {
-    let _flight = inner.refresh_lock.lock().await;
+    let flight = inner.refresh_lock.lock().await;
+    refresh_stored_session_locked(inner, used, &flight).await
+}
 
+/// [`refresh_stored_session`] for a caller that already holds the
+/// single-flight lock (`_flight`).
+async fn refresh_stored_session_locked(
+    inner: &AuthClientInner,
+    used: &str,
+    _flight: &tokio::sync::MutexGuard<'_, ()>,
+) -> Result<Session, AuthError> {
     match inner.session.read().await.as_ref() {
         None => return Err(AuthError::NoSession),
         Some(s) if s.refresh_token != used => return Ok(s.clone()),
@@ -2684,7 +2865,7 @@ async fn refresh_stored_session(inner: &AuthClientInner, used: &str) -> Result<S
             match guard.as_ref() {
                 Some(s) if s.refresh_token == used => {
                     inner
-                        .commit_session(&mut guard, Some(new_session.clone()))
+                        .commit_refreshed_session(&mut guard, new_session.clone(), used)
                         .await;
                     drop(guard);
                     let _ = inner.event_tx.send(AuthStateChange {
@@ -7107,5 +7288,454 @@ mod tests {
             ("AT2", "RT2")
         );
         s.verify().await;
+    }
+
+    // ─── Spent refresh tokens ────────────────────────────────
+
+    /// Mount `POST /token?grant_type=refresh_token` for `refresh_token`
+    /// only, answering with `session` after `delay`.
+    async fn mount_refresh(
+        s: &MockServer,
+        refresh_token: &str,
+        session: serde_json::Value,
+        delay: Duration,
+    ) {
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/token"))
+            .and(query_param("grant_type", "refresh_token"))
+            .and(wiremock::matchers::body_partial_json(
+                json!({ "refresh_token": refresh_token }),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(session)
+                    .set_delay(delay),
+            )
+            .mount(s)
+            .await;
+    }
+
+    /// Mount a password sign-in answering with `session`.
+    async fn mount_password_sign_in(s: &MockServer, session: serde_json::Value) {
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/token"))
+            .and(query_param("grant_type", "password"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(session))
+            .mount(s)
+            .await;
+    }
+
+    /// The refresh tokens sent to `/token?grant_type=refresh_token`, in order.
+    async fn refresh_tokens_sent(s: &MockServer) -> Vec<String> {
+        received_for(s, "POST", "/auth/v1/token")
+            .await
+            .into_iter()
+            .filter(|r| {
+                query_map(&r.url).get("grant_type").map(String::as_str) == Some("refresh_token")
+            })
+            .map(|r| {
+                let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+                body["refresh_token"].as_str().unwrap().to_string()
+            })
+            .collect()
+    }
+
+    /// `sub` has no event queued.
+    async fn no_pending_event(sub: &mut AuthSubscription) {
+        let pending = tokio::time::timeout(Duration::from_millis(50), sub.next()).await;
+        assert!(pending.is_err(), "unexpected event: {:?}", pending.unwrap());
+    }
+
+    #[tokio::test]
+    async fn refresh_session_with_a_spent_token_returns_the_current_session() {
+        let s = MockServer::start().await;
+        mount_password_sign_in(&s, poc_session_json("AT1", "RT1", Some(9999999999))).await;
+        mount_refresh(
+            &s,
+            "RT1",
+            poc_session_json("AT2", "RT2", Some(9999999999)),
+            Duration::ZERO,
+        )
+        .await;
+        let a = AuthClient::new(&s.uri(), "anon").unwrap();
+        let mut sub = a.on_auth_state_change();
+        assert_eq!(
+            sub.next().await.unwrap().event,
+            AuthChangeEvent::InitialSession
+        );
+        let signed_in = a
+            .sign_in_with_password_email("a@b.c", "pw123456")
+            .await
+            .unwrap();
+        assert_eq!(signed_in.refresh_token, "RT1");
+        assert_eq!(sub.next().await.unwrap().event, AuthChangeEvent::SignedIn);
+        // The auto-refresh task (or anyone) rotates RT1 away.
+        assert_eq!(
+            a.refresh_current_session().await.unwrap().refresh_token,
+            "RT2"
+        );
+        assert_eq!(
+            sub.next().await.unwrap().event,
+            AuthChangeEvent::TokenRefreshed
+        );
+
+        // A caller still holding RT1: GoTrue never sees it again.
+        let session = a.refresh_session("RT1").await.unwrap();
+        assert_eq!(session.access_token, "AT2");
+        assert_eq!(session.refresh_token, "RT2");
+        assert_eq!(a.refresh_session("RT1").await.unwrap().refresh_token, "RT2");
+        assert_eq!(refresh_tokens_sent(&s).await, vec!["RT1".to_string()]);
+        assert_eq!(a.stored_session().await.unwrap().refresh_token, "RT2");
+        no_pending_event(&mut sub).await;
+
+        // `set_session` with an expired access token refreshes through the
+        // same rule.
+        let expired = unsigned_jwt(json!({"sub": "u1", "exp": now_secs() - 10}));
+        assert_eq!(
+            a.set_session(&expired, "RT1").await.unwrap().refresh_token,
+            "RT2"
+        );
+        assert_eq!(refresh_tokens_sent(&s).await, vec!["RT1".to_string()]);
+        no_pending_event(&mut sub).await;
+    }
+
+    #[tokio::test]
+    async fn refresh_session_with_a_spent_token_waits_for_the_refresh_in_flight() {
+        let s = MockServer::start().await;
+        mount_refresh(
+            &s,
+            "RT1",
+            poc_session_json("AT2", "RT2", Some(9999999999)),
+            Duration::from_millis(200),
+        )
+        .await;
+        mount_refresh(
+            &s,
+            "RT2",
+            poc_session_json("AT3", "RT3", Some(9999999999)),
+            Duration::from_millis(200),
+        )
+        .await;
+        let a = AuthClient::new(&s.uri(), "anon").unwrap();
+        a.set_session_unchecked(poc_session("AT1", "RT1", Some(9999999999)))
+            .await;
+
+        // RT1 is being spent right now: wait for that refresh, do not send
+        // RT1 again.
+        let a2 = a.clone();
+        let refresh = tokio::spawn(async move { a2.refresh_current_session().await });
+        let server = &s;
+        wait_for("the refresh to be in flight", || async move {
+            request_count(server).await > 0
+        })
+        .await;
+        assert_eq!(a.refresh_session("RT1").await.unwrap().refresh_token, "RT2");
+        assert_eq!(refresh.await.unwrap().unwrap().refresh_token, "RT2");
+        assert_eq!(refresh_tokens_sent(&s).await, vec!["RT1".to_string()]);
+
+        // RT1 is long spent and RT2 is being spent: the result of the
+        // in-flight refresh (RT3) comes back, still without a request for RT1.
+        let a2 = a.clone();
+        let refresh = tokio::spawn(async move { a2.refresh_current_session().await });
+        wait_for("the second refresh to be in flight", || async move {
+            request_count(server).await > 1
+        })
+        .await;
+        assert_eq!(a.refresh_session("RT1").await.unwrap().refresh_token, "RT3");
+        assert_eq!(refresh.await.unwrap().unwrap().refresh_token, "RT3");
+        assert_eq!(
+            refresh_tokens_sent(&s).await,
+            vec!["RT1".to_string(), "RT2".to_string()]
+        );
+        assert_eq!(a.stored_session().await.unwrap().access_token, "AT3");
+    }
+
+    #[tokio::test]
+    async fn refresh_session_with_a_spent_token_refreshes_an_expired_stored_session() {
+        let s = MockServer::start().await;
+        // RT1's successor is already expired when it arrives.
+        mount_refresh(
+            &s,
+            "RT1",
+            poc_session_json("AT2", "RT2", Some(0)),
+            Duration::ZERO,
+        )
+        .await;
+        mount_refresh(
+            &s,
+            "RT2",
+            poc_session_json("AT3", "RT3", Some(9999999999)),
+            Duration::ZERO,
+        )
+        .await;
+        let a = AuthClient::new(&s.uri(), "anon").unwrap();
+        a.set_session_unchecked(poc_session("AT1", "RT1", Some(9999999999)))
+            .await;
+        let mut sub = a.on_auth_state_change();
+        assert_eq!(
+            sub.next().await.unwrap().event,
+            AuthChangeEvent::InitialSession
+        );
+        assert_eq!(
+            a.refresh_current_session().await.unwrap().refresh_token,
+            "RT2"
+        );
+        assert_eq!(
+            sub.next().await.unwrap().event,
+            AuthChangeEvent::TokenRefreshed
+        );
+
+        // The stored session has expired: it is refreshed with its own token.
+        let session = a.refresh_session("RT1").await.unwrap();
+        assert_eq!(session.access_token, "AT3");
+        assert_eq!(session.refresh_token, "RT3");
+        assert_eq!(
+            refresh_tokens_sent(&s).await,
+            vec!["RT1".to_string(), "RT2".to_string()]
+        );
+        let refreshed = sub.next().await.unwrap();
+        assert_eq!(refreshed.event, AuthChangeEvent::TokenRefreshed);
+        assert_eq!(refreshed.session.unwrap().refresh_token, "RT3");
+        no_pending_event(&mut sub).await;
+        // Both RT1 and RT2 are spent now.
+        assert_eq!(a.refresh_session("RT2").await.unwrap().refresh_token, "RT3");
+        assert_eq!(a.refresh_session("RT1").await.unwrap().refresh_token, "RT3");
+        assert_eq!(refresh_tokens_sent(&s).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn sign_out_then_sign_in_forgets_spent_refresh_tokens() {
+        let s = MockServer::start().await;
+        mount_refresh(
+            &s,
+            "RT1",
+            poc_session_json("AT2", "RT2", Some(9999999999)),
+            Duration::ZERO,
+        )
+        .await;
+        mount_password_sign_in(&s, poc_session_json("AT10", "RT10", Some(9999999999))).await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/logout"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&s)
+            .await;
+        let a = AuthClient::new(&s.uri(), "anon").unwrap();
+        a.set_session_unchecked(poc_session("AT1", "RT1", Some(9999999999)))
+            .await;
+        assert_eq!(
+            a.refresh_current_session().await.unwrap().refresh_token,
+            "RT2"
+        );
+        a.sign_out_current().await.unwrap();
+        assert!(a.inner.spent_refresh_tokens().is_empty());
+        assert_eq!(
+            a.sign_in_with_password_email("a@b.c", "pw123456")
+                .await
+                .unwrap()
+                .refresh_token,
+            "RT10"
+        );
+
+        // RT1 belongs to a session this client no longer knows: it is sent.
+        assert_eq!(a.refresh_session("RT1").await.unwrap().refresh_token, "RT2");
+        assert_eq!(
+            refresh_tokens_sent(&s).await,
+            vec!["RT1".to_string(), "RT1".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_session_with_an_unknown_token_is_sent_and_starts_a_new_chain() {
+        let s = MockServer::start().await;
+        mount_refresh(
+            &s,
+            "RT1",
+            poc_session_json("AT2", "RT2", Some(9999999999)),
+            Duration::ZERO,
+        )
+        .await;
+        mount_refresh(
+            &s,
+            "RT-OTHER",
+            poc_session_json("AT9", "RT9", Some(9999999999)),
+            Duration::ZERO,
+        )
+        .await;
+        let a = AuthClient::new(&s.uri(), "anon").unwrap();
+        a.set_session_unchecked(poc_session("AT1", "RT1", Some(9999999999)))
+            .await;
+        assert_eq!(
+            a.refresh_current_session().await.unwrap().refresh_token,
+            "RT2"
+        );
+        assert!(a.inner.is_spent_refresh_token("RT1"));
+
+        // Unknown token: sent as before, and its session replaces the stored one.
+        let session = a.refresh_session("RT-OTHER").await.unwrap();
+        assert_eq!(session.refresh_token, "RT9");
+        assert_eq!(a.stored_session().await.unwrap().access_token, "AT9");
+        assert_eq!(
+            refresh_tokens_sent(&s).await,
+            vec!["RT1".to_string(), "RT-OTHER".to_string()]
+        );
+        // That started a new chain: RT1 is unknown again, RT-OTHER is spent.
+        assert!(!a.inner.is_spent_refresh_token("RT1"));
+        assert!(a.inner.is_spent_refresh_token("RT-OTHER"));
+        assert_eq!(a.refresh_session("RT1").await.unwrap().refresh_token, "RT2");
+        assert_eq!(refresh_tokens_sent(&s).await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn refresh_session_with_an_unknown_token_twice_makes_one_request() {
+        let s = MockServer::start().await;
+        mount_refresh(
+            &s,
+            "RT-X",
+            poc_session_json("AT2", "RT2", Some(9999999999)),
+            Duration::ZERO,
+        )
+        .await;
+        let a = AuthClient::new(&s.uri(), "anon").unwrap();
+        let mut sub = a.on_auth_state_change();
+        assert_eq!(
+            sub.next().await.unwrap().event,
+            AuthChangeEvent::InitialSession
+        );
+        // Nothing stored: RT-X is sent and its session stored.
+        assert_eq!(
+            a.refresh_session("RT-X").await.unwrap().refresh_token,
+            "RT2"
+        );
+        assert_eq!(
+            sub.next().await.unwrap().event,
+            AuthChangeEvent::TokenRefreshed
+        );
+        // Two code paths holding the same token: the second gets the session
+        // the first obtained, GoTrue sees RT-X once.
+        let again = a.refresh_session("RT-X").await.unwrap();
+        assert_eq!(
+            (again.access_token.as_str(), again.refresh_token.as_str()),
+            ("AT2", "RT2")
+        );
+        assert_eq!(refresh_tokens_sent(&s).await, vec!["RT-X".to_string()]);
+        no_pending_event(&mut sub).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_refresh_session_with_an_unknown_token_makes_one_request() {
+        let s = MockServer::start().await;
+        mount_refresh(
+            &s,
+            "RT-X",
+            poc_session_json("AT2", "RT2", Some(9999999999)),
+            Duration::from_millis(100),
+        )
+        .await;
+        let a = AuthClient::new(&s.uri(), "anon").unwrap();
+        let (first, second) = tokio::join!(a.refresh_session("RT-X"), a.refresh_session("RT-X"));
+        assert_eq!(first.unwrap().refresh_token, "RT2");
+        assert_eq!(second.unwrap().refresh_token, "RT2");
+        assert_eq!(refresh_tokens_sent(&s).await, vec!["RT-X".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn user_update_keeps_spent_refresh_tokens() {
+        let s = MockServer::start().await;
+        mount_refresh(
+            &s,
+            "RT1",
+            poc_session_json("AT2", "RT2", Some(9999999999)),
+            Duration::ZERO,
+        )
+        .await;
+        Mock::given(method("PUT"))
+            .and(path("/auth/v1/user"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"id": "u1", "email": "n@b.c"})),
+            )
+            .mount(&s)
+            .await;
+        let a = AuthClient::new(&s.uri(), "anon").unwrap();
+        a.set_session_unchecked(poc_session("AT1", "RT1", Some(9999999999)))
+            .await;
+        assert_eq!(
+            a.refresh_current_session().await.unwrap().refresh_token,
+            "RT2"
+        );
+        // Same refresh token, new user: the chain goes on.
+        a.update_user(
+            "AT2",
+            UpdateUserParams {
+                data: Some(json!({"name": "A"})),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            a.stored_session().await.unwrap().user.email.as_deref(),
+            Some("n@b.c")
+        );
+        assert_eq!(a.refresh_session("RT1").await.unwrap().refresh_token, "RT2");
+        assert_eq!(refresh_tokens_sent(&s).await, vec!["RT1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn spent_refresh_tokens_are_digests_and_not_in_debug_output() {
+        let s = MockServer::start().await;
+        let rt1 = "refresh-token-one-SECRET";
+        let rt2 = "refresh-token-two-SECRET";
+        mount_refresh(
+            &s,
+            rt1,
+            poc_session_json("AT2", rt2, Some(9999999999)),
+            Duration::ZERO,
+        )
+        .await;
+        let a = AuthClient::new(&s.uri(), "anon").unwrap();
+        a.set_session_unchecked(poc_session("AT1", rt1, Some(9999999999)))
+            .await;
+        assert_eq!(
+            a.refresh_current_session().await.unwrap().refresh_token,
+            rt2
+        );
+        assert!(a.inner.is_spent_refresh_token(rt1));
+        assert!(!a.inner.is_spent_refresh_token(rt2));
+
+        let digest_hex: String = refresh_token_digest(rt1)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let dbg = format!("{:?} {:?}", a, a.inner);
+        for secret in [rt1, rt2, digest_hex.as_str(), "SECRET"] {
+            assert!(!dbg.contains(secret), "{secret} in Debug:\n{dbg}");
+        }
+        // Only the digest is kept.
+        assert_eq!(
+            a.inner.spent_refresh_tokens().iter().collect::<Vec<_>>(),
+            vec![&refresh_token_digest(rt1)]
+        );
+    }
+
+    #[tokio::test]
+    async fn spent_refresh_token_history_is_bounded_and_deduplicated() {
+        let a = AuthClient::new("https://x.supabase.co", "anon").unwrap();
+        for i in 0..(SPENT_REFRESH_TOKEN_HISTORY + 4) {
+            a.inner.remember_spent_refresh_token(&format!("t{i}"));
+        }
+        a.inner.remember_spent_refresh_token("t19");
+        a.inner.remember_spent_refresh_token("t5");
+        assert_eq!(
+            a.inner.spent_refresh_tokens().len(),
+            SPENT_REFRESH_TOKEN_HISTORY
+        );
+        // The oldest four fell out; the rest are still known.
+        for i in 0..4 {
+            assert!(!a.inner.is_spent_refresh_token(&format!("t{i}")), "t{i}");
+        }
+        for i in 4..(SPENT_REFRESH_TOKEN_HISTORY + 4) {
+            assert!(a.inner.is_spent_refresh_token(&format!("t{i}")), "t{i}");
+        }
+        assert!(!a.inner.is_spent_refresh_token("t99"));
     }
 }

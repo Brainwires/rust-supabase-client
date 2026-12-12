@@ -10,16 +10,22 @@ use crate::types::{
 
 // ── Callback type aliases ─────────────────────────────────────────────────────
 
+/// Handler invoked for each matching `postgres_changes` event.
 pub type PostgresChangesCallback = Arc<dyn Fn(PostgresChangePayload) + Send + Sync + 'static>;
 
+/// Handler invoked with the payload of a received broadcast message.
 pub type BroadcastCallback = Arc<dyn Fn(Value) + Send + Sync + 'static>;
 
+/// Handler invoked with the full presence state after a `sync`.
 pub type PresenceSyncCallback = Arc<dyn Fn(&PresenceState) + Send + Sync + 'static>;
 
+/// Handler invoked with the presence key and new metas when a client joins.
 pub type PresenceJoinCallback = Arc<dyn Fn(String, Vec<PresenceMeta>) + Send + Sync + 'static>;
 
+/// Handler invoked with the presence key and departed metas when a client leaves.
 pub type PresenceLeaveCallback = Arc<dyn Fn(String, Vec<PresenceMeta>) + Send + Sync + 'static>;
 
+/// Handler invoked with the subscription status and, on failure, the error.
 pub type StatusCallback =
     Arc<dyn Fn(SubscriptionStatus, Option<RealtimeError>) + Send + Sync + 'static>;
 

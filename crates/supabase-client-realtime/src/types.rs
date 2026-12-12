@@ -10,11 +10,16 @@ use serde_json::Value;
 /// A Phoenix Channels protocol message (v1.0.0).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PhoenixMessage {
+    /// Event name (e.g. `phx_join`, `phx_reply`, `broadcast`, `heartbeat`).
     pub event: String,
+    /// Channel topic (e.g. `realtime:room-1`, or `phoenix` for heartbeats).
     pub topic: String,
+    /// Event payload.
     pub payload: Value,
+    /// Message reference used to match replies to requests.
     #[serde(rename = "ref")]
     pub msg_ref: Option<String>,
+    /// Reference of the join that opened the channel.
     pub join_ref: Option<String>,
 }
 
@@ -23,10 +28,15 @@ pub struct PhoenixMessage {
 /// The lifecycle state of a channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelState {
+    /// Not joined to the topic.
     Closed,
+    /// A `phx_join` is in flight.
     Joining,
+    /// Joined and receiving messages.
     Joined,
+    /// A `phx_leave` is in flight.
     Leaving,
+    /// The join failed or the channel errored; it may be retried.
     Errored,
 }
 
@@ -48,9 +58,13 @@ impl fmt::Display for ChannelState {
 /// Matches JS: SUBSCRIBED, TIMED_OUT, CLOSED, CHANNEL_ERROR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubscriptionStatus {
+    /// The channel joined successfully.
     Subscribed,
+    /// The join was not answered in time.
     TimedOut,
+    /// The channel was closed.
     Closed,
+    /// The channel errored.
     ChannelError,
 }
 
@@ -70,12 +84,16 @@ impl fmt::Display for SubscriptionStatus {
 /// Which Postgres change events to listen for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PostgresChangesEvent {
+    /// All events (`*`).
     #[serde(rename = "*")]
     All,
+    /// Row inserts.
     #[serde(rename = "INSERT")]
     Insert,
+    /// Row updates.
     #[serde(rename = "UPDATE")]
     Update,
+    /// Row deletes.
     #[serde(rename = "DELETE")]
     Delete,
 }
@@ -94,10 +112,14 @@ impl fmt::Display for PostgresChangesEvent {
 /// Filter for postgres_changes subscriptions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PostgresChangesFilter {
+    /// Event to listen for: `*`, `INSERT`, `UPDATE` or `DELETE`.
     pub event: String,
+    /// Postgres schema to watch.
     pub schema: String,
+    /// Table to watch; `None` watches the whole schema.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub table: Option<String>,
+    /// Optional row-level filter (e.g. `id=eq.1`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
 }
@@ -139,18 +161,26 @@ impl PostgresChangesFilter {
 /// Payload delivered for a postgres_changes event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PostgresChangePayload {
+    /// Schema of the changed table.
     pub schema: String,
+    /// Name of the changed table.
     pub table: String,
+    /// Change type: `INSERT`, `UPDATE` or `DELETE`.
     #[serde(rename = "type")]
     pub change_type: String,
+    /// Commit timestamp of the transaction, as sent by the server.
     #[serde(default)]
     pub commit_timestamp: Option<String>,
+    /// Column names and types of the table.
     #[serde(default)]
     pub columns: Vec<ColumnInfo>,
+    /// The new row (inserts and updates).
     #[serde(default)]
     pub record: Option<Value>,
+    /// The previous row (updates and deletes; depends on replica identity).
     #[serde(default)]
     pub old_record: Option<Value>,
+    /// Errors reported by the server for this change, if any.
     #[serde(default)]
     pub errors: Option<Value>,
 }
@@ -158,7 +188,9 @@ pub struct PostgresChangePayload {
 /// Column metadata from a postgres_changes payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ColumnInfo {
+    /// Column name.
     pub name: String,
+    /// Postgres type name of the column.
     #[serde(rename = "type")]
     pub column_type: String,
 }
@@ -171,10 +203,13 @@ pub type PresenceState = HashMap<String, Vec<PresenceMeta>>;
 /// Metadata associated with a single presence entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PresenceMeta {
+    /// Phoenix-assigned reference for this presence entry.
     #[serde(default)]
     pub phx_ref: Option<String>,
+    /// Reference of the entry this one replaced, set on updates.
     #[serde(default)]
     pub phx_ref_prev: Option<String>,
+    /// User-tracked presence data.
     #[serde(flatten)]
     pub data: Value,
 }
@@ -182,13 +217,16 @@ pub struct PresenceMeta {
 /// A presence diff message from the server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PresenceDiff {
+    /// Entries that joined, by presence key.
     pub joins: HashMap<String, PresenceEntry>,
+    /// Entries that left, by presence key.
     pub leaves: HashMap<String, PresenceEntry>,
 }
 
 /// A single presence entry containing its metas.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PresenceEntry {
+    /// The metas for this presence key.
     pub metas: Vec<PresenceMeta>,
 }
 
@@ -197,7 +235,9 @@ pub struct PresenceEntry {
 /// The payload sent with `phx_join` to configure channel features.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JoinPayload {
+    /// Channel feature configuration.
     pub config: JoinConfig,
+    /// Access token (JWT) used to authorize the join.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
 }
@@ -205,8 +245,11 @@ pub struct JoinPayload {
 /// Channel configuration sent during join.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JoinConfig {
+    /// Broadcast settings.
     pub broadcast: BroadcastConfig,
+    /// Presence settings.
     pub presence: PresenceConfig,
+    /// Postgres changes subscriptions.
     pub postgres_changes: Vec<PostgresChangesFilter>,
     /// Private channel: Realtime authorizes the join with RLS policies on
     /// `realtime.messages` instead of allowing every client.
@@ -217,7 +260,9 @@ pub struct JoinConfig {
 /// Broadcast feature configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BroadcastConfig {
+    /// Ask the server to acknowledge each broadcast.
     pub ack: bool,
+    /// Receive broadcasts this client sent itself.
     #[serde(rename = "self")]
     pub self_send: bool,
 }
@@ -225,6 +270,7 @@ pub struct BroadcastConfig {
 /// Presence feature configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PresenceConfig {
+    /// Presence key identifying this client.
     pub key: String,
     /// Whether the server should track presence for this channel. Set when a
     /// presence callback is registered or `ChannelBuilder::presence_enabled`
@@ -263,6 +309,7 @@ pub struct RealtimeConfig {
 }
 
 impl RealtimeConfig {
+    /// Create a configuration for the given project URL and API key, with defaults for all other options.
     pub fn new(url: impl Into<String>, api_key: impl Into<String>) -> Self {
         Self {
             url: url.into(),
@@ -332,7 +379,10 @@ impl fmt::Debug for RedactedHeaders<'_> {
 ///
 /// The same backoff schedule is used for reconnecting the WebSocket and for
 /// rejoining a single channel after a `phx_error` or a join timeout
-/// (realtime-js `reconnectAfterMs`).
+/// (realtime-js `reconnectAfterMs`). Channel rejoins retry indefinitely with
+/// this backoff until the channel is joined or unsubscribed (realtime-js
+/// `rejoinTimer`); [`max_attempts`](Self::max_attempts) only bounds socket
+/// reconnects.
 #[derive(Debug, Clone)]
 pub struct ReconnectConfig {
     /// Backoff intervals to try in order.

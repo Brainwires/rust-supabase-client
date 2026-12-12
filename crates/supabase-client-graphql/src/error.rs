@@ -3,11 +3,15 @@ use serde::Deserialize;
 /// A single error entry from the GraphQL `errors` array.
 #[derive(Debug, Clone, Deserialize)]
 pub struct GraphqlApiError {
+    /// Human-readable error message.
     pub message: String,
+    /// Locations in the query document the error relates to.
     #[serde(default)]
     pub locations: Vec<GraphqlErrorLocation>,
+    /// Path to the response field that errored.
     #[serde(default)]
     pub path: Vec<serde_json::Value>,
+    /// Server-defined extension data, such as an error code.
     #[serde(default)]
     pub extensions: Option<serde_json::Value>,
 }
@@ -15,7 +19,9 @@ pub struct GraphqlApiError {
 /// Source location of a GraphQL error.
 #[derive(Debug, Clone, Deserialize)]
 pub struct GraphqlErrorLocation {
+    /// 1-based line number.
     pub line: u64,
+    /// 1-based column number.
     pub column: u64,
 }
 
@@ -39,7 +45,12 @@ pub enum GraphqlError {
 
     /// Non-2xx HTTP status from the GraphQL endpoint.
     #[error("GraphQL HTTP error ({status}): {message}")]
-    HttpError { status: u16, message: String },
+    HttpError {
+        /// HTTP status code.
+        status: u16,
+        /// Response body or status description.
+        message: String,
+    },
 
     /// Invalid builder input, such as a collection, field or object key that
     /// is not a valid GraphQL name. Nothing was sent.

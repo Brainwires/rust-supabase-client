@@ -55,11 +55,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Auth: `update_user` with a new `email` in the PKCE flow sends
   `code_challenge` and stores the verifier, so the confirmation link can be
   completed with `exchange_code_for_session`; a failed request discards it.
+- Auth: admin `list_users` fills `next_page`, `last_page` and `total` from
+  GoTrue's `Link` and `X-Total-Count` response headers (malformed values are
+  ignored; body fields remain the fallback), instead of always `None`.
+- Auth: `sign_in_with_sso` in the PKCE flow sends `code_challenge` /
+  `code_challenge_method` and stores the verifier, so the SSO callback can
+  be completed with `exchange_code_for_session`; a failed request discards
+  it. A caller-supplied `code_challenge` is sent unchanged.
+- Auth: `link_identity` returns `AuthError::Serialization` when the
+  response has no `url`, instead of `Ok` with an empty URL.
 - Auth: `get_claims` calls arriving while the JWKS is being fetched now
   wait for that fetch and verify locally, instead of falling back to
   `GET /user`.
+- Auth: `refresh_session` with a refresh token this client already rotated
+  now returns the current session instead of re-sending the spent token,
+  which GoTrue's reuse detection could treat as token theft and revoke the
+  session.
 - GraphQL: responses with `"errors": null` are treated as having no
   errors instead of failing to decode.
+- Realtime: `remove_channel` / `remove_all_channels` on an `Errored`
+  channel (after `phx_error` or a timed-out join) skipped `unsubscribe`, so
+  no `phx_leave` was sent and the status callback never got `Closed`. They
+  now have `unsubscribe` semantics in every state, like realtime-js
+  `removeChannel`; `remove_all_channels` removes every channel even if one
+  leave fails to send and returns the first error.
+- Realtime: HTTP broadcasts (`RealtimeClient::broadcast`,
+  `RealtimeChannel::http_send` and the `send_broadcast` fallback of a
+  channel that is not joined) are bounded by `RealtimeConfig::send_timeout`
+  as documented (the SDK sets it from `SupabaseClient::timeout()`), instead
+  of the subscribe / channel timeout.
+- Realtime: an access token changed with `set_auth` (or a session refresh)
+  while a `phx_join` was waiting for its reply never reached that channel:
+  the channel ended `Joined` with the old token and the new one was already
+  recorded as synced. The current token is now pushed as an `access_token`
+  frame as soon as such a join completes.
+- Storage: resumable (TUS) uploads failed against storage-api with 400
+  because every request carried a default `Content-Type: application/json`;
+  the header is now sent only with JSON bodies.
 
 ### Changed
 
@@ -76,6 +108,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failures) are retried but timeouts (including the connect timeout) are
   not, and each retry carries `X-Retry-Count`. Kept on purpose: equal
   jitter and a `Retry-After` capped at `max_delay`.
+- Realtime: a timed-out first subscribe now keeps the channel and retries
+  with backoff, reporting `TimedOut` through the status callback
+  (realtime-js parity); `subscribe()` returns the channel instead of
+  `SubscribeTimeout`.
 
 ### Tests and CI
 
@@ -95,8 +131,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI runs the new `offline` and `derive_ui` suites, enforces a 90%
   line-coverage floor, and runs cargo-mutants nightly on query, auth and
   the realtime protocol.
+- New offline `hardening` suites for auth (wiremock, exact request shapes
+  for every public flow) and realtime (mock Phoenix server: routing,
+  presence, auth pushes, lifecycle, malformed frames, HTTP broadcast); the
+  nightly mutation run uses them.
+- New live tests for the 0.4.1 features (bucket lifecycle, TUS
+  `contentEncoding`, HTTP broadcast, functions region, auth options, global
+  `Authorization` precedence in PostgREST).
 - The live test stack starts on Supabase CLI 3.x again (`[inbucket]` is now
   `[local_smtp]`).
+
+### Documentation
+
+- Every public item in every crate is documented; `#![warn(missing_docs)]`
+  is on in all library crates.
 
 ## [0.4.0] - 2026-12-11
 

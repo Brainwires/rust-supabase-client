@@ -95,7 +95,14 @@ impl<'a> AdminClient<'a> {
             return Err(parse_admin_error(status, resp).await);
         }
 
-        let list: AdminUserListResponse = resp.json().await?;
+        // GoTrue reports pagination in the `X-Total-Count` and `Link`
+        // headers (supabase-js `listUsers` reads them); body fields, if a
+        // server sends them, remain the fallback.
+        let pagination = parse_pagination_headers(resp.headers());
+        let mut list: AdminUserListResponse = resp.json().await?;
+        list.next_page = pagination.next_page.or(list.next_page);
+        list.last_page = pagination.last_page.or(list.last_page);
+        list.total = pagination.total.or(list.total);
         Ok(list)
     }
 
@@ -477,6 +484,62 @@ fn warn_if_not_privileged(key: &str) {
              admin requests need the service_role / sb_secret_ key"
         );
     }
+}
+
+/// Pagination read from a `GET /admin/users` response's headers.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Pagination {
+    next_page: Option<u32>,
+    last_page: Option<u32>,
+    total: Option<u64>,
+}
+
+/// Parse `X-Total-Count` and `Link` (`<url?page=N&...>; rel="next", ...`).
+/// Malformed values and unknown `rel`s are ignored.
+fn parse_pagination_headers(headers: &reqwest::header::HeaderMap) -> Pagination {
+    let mut out = Pagination {
+        total: headers
+            .get("x-total-count")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse().ok()),
+        ..Pagination::default()
+    };
+    let Some(link) = headers.get("link").and_then(|v| v.to_str().ok()) else {
+        return out;
+    };
+    for entry in link.split(',') {
+        let mut parts = entry.split(';');
+        let Some(target) = parts
+            .next()
+            .map(str::trim)
+            .and_then(|t| t.strip_prefix('<'))
+            .and_then(|t| t.strip_suffix('>'))
+        else {
+            continue;
+        };
+        let rel = parts.find_map(|p| {
+            let (k, v) = p.split_once('=')?;
+            (k.trim().eq_ignore_ascii_case("rel")).then(|| v.trim().trim_matches('"'))
+        });
+        let Some(page) = link_page(target) else {
+            continue;
+        };
+        match rel {
+            Some("next") => out.next_page = Some(page),
+            Some("last") => out.last_page = Some(page),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The `page` query parameter of a `Link` target (absolute or relative).
+fn link_page(target: &str) -> Option<u32> {
+    let query = target.split_once('?')?.1;
+    let query = query.split('#').next().unwrap_or(query);
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(k, _)| k == "page")
+        .and_then(|(_, v)| v.trim().parse().ok())
 }
 
 #[cfg(test)]
