@@ -1597,6 +1597,7 @@ mod integration {
         assert!(result.is_err(), "Expected error for invalid refresh token");
     }
 
+    #[allow(deprecated)] // oauth_revoke_token is deprecated (no such endpoint)
     #[tokio::test]
     async fn oauth_revoke_token_invalid() {
         let auth = auth_client();
@@ -2133,5 +2134,339 @@ mod options_0_4_1 {
             mail.contains("email-changed"),
             "email-change mail does not carry the redirect: {mail}"
         );
+    }
+}
+
+// ─── Managed OAuth grant (OAuth 2.1 server, `[auth.oauth_server]`) ──────────
+
+mod managed_oauth_grant {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use supabase_client_auth::{
+        ManagedOAuthGrant, OAuthClientAuth, OAuthGrantEvent, OAuthTokenExchangeParams, OAuthTokens,
+    };
+
+    const REDIRECT_URI: &str = "https://managed-grant.example/cb";
+
+    /// A confidential OAuth client registered through the crate's admin API
+    /// with `method` (`None`: GoTrue's default). Returns
+    /// `(client_id, client_secret, registered method)`.
+    async fn create_client(method: Option<OAuthClientAuth>) -> (String, String, OAuthClientAuth) {
+        let admin = admin_auth_client();
+        let mut params =
+            CreateOAuthClientParams::new("Managed grant test", vec![REDIRECT_URI.to_string()]);
+        if let Some(method) = method {
+            params = params.token_endpoint_auth_method(method);
+        }
+        let client = admin
+            .admin()
+            .oauth_create_client(params)
+            .await
+            .expect("create OAuth client");
+        let registered = client.client_auth().expect("a known auth method");
+        (
+            client.client_id.clone(),
+            client.client_secret.clone().expect("a confidential client"),
+            registered,
+        )
+    }
+
+    /// Run the authorization-code flow as `user_token`'s user: `/authorize`
+    /// (which redirects to the consent page with an `authorization_id`),
+    /// read the details, approve, and return the code from the redirect.
+    async fn authorize(
+        auth: &AuthClient,
+        user_token: &str,
+        client_id: &str,
+        challenge: &str,
+    ) -> String {
+        let authorize_url = auth.build_oauth_authorize_url(
+            &OAuthAuthorizeUrlParams::new(client_id, REDIRECT_URI)
+                .code_challenge(challenge, "S256"),
+        );
+        let resp = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+            .get(authorize_url)
+            .send()
+            .await
+            .expect("GET /oauth/authorize");
+        let location = resp
+            .headers()
+            .get("location")
+            .unwrap_or_else(|| panic!("no redirect from /oauth/authorize: {}", resp.status()))
+            .to_str()
+            .unwrap()
+            .to_string();
+        let authorization_id = url::Url::parse(&location)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "authorization_id")
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_else(|| panic!("no authorization_id in {location}"));
+        // Reading the details binds the authorization to the user.
+        auth.oauth_get_authorization_details(user_token, &authorization_id)
+            .await
+            .expect("authorization details");
+        let redirect = auth
+            .oauth_approve_authorization(user_token, &authorization_id)
+            .await
+            .expect("approve authorization");
+        url::Url::parse(&redirect.redirect_url)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_else(|| panic!("no code in {}", redirect.redirect_url))
+    }
+
+    /// `POST /oauth/token` with `refresh_token`, bypassing every client-side
+    /// guard. Returns the status and the error code header.
+    async fn raw_refresh(
+        client_id: &str,
+        secret: &str,
+        refresh_token: &str,
+    ) -> (u16, Option<String>) {
+        // `client_secret_basic` (the client's registered method). GoTrue's
+        // ids and secrets need no form-urlencoding.
+        let resp = reqwest::Client::new()
+            .post(format!("{}/auth/v1/oauth/token", supabase_url()))
+            .basic_auth(client_id, Some(secret))
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token),
+            ])
+            .send()
+            .await
+            .unwrap();
+        let code = resp
+            .headers()
+            .get("x-sb-error-code")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        (resp.status().as_u16(), code)
+    }
+
+    /// The whole lifecycle against the live OAuth server: code exchange into
+    /// a grant, a persisted rotation, the stateless guard refusing the
+    /// rotated token locally, the server rejecting a raw replay, and a
+    /// revoked grant observed as `Revoked`.
+    #[tokio::test]
+    async fn managed_grant_rotates_guards_and_observes_revocation() {
+        let auth = auth_client();
+        let admin = admin_auth_client();
+        let email = test_email("managed-grant");
+        let password = "test-password-123!";
+        let user = create_test_user(&admin.admin(), &email, password).await;
+        let session = auth
+            .sign_in_with_password_email(&email, password)
+            .await
+            .expect("sign in");
+        // GoTrue's default method, which the grant also defaults to.
+        let (client_id, secret, registered) = create_client(None).await;
+        assert_eq!(registered, OAuthClientAuth::Basic);
+
+        let pkce = AuthClient::generate_pkce_pair();
+        let code = authorize(
+            &auth,
+            &session.access_token,
+            &client_id,
+            pkce.challenge.as_str(),
+        )
+        .await;
+
+        let saved: Arc<Mutex<Vec<OAuthTokens>>> = Arc::default();
+        let grant = ManagedOAuthGrant::from_code_exchange(
+            &auth,
+            OAuthTokenExchangeParams::new(&code, REDIRECT_URI, &client_id)
+                .client_secret(&secret)
+                .pkce_verifier(&pkce.verifier),
+        )
+        .await
+        .expect("code exchange")
+        .persist({
+            let saved = saved.clone();
+            move |tokens: OAuthTokens| {
+                saved.lock().unwrap().push(tokens);
+                async { Ok::<(), std::convert::Infallible>(()) }
+            }
+        })
+        .build()
+        .unwrap();
+        let mut changes = grant.on_change();
+        let first = grant.tokens().await.expect("tokens");
+        let rt0 = first.refresh_token.clone();
+        assert_eq!(grant.access_token().await.unwrap(), first.access_token);
+
+        // 1. A forced refresh rotates the refresh token, persisted first.
+        grant.invalidate();
+        let at1 = grant.access_token().await.expect("refresh");
+        let second = grant.tokens().await.unwrap();
+        assert_eq!(second.access_token, at1);
+        assert_ne!(second.refresh_token, rt0, "GoTrue rotates on refresh");
+        assert_eq!(
+            saved
+                .lock()
+                .unwrap()
+                .last()
+                .map(|t| t.refresh_token.clone()),
+            Some(second.refresh_token.clone())
+        );
+        match tokio::time::timeout(Duration::from_secs(5), changes.next()).await {
+            Ok(Some(OAuthGrantEvent::TokenRefreshed(t))) => {
+                assert_eq!(t.refresh_token, second.refresh_token)
+            }
+            other => panic!("expected TokenRefreshed, got {other:?}"),
+        }
+
+        // Rotate once more: GoTrue tolerates the parent of the current
+        // token (a client whose response was lost retries with it), so the
+        // replay below uses a token two steps behind.
+        grant.invalidate();
+        grant.access_token().await.expect("second refresh");
+        let third = grant.tokens().await.unwrap();
+        assert_ne!(third.refresh_token, second.refresh_token);
+        let _ = tokio::time::timeout(Duration::from_secs(5), changes.next()).await;
+
+        // 2. The stateless fn on the same client refuses the rotated tokens
+        //    locally (the grant was built from `auth`, so its guard knows).
+        for spent in [&rt0, &second.refresh_token] {
+            let err = auth
+                .oauth_token_refresh(&client_id, spent, Some(&secret))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, AuthError::RefreshTokenAlreadyUsed), "{err:?}");
+        }
+
+        // 3. Bypassing the guard: a token two steps behind, outside the
+        //    reuse interval (`refresh_token_reuse_interval = 10` in
+        //    supabase/config.toml), is rejected by GoTrue.
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        let (status, code) = raw_refresh(&client_id, &secret, &rt0).await;
+        assert_eq!(status, 400);
+        assert_eq!(code.as_deref(), Some("refresh_token_already_used"));
+
+        // Whether the replay also ended the grant's session depends on the
+        // GoTrue version (the local one keeps the newer token valid); the
+        // grant copes with both.
+        grant.invalidate();
+        match grant.access_token().await {
+            Ok(_) => assert!(!grant.is_revoked()),
+            Err(AuthError::GrantRevoked { .. }) => assert!(grant.is_revoked()),
+            Err(other) => panic!("unexpected error after the replay: {other:?}"),
+        }
+        // Drain the refresh / revoke event of that call.
+        let _ = tokio::time::timeout(Duration::from_secs(5), changes.next()).await;
+
+        // 4. The user revokes the grant: the next refresh is rejected for
+        //    good and the grant observes it.
+        if !grant.is_revoked() {
+            auth.oauth_revoke_grant(&session.access_token, &client_id)
+                .await
+                .expect("revoke grant");
+            grant.invalidate();
+            let err = grant.access_token().await.unwrap_err();
+            assert!(matches!(err, AuthError::GrantRevoked { .. }), "{err:?}");
+            match tokio::time::timeout(Duration::from_secs(5), changes.next()).await {
+                Ok(Some(OAuthGrantEvent::Revoked { reason })) => assert!(
+                    matches!(&*reason, AuthError::GrantRevoked { .. }),
+                    "{reason:?}"
+                ),
+                other => panic!("expected Revoked, got {other:?}"),
+            }
+        }
+        assert!(grant.is_revoked());
+        assert!(grant.tokens().await.is_none());
+        assert!(matches!(
+            grant.access_token().await,
+            Err(AuthError::GrantRevoked { .. })
+        ));
+
+        let _ = admin.admin().oauth_delete_client(&client_id).await;
+        cleanup_user(&admin.admin(), &user.id).await;
+    }
+
+    /// A `client_secret_post` client: the grant and the stateless functions
+    /// with `Post`; and the same client used with the wrong method fails
+    /// client authentication, which keeps the grant (not revoked).
+    #[tokio::test]
+    async fn post_client_and_client_auth_failures() {
+        let auth = auth_client();
+        let admin = admin_auth_client();
+        let email = test_email("managed-grant-post");
+        let password = "test-password-123!";
+        let user = create_test_user(&admin.admin(), &email, password).await;
+        let session = auth
+            .sign_in_with_password_email(&email, password)
+            .await
+            .expect("sign in");
+        let (client_id, secret, registered) = create_client(Some(OAuthClientAuth::Post)).await;
+        assert_eq!(registered, OAuthClientAuth::Post);
+
+        let pkce = AuthClient::generate_pkce_pair();
+        let code = authorize(
+            &auth,
+            &session.access_token,
+            &client_id,
+            pkce.challenge.as_str(),
+        )
+        .await;
+        let grant = ManagedOAuthGrant::from_code_exchange(
+            &auth,
+            OAuthTokenExchangeParams::new(&code, REDIRECT_URI, &client_id)
+                .client_secret(&secret)
+                .pkce_verifier(&pkce.verifier)
+                .client_auth(OAuthClientAuth::Post),
+        )
+        .await
+        .expect("code exchange with client_secret_post")
+        .build()
+        .unwrap();
+        let rt0 = grant.tokens().await.unwrap().refresh_token;
+        grant.invalidate();
+        grant
+            .access_token()
+            .await
+            .expect("refresh with client_secret_post");
+        let current = grant.tokens().await.unwrap();
+        assert_ne!(current.refresh_token, rt0);
+
+        // The same tokens through a grant using the wrong method: GoTrue
+        // rejects the client authentication; the grant keeps its tokens.
+        let wrong = ManagedOAuthGrant::builder(supabase_url(), &client_id)
+            .client_secret(&secret)
+            .client_auth(OAuthClientAuth::Basic)
+            .tokens(current.clone())
+            .build()
+            .unwrap();
+        wrong.invalidate();
+        let err = wrong.access_token().await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                AuthError::OAuthClientAuthFailed {
+                    status: Some(400),
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(!wrong.is_revoked());
+        assert_eq!(
+            wrong.tokens().await.unwrap().refresh_token,
+            current.refresh_token
+        );
+        // The rejected request did not spend the token: the right method
+        // still refreshes with it (stateless, legacy form body = post).
+        let refreshed = auth
+            .oauth_token_refresh(&client_id, &current.refresh_token, Some(&secret))
+            .await
+            .expect("stateless refresh with client_secret_post");
+        assert!(refreshed.refresh_token.is_some());
+
+        let _ = admin.admin().oauth_delete_client(&client_id).await;
+        cleanup_user(&admin.admin(), &user.id).await;
     }
 }

@@ -1,18 +1,18 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use base64::Engine;
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
 use serde_json::{json, Value as JsonValue};
 use sha2::{Digest, Sha256};
 use supabase_client_core::http::{read_error_body, sensitive_header, HttpClient};
-use supabase_client_core::{platform, AccessToken, SupabaseClient};
-use tokio::sync::{broadcast, Mutex, Notify, OnceCell, RwLock};
+use supabase_client_core::{AccessToken, SupabaseClient};
+use tokio::sync::broadcast;
 use url::Url;
 
 use crate::admin::AdminClient;
 use crate::error::{AuthError, AuthErrorCode, GoTrueErrorResponse};
 use crate::jwt::{self, VerifiedClaims};
+use crate::oauth_grant::{token_request, OAuthSpentGuard};
 use crate::params::{
     MfaChallengeParams, MfaEnrollParams, MfaVerifyParams, OAuthAuthorizeUrlParams,
     OAuthTokenExchangeParams, ResendParams, ResetPasswordOptions, SignInAnonymouslyParams,
@@ -20,6 +20,8 @@ use crate::params::{
     SsoSignInParams, UpdateUserOptions, UpdateUserParams, VerifyOtpOptions, VerifyOtpParams,
 };
 use crate::store::{MemoryStore, SessionStore};
+use crate::token_driver::{self, IoFuture, TokenDriver, TokenIo};
+use crate::token_machine::{Change, ClearReason, Command, MachineConfig, OpOk, TokenSet};
 use crate::types::*;
 
 /// Broadcast channel capacity for auth state change events.
@@ -49,42 +51,6 @@ const PKCE_CHALLENGE_METHOD: &str = "s256";
 /// `supabase-js`).
 const PKCE_RECOVERY_SUFFIX: &str = "recovery";
 
-/// How many spent refresh tokens of the current session chain are remembered
-/// (see [`AuthClient::refresh_session`]).
-const SPENT_REFRESH_TOKEN_HISTORY: usize = 16;
-
-/// SHA-256 digest of a refresh token; the spent-token history keeps these,
-/// never the tokens themselves.
-type RefreshTokenDigest = [u8; 32];
-
-fn refresh_token_digest(token: &str) -> RefreshTokenDigest {
-    Sha256::digest(token.as_bytes()).into()
-}
-
-/// A running auto-refresh loop.
-struct RefreshTask {
-    handle: platform::SpawnHandle,
-    /// Asks the loop to exit at its next sleep, never mid-refresh. `Notify`
-    /// keeps the signal as a permit if the loop is busy when it arrives.
-    cancel: Arc<Notify>,
-    /// Set by the loop once it has exited.
-    done: Arc<AtomicBool>,
-}
-
-/// Auto-refresh task state. Guarded by a std mutex that is never held across
-/// an `.await`, so starting and stopping never races or silently drops a handle.
-#[derive(Default)]
-struct AutoRefreshState {
-    /// The configuration the user asked for; `None` once stopped explicitly.
-    config: Option<AutoRefreshConfig>,
-    task: Option<RefreshTask>,
-    /// Loops that were cancelled while a refresh was in flight and are
-    /// finishing it. Their handles are kept until they report `done`: an
-    /// aborted refresh could lose a rotated refresh token (and on wasm32
-    /// dropping a `SpawnHandle` aborts the task).
-    retiring: Vec<RefreshTask>,
-}
-
 /// A JWKS fetched from `/.well-known/jwks.json`, trusted for [`JWKS_TTL_SECS`].
 #[cfg(feature = "jwt-verify")]
 struct JwksCache {
@@ -109,17 +75,12 @@ pub(crate) struct AuthClientInner {
     http: HttpClient,
     base_url: Url,
     api_key: String,
-    // Session state management
-    session: RwLock<Option<Session>>,
     event_tx: broadcast::Sender<AuthStateChange>,
-    auto_refresh: std::sync::Mutex<AutoRefreshState>,
-    /// Serializes refreshes of the stored session (single-flight).
-    refresh_lock: Mutex<()>,
-    /// Digests of the refresh tokens the stored session's chain has rotated
-    /// away from, oldest first, at most [`SPENT_REFRESH_TOKEN_HISTORY`]. Only
-    /// ever changed under the `session` write lock (see `commit_session`);
-    /// the std mutex is never held across an `.await`.
-    spent_refresh_tokens: std::sync::Mutex<std::collections::VecDeque<RefreshTokenDigest>>,
+    /// The session subsystem: the token state machine (stored session,
+    /// single-flight refresh, spent refresh tokens, lazy storage load,
+    /// auto-refresh loop) and the queue of its driver task. See
+    /// `crate::token_driver`.
+    tokens: TokenDriver,
     /// Shared slot that mirrors the stored session's access token, so other
     /// clients built from the same `SupabaseClient` use the user's JWT.
     token_sink: Option<AccessToken>,
@@ -127,135 +88,18 @@ pub(crate) struct AuthClientInner {
     storage: Arc<dyn SessionStore>,
     storage_key: String,
     flow_type: FlowType,
-    /// Set once the session has been loaded from `storage` (see `initialize`).
-    initialized: OnceCell<()>,
+    /// OAuth refresh tokens `oauth_token_refresh` (and the grants built
+    /// from this client) rotated: re-sending one fails locally.
+    oauth_spent: Arc<OAuthSpentGuard>,
     #[cfg(feature = "jwt-verify")]
     jwks: std::sync::Mutex<JwksState>,
     /// Single-flight lock for JWKS fetches: held only by the caller doing the
     /// fetch, never while the cache is merely read.
     #[cfg(feature = "jwt-verify")]
-    jwks_fetch: Mutex<()>,
+    jwks_fetch: tokio::sync::Mutex<()>,
 }
 
 impl AuthClientInner {
-    fn auto_refresh_state(&self) -> std::sync::MutexGuard<'_, AutoRefreshState> {
-        self.auto_refresh
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Ask the background task (if any) to stop, keeping the configuration.
-    ///
-    /// The task exits at its next tick; a refresh that is in flight runs to
-    /// completion (its result is still guarded by the session's refresh
-    /// token, so a sign-out that raced it wins).
-    fn cancel_auto_refresh_task(&self) {
-        let mut state = self.auto_refresh_state();
-        state
-            .retiring
-            .retain(|task| !task.done.load(Ordering::Acquire));
-        if let Some(task) = state.task.take() {
-            task.cancel.notify_one();
-            state.retiring.push(task);
-        }
-    }
-
-    fn sync_token_sink(&self, session: Option<&Session>) {
-        if let Some(sink) = &self.token_sink {
-            sink.replace(session.map(|s| s.access_token.clone()));
-        }
-    }
-
-    fn spent_refresh_tokens(
-        &self,
-    ) -> std::sync::MutexGuard<'_, std::collections::VecDeque<RefreshTokenDigest>> {
-        self.spent_refresh_tokens
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Whether `refresh_token` is one the stored session's chain has already
-    /// rotated away from. Read it under the `session` lock for a snapshot
-    /// consistent with the stored session.
-    fn is_spent_refresh_token(&self, refresh_token: &str) -> bool {
-        let digest = refresh_token_digest(refresh_token);
-        self.spent_refresh_tokens().contains(&digest)
-    }
-
-    /// Remember `refresh_token` as rotated away from, dropping the oldest
-    /// entry once the history is full.
-    fn remember_spent_refresh_token(&self, refresh_token: &str) {
-        let digest = refresh_token_digest(refresh_token);
-        let mut spent = self.spent_refresh_tokens();
-        if spent.contains(&digest) {
-            return;
-        }
-        while spent.len() >= SPENT_REFRESH_TOKEN_HISTORY {
-            spent.pop_front();
-        }
-        spent.push_back(digest);
-    }
-
-    /// Replace the stored session while holding its write lock: memory, the
-    /// shared token slot and persistent storage change together, so no other
-    /// writer can interleave between them.
-    ///
-    /// Unless `session` keeps the stored session's refresh token (a user
-    /// update, say), it starts a new session chain and the spent-token
-    /// history is cleared: a sign-in, `set_session`, code exchange, refresh
-    /// of an unrelated token, sign-out or storage reload all land here. A
-    /// refresh of the stored session commits through
-    /// [`commit_refreshed_session`](Self::commit_refreshed_session) instead,
-    /// which continues the chain.
-    async fn commit_session(&self, guard: &mut Option<Session>, session: Option<Session>) {
-        let same_chain = matches!(
-            (guard.as_ref(), session.as_ref()),
-            (Some(old), Some(new)) if old.refresh_token == new.refresh_token
-        );
-        if !same_chain {
-            self.spent_refresh_tokens().clear();
-        }
-        self.write_session(guard, session).await;
-    }
-
-    /// Commit `refreshed`, which GoTrue issued for the stored session's
-    /// refresh token `spent`: the chain continues and `spent` is remembered
-    /// as rotated away from, so [`AuthClient::refresh_session`] never sends
-    /// it again.
-    async fn commit_refreshed_session(
-        &self,
-        guard: &mut Option<Session>,
-        refreshed: Session,
-        spent: &str,
-    ) {
-        if refreshed.refresh_token != spent {
-            self.remember_spent_refresh_token(spent);
-        }
-        self.write_session(guard, Some(refreshed)).await;
-    }
-
-    /// The write behind `commit_session` / `commit_refreshed_session`.
-    async fn write_session(&self, guard: &mut Option<Session>, session: Option<Session>) {
-        self.sync_token_sink(session.as_ref());
-        self.persist(session.as_ref()).await;
-        *guard = session;
-    }
-
-    /// Write `session` to the session store (or remove it). Storage failures
-    /// are logged, not returned: the in-memory session keeps working.
-    async fn persist(&self, session: Option<&Session>) {
-        let result = match session {
-            Some(session) => match serde_json::to_string(session) {
-                Ok(json) => self.storage.set_item(&self.storage_key, &json).await,
-                Err(e) => Err(AuthError::Serialization(e)),
-            },
-            None => self.storage.remove_item(&self.storage_key).await,
-        };
-        if let Err(err) = result {
-            tracing::warn!(error = %err, key = %self.storage_key, "failed to persist auth session");
-        }
-    }
-
     fn code_verifier_key(&self) -> String {
         format!("{}-code-verifier", self.storage_key)
     }
@@ -266,34 +110,86 @@ impl AuthClientInner {
             tracing::warn!(error = %err, "failed to remove PKCE code verifier from storage");
         }
     }
+}
 
-    /// The margin `get_session` uses: the auto-refresh margin if configured,
-    /// else [`DEFAULT_REFRESH_MARGIN`].
-    fn refresh_margin(&self) -> std::time::Duration {
-        self.auto_refresh_state()
-            .config
-            .as_ref()
-            .map(|c| c.refresh_margin)
-            .unwrap_or(DEFAULT_REFRESH_MARGIN)
+/// The session I/O behind the token machine: GoTrue's `/token` endpoint,
+/// the [`SessionStore`], the token slot and the event channel.
+impl TokenIo for AuthClientInner {
+    fn driver(&self) -> &TokenDriver {
+        &self.tokens
+    }
+
+    fn refresh(&self, refresh_token: String) -> IoFuture<Result<TokenSet, AuthError>> {
+        let http = self.http.clone();
+        let base_url = self.base_url.clone();
+        Box::pin(async move {
+            refresh_request(&http, &base_url, &refresh_token)
+                .await
+                .map(TokenSet::from_session)
+        })
+    }
+
+    fn load_stored(&self) -> IoFuture<Result<Option<String>, AuthError>> {
+        let storage = self.storage.clone();
+        let key = self.storage_key.clone();
+        Box::pin(async move { storage.get_item(&key).await })
+    }
+
+    /// Write the session JSON to the store (or remove it). Storage failures
+    /// are logged, not returned to the caller: the in-memory session keeps
+    /// working.
+    fn persist(&self, value: Option<String>) -> IoFuture<Result<(), AuthError>> {
+        let storage = self.storage.clone();
+        let key = self.storage_key.clone();
+        Box::pin(async move {
+            let result = match &value {
+                Some(json) => storage.set_item(&key, json).await,
+                None => storage.remove_item(&key).await,
+            };
+            if let Err(err) = &result {
+                tracing::warn!(error = %err, key = %key, "failed to persist auth session");
+            }
+            result
+        })
+    }
+
+    fn remove_code_verifier(&self) -> IoFuture<()> {
+        let storage = self.storage.clone();
+        let key = self.code_verifier_key();
+        Box::pin(async move {
+            if let Err(err) = storage.remove_item(&key).await {
+                tracing::warn!(error = %err, "failed to remove PKCE code verifier from storage");
+            }
+        })
+    }
+
+    fn sync_token_sink(&self, token: Option<String>) {
+        if let Some(sink) = &self.token_sink {
+            sink.replace(token);
+        }
+    }
+
+    fn emit(&self, change: Change) {
+        match change {
+            Change::Session(change) => {
+                let _ = self.event_tx.send(*change);
+            }
+            // A session machine never produces these (`ManagedOAuthGrant`
+            // has its own `TokenIo`).
+            Change::GrantRefreshed(_) | Change::GrantRevoked(_) => {
+                tracing::debug!("grant change on a session client; dropped");
+            }
+        }
     }
 }
 
 impl Drop for AuthClientInner {
     fn drop(&mut self) {
-        // The refresh tasks only hold a Weak reference, so they cannot keep
-        // the client alive; abort them so they do not linger until their
-        // next tick. Nothing can observe a refresh result any more.
-        let mut state = self.auto_refresh_state();
-        let tasks = state.task.take().into_iter();
-        for mut task in tasks.chain(state.retiring.drain(..)) {
-            abort_handle(&mut task.handle);
-        }
+        // The driver task only holds a Weak reference, so it cannot keep
+        // the client alive; abort it so it does not linger until its next
+        // tick. Nothing can observe a refresh result any more.
+        self.tokens.abort();
     }
-}
-
-#[allow(unused_mut)]
-fn abort_handle(handle: &mut platform::SpawnHandle) {
-    handle.abort();
 }
 
 impl std::fmt::Debug for AuthClientInner {
@@ -503,7 +399,7 @@ impl AuthClient {
         }
 
         // wasm32 is single-threaded and some fields are deliberately not Send/Sync
-        // there (the `SessionStore` and refresh task handles);
+        // there (the `SessionStore` and the driver task handle);
         // on native targets the inner struct is Send + Sync.
         #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
         Ok(Self {
@@ -511,22 +407,19 @@ impl AuthClient {
                 http,
                 base_url,
                 api_key: api_key.to_string(),
-                session: RwLock::new(None),
                 event_tx,
-                auto_refresh: std::sync::Mutex::new(AutoRefreshState::default()),
-                refresh_lock: Mutex::new(()),
-                spent_refresh_tokens: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                tokens: TokenDriver::new(&MachineConfig::user_session()),
                 token_sink: options.token_sink,
                 storage: options
                     .storage
                     .unwrap_or_else(|| Arc::new(MemoryStore::new())),
                 storage_key,
                 flow_type: options.flow_type,
-                initialized: OnceCell::new(),
+                oauth_spent: Arc::new(OAuthSpentGuard::default()),
                 #[cfg(feature = "jwt-verify")]
                 jwks: std::sync::Mutex::new(JwksState::default()),
                 #[cfg(feature = "jwt-verify")]
-                jwks_fetch: Mutex::new(()),
+                jwks_fetch: tokio::sync::Mutex::new(()),
             }),
         })
     }
@@ -613,28 +506,23 @@ impl AuthClient {
     /// error is logged and the (expired) stored session is kept so a later
     /// `get_session()` can retry.
     pub async fn initialize(&self) -> Result<Option<Session>, AuthError> {
-        self.inner
-            .initialized
-            .get_or_try_init(|| recover_session(&self.inner))
-            .await?;
-        Ok(self.inner.session.read().await.clone())
-    }
-
-    /// Run `initialize()` if it has not run yet, ignoring (but logging) its
-    /// error.
-    async fn ensure_initialized(&self) {
-        if self.inner.initialized.initialized() {
-            return;
-        }
-        if let Err(err) = self.initialize().await {
-            tracing::warn!(error = %err, "failed to load the auth session from storage");
-        }
+        self.current(|op| Command::Initialize { op }).await
     }
 
     /// The stored session as is (after `initialize()`), without refreshing.
     pub(crate) async fn stored_session(&self) -> Option<Session> {
-        self.ensure_initialized().await;
-        self.inner.session.read().await.clone()
+        self.current(|op| Command::Stored { op })
+            .await
+            .unwrap_or_default()
+    }
+
+    /// What a new subscription's first `next()` reports as `InitialSession`:
+    /// the current session, refreshed if it is about to expire, or the
+    /// stored one if that refresh fails. Never fails.
+    pub(crate) async fn initial_session(&self) -> Option<Session> {
+        self.current(|op| Command::InitialSession { op })
+            .await
+            .unwrap_or_default()
     }
 
     /// Get the current session, refreshing it first if it has expired or
@@ -646,20 +534,30 @@ impl AuthClient {
     /// expired yet, the stored session is returned; otherwise the error is.
     /// A refresh token GoTrue rejects clears the session (`SignedOut`).
     pub async fn get_session(&self) -> Result<Option<Session>, AuthError> {
-        self.ensure_initialized().await;
-        let Some(session) = self.inner.session.read().await.clone() else {
-            return Ok(None);
-        };
-        if !should_refresh(&session, &self.inner.refresh_margin()) {
-            return Ok(Some(session));
+        self.current(|op| Command::GetSession { op }).await
+    }
+
+    /// Run a command that completes with `OpOk::Current` and return the
+    /// session it reports.
+    async fn current(
+        &self,
+        make: impl FnOnce(crate::token_machine::OpId) -> Command,
+    ) -> Result<Option<Session>, AuthError> {
+        match token_driver::request(&self.inner, make).await? {
+            OpOk::Current(set) => Ok(set.as_ref().and_then(TokenSet::to_session)),
+            other => Err(unexpected_completion(&other)),
         }
-        match refresh_stored_session(&self.inner, &session.refresh_token).await {
-            Ok(refreshed) => Ok(Some(refreshed)),
-            Err(AuthError::NoSession) => Ok(None),
-            Err(err) => match self.inner.session.read().await.clone() {
-                Some(stored) if !is_expired(&stored) => Ok(Some(stored)),
-                _ => Err(err),
-            },
+    }
+
+    /// Run a command that completes with `OpOk::Tokens` and return the
+    /// session it produced.
+    async fn tokens(
+        &self,
+        make: impl FnOnce(crate::token_machine::OpId) -> Command,
+    ) -> Result<Session, AuthError> {
+        match token_driver::request(&self.inner, make).await? {
+            OpOk::Tokens(set) => set.to_session().ok_or_else(|| unexpected_completion(&set)),
+            other => Err(unexpected_completion(&other)),
         }
     }
 
@@ -722,7 +620,11 @@ impl AuthClient {
     /// This is a local operation — it does NOT call GoTrue `/logout`.
     /// Use [`sign_out_current()`](AuthClient::sign_out_current) to also invalidate server-side.
     pub async fn clear_session(&self) {
-        self.emit_signed_out().await;
+        let _ = token_driver::request(&self.inner, |op| Command::Clear {
+            op,
+            reason: ClearReason::Explicit,
+        })
+        .await;
     }
 
     // ─── Event Subscription ───────────────────────────────────
@@ -761,34 +663,21 @@ impl AuthClient {
     ///
     /// On native targets this must be called from within a Tokio runtime.
     pub fn start_auto_refresh_with(&self, config: AutoRefreshConfig) {
-        self.inner.cancel_auto_refresh_task();
-        let mut state = self.inner.auto_refresh_state();
-        state.config = Some(config.clone());
-        state.task = Some(spawn_auto_refresh(&self.inner, config));
+        token_driver::step_detached(&self.inner, |op| Command::StartAutoRefresh { op, config });
     }
 
     /// Stop automatic token refresh.
     ///
     /// A refresh that is in flight is allowed to finish; no new one starts.
     pub fn stop_auto_refresh(&self) {
-        self.inner.cancel_auto_refresh_task();
-        self.inner.auto_refresh_state().config = None;
+        token_driver::step_detached(&self.inner, |op| Command::StopAutoRefresh { op });
     }
 
     /// Whether the auto-refresh task is currently running.
     pub fn is_auto_refresh_running(&self) -> bool {
-        self.inner.auto_refresh_state().task.is_some()
-    }
-
-    /// Restart the auto-refresh task after a sign-in if the user enabled it
-    /// and it was stopped by a sign-out.
-    fn resume_auto_refresh(&self) {
-        let mut state = self.inner.auto_refresh_state();
-        if state.task.is_none() {
-            if let Some(config) = state.config.clone() {
-                state.task = Some(spawn_auto_refresh(&self.inner, config));
-            }
-        }
+        self.inner
+            .tokens
+            .with_machine(|m| m.is_auto_refresh_running())
     }
 
     // ─── Session-Aware Convenience Methods ────────────────────
@@ -808,18 +697,14 @@ impl AuthClient {
 
     /// Refresh the stored session using its refresh_token.
     ///
-    /// Shares a single-flight lock with the auto-refresh task: concurrent
-    /// callers wait for one refresh and get its result instead of spending
-    /// the same refresh token twice. If the session is signed out or replaced
+    /// Shares the single-flight refresh path with the auto-refresh task:
+    /// concurrent callers wait for one refresh and get its result instead of
+    /// spending the same refresh token twice. If the session is signed out or replaced
     /// while the request is in flight, the refreshed session is discarded.
     ///
     /// Returns `AuthError::NoSession` if no session is stored.
     pub async fn refresh_current_session(&self) -> Result<Session, AuthError> {
-        let used = match self.stored_session().await {
-            Some(s) => s.refresh_token,
-            None => return Err(AuthError::NoSession),
-        };
-        refresh_stored_session(&self.inner, &used).await
+        self.tokens(|op| Command::RefreshCurrent { op }).await
     }
 
     /// Sign out using the stored session's access_token, then clear session.
@@ -1254,41 +1139,8 @@ impl AuthClient {
     /// session and forgets the earlier ones.
     #[tracing::instrument(name = "auth.refresh_session", skip_all)]
     pub async fn refresh_session(&self, refresh_token: &str) -> Result<Session, AuthError> {
-        self.ensure_initialized().await;
-        // Decide under the single-flight lock: a refresh in flight has then
-        // committed its result (and recorded the token it spent).
-        let flight = self.inner.refresh_lock.lock().await;
-        let (stored, spent) = {
-            let guard = self.inner.session.read().await;
-            let spent = guard.is_some() && self.inner.is_spent_refresh_token(refresh_token);
-            (guard.clone(), spent)
-        };
-        match stored {
-            Some(s) if s.refresh_token == refresh_token => {
-                refresh_stored_session_locked(&self.inner, refresh_token, &flight).await
-            }
-            Some(s) if spent => {
-                if should_refresh(&s, &self.inner.refresh_margin()) {
-                    refresh_stored_session_locked(&self.inner, &s.refresh_token, &flight).await
-                } else {
-                    Ok(s)
-                }
-            }
-            _ => {
-                // Keep the single-flight lock until the token is recorded as
-                // spent, so a concurrent call with the same token waits and
-                // takes the `spent` arm instead of sending it again.
-                let session = refresh_request(&self.inner, refresh_token).await?;
-                self.store_session_spending(
-                    &session,
-                    AuthChangeEvent::TokenRefreshed,
-                    Some(refresh_token),
-                )
-                .await;
-                drop(flight);
-                Ok(session)
-            }
-        }
+        let token = refresh_token.to_string();
+        self.tokens(|op| Command::RefreshWith { op, token }).await
     }
 
     // ─── User Management ───────────────────────────────────────
@@ -1372,24 +1224,14 @@ impl AuthClient {
 
         // Update the user in the stored session (if it is the same session)
         // and emit UserUpdated.
-        let mut guard = self.inner.session.write().await;
-        let session_clone = match guard.as_ref() {
-            Some(session) if session.access_token == access_token => {
-                let mut updated = session.clone();
-                updated.user = user.clone();
-                self.inner
-                    .commit_session(&mut guard, Some(updated.clone()))
-                    .await;
-                Some(updated)
-            }
-            _ => None,
-        };
-        drop(guard);
-
-        let _ = self.inner.event_tx.send(AuthStateChange {
-            event: AuthChangeEvent::UserUpdated,
-            session: session_clone,
-        });
+        let updated = Box::new(user.clone());
+        let access_token = access_token.to_string();
+        let _ = token_driver::request(&self.inner, |op| Command::ReplaceUser {
+            op,
+            access_token,
+            user: updated,
+        })
+        .await;
 
         Ok(user)
     }
@@ -1442,9 +1284,17 @@ impl AuthClient {
         }
         // `others` signs out every *other* session; this one stays valid.
         if scope != SignOutScope::Others {
-            let cleared = clear_session_if(&self.inner, |s| s.access_token == access_token).await;
-            if cleared {
-                self.inner.cancel_auto_refresh_task();
+            let access_token = access_token.to_string();
+            let cleared = token_driver::request(&self.inner, |op| Command::Clear {
+                op,
+                reason: ClearReason::SignedOut { access_token },
+            })
+            .await;
+            if let Ok(OpOk::Cleared(cleared)) = cleared {
+                tracing::debug!(
+                    cleared,
+                    "signed out; local session cleared if it was this token's"
+                );
             }
         }
         Ok(())
@@ -2021,11 +1871,41 @@ impl AuthClient {
     ///
     /// POST to `/oauth/token` with `grant_type=authorization_code`.
     /// Uses `application/x-www-form-urlencoded` as per OAuth 2.1 spec.
+    ///
+    /// The client authenticates as
+    /// [`params.client_auth`](OAuthTokenExchangeParams::client_auth) says;
+    /// without it, `client_id` (and `client_secret`, if set) go in the form
+    /// body, as before.
     pub async fn oauth_token_exchange(
         &self,
         params: OAuthTokenExchangeParams,
     ) -> Result<OAuthTokenResponse, AuthError> {
         let url = self.fixed_url(&["oauth", "token"]);
+        if let Some(method) = params.client_auth {
+            let mut form = vec![
+                ("grant_type", "authorization_code".to_string()),
+                ("code", params.code.clone()),
+                ("redirect_uri", params.redirect_uri.clone()),
+            ];
+            if let Some(verifier) = &params.code_verifier {
+                form.push(("code_verifier", verifier.clone()));
+            }
+            let resp = token_request(
+                &self.inner.http,
+                url,
+                form,
+                &params.client_id,
+                params.client_secret.as_deref(),
+                method,
+            )?
+            .send()
+            .await?;
+            let status = resp.status().as_u16();
+            if status >= 400 {
+                return Err(self.parse_error(status, resp).await);
+            }
+            return Ok(resp.json().await?);
+        }
         let mut form: Vec<(&str, String)> = vec![
             ("grant_type", "authorization_code".to_string()),
             ("code", params.code.clone()),
@@ -2051,34 +1931,102 @@ impl AuthClient {
     /// Refresh an OAuth token.
     ///
     /// POST to `/oauth/token` with `grant_type=refresh_token`.
+    ///
+    /// GoTrue rotates the refresh token on every refresh: use the
+    /// `refresh_token` of the response next time. This client remembers the
+    /// refresh tokens it rotated (the last 64, as SHA-256 digests, shared by
+    /// every clone and by grants built with
+    /// [`ManagedOAuthGrant::builder_for`](crate::ManagedOAuthGrant::builder_for)),
+    /// and passing one of them again fails with
+    /// [`AuthError::RefreshTokenAlreadyUsed`] **without sending a request**.
+    ///
+    /// This is stricter than GoTrue on purpose. The server accepts the
+    /// previous token once more (and any token within its reuse interval,
+    /// 10 s by default) so that a client whose response was lost can retry;
+    /// outside that window a reused token is rejected with
+    /// `refresh_token_already_used` (depending on the GoTrue version, the
+    /// grant's session may also be ended).
+    /// When this client rotated the token, the response was not lost: the
+    /// caller already has the newer tokens, so re-sending the old one is
+    /// always a bug. Concurrent calls with the same token are not
+    /// serialized here; for that (and for persisting the rotated token
+    /// before it is used) use a [`ManagedOAuthGrant`](crate::ManagedOAuthGrant).
+    ///
+    /// `client_id` and `client_secret` (if given) are sent in the form body
+    /// (`client_secret_post`, or `none` without a secret). For a client
+    /// registered with GoTrue's default `client_secret_basic`, use
+    /// [`oauth_token_refresh_with_client_auth`](Self::oauth_token_refresh_with_client_auth).
     pub async fn oauth_token_refresh(
         &self,
         client_id: &str,
         refresh_token: &str,
         client_secret: Option<&str>,
     ) -> Result<OAuthTokenResponse, AuthError> {
+        let method = if client_secret.is_some() {
+            OAuthClientAuth::Post
+        } else {
+            OAuthClientAuth::None
+        };
+        self.oauth_token_refresh_with_client_auth(client_id, refresh_token, client_secret, method)
+            .await
+    }
+
+    /// [`oauth_token_refresh`](Self::oauth_token_refresh) with the client
+    /// authenticated by `client_auth`: [`OAuthClientAuth::Basic`] sends
+    /// `Authorization: Basic` (id and secret form-urlencoded, RFC 6749
+    /// §2.3.1) and neither in the body; [`OAuthClientAuth::Post`] puts both
+    /// in the body; [`OAuthClientAuth::None`] sends only `client_id`. The
+    /// same rotated-token guard applies.
+    pub async fn oauth_token_refresh_with_client_auth(
+        &self,
+        client_id: &str,
+        refresh_token: &str,
+        client_secret: Option<&str>,
+        client_auth: OAuthClientAuth,
+    ) -> Result<OAuthTokenResponse, AuthError> {
+        if self.inner.oauth_spent.is_spent(refresh_token) {
+            return Err(AuthError::RefreshTokenAlreadyUsed);
+        }
         let url = self.fixed_url(&["oauth", "token"]);
-        let mut form: Vec<(&str, String)> = vec![
+        let form = vec![
             ("grant_type", "refresh_token".to_string()),
             ("refresh_token", refresh_token.to_string()),
-            ("client_id", client_id.to_string()),
         ];
-        if let Some(secret) = client_secret {
-            form.push(("client_secret", secret.to_string()));
-        }
-
-        let resp = self.inner.http.post(url).form(&form).send().await?;
+        let resp = token_request(
+            &self.inner.http,
+            url,
+            form,
+            client_id,
+            client_secret,
+            client_auth,
+        )?
+        .send()
+        .await?;
         let status = resp.status().as_u16();
         if status >= 400 {
             return Err(self.parse_error(status, resp).await);
         }
         let token_resp: OAuthTokenResponse = resp.json().await?;
+        self.inner
+            .oauth_spent
+            .record(refresh_token, token_resp.refresh_token.as_deref());
         Ok(token_resp)
     }
 
     /// Revoke an OAuth token.
     ///
     /// POST to `/oauth/revoke`.
+    ///
+    /// Supabase Auth (GoTrue) has no RFC 7009 token revocation endpoint, so this
+    /// request always fails with 404 against Supabase. To end a third-party
+    /// client's access, revoke the user's grant with
+    /// [`oauth_revoke_grant`](Self::oauth_revoke_grant); a
+    /// [`ManagedOAuthGrant`](crate::ManagedOAuthGrant) then reports `Revoked` on
+    /// its next refresh.
+    #[deprecated(
+        since = "0.5.3",
+        note = "Supabase Auth has no /oauth/revoke endpoint; use oauth_revoke_grant. Will be removed in 0.6.0."
+    )]
     pub async fn oauth_revoke_token(
         &self,
         token: &str,
@@ -2535,40 +2483,15 @@ impl AuthClient {
         event: AuthChangeEvent,
         spent: Option<&str>,
     ) {
-        let mut session = session.clone();
-        fill_expires_at(&mut session);
-        {
-            let mut guard = self.inner.session.write().await;
-            // Clears the history (new chain), then the spent token is recorded
-            // under the same write lock.
-            self.inner
-                .commit_session(&mut guard, Some(session.clone()))
-                .await;
-            if let Some(spent) = spent.filter(|spent| *spent != session.refresh_token) {
-                self.inner.remember_spent_refresh_token(spent);
-            }
-        }
-        let _ = self.inner.event_tx.send(AuthStateChange {
+        let set = TokenSet::from_session(session.clone());
+        let spent = spent.map(str::to_string);
+        let _ = token_driver::request(&self.inner, |op| Command::Store {
+            op,
+            set,
             event,
-            session: Some(session),
-        });
-        self.resume_auto_refresh();
-    }
-
-    /// Clear session, stop auto-refresh and emit SignedOut.
-    async fn emit_signed_out(&self) {
-        // Stop the refresh task first; an in-flight refresh finishes but
-        // cannot write back (its refresh token is gone).
-        self.inner.cancel_auto_refresh_task();
-        {
-            let mut guard = self.inner.session.write().await;
-            self.inner.commit_session(&mut guard, None).await;
-        }
-        self.inner.discard_code_verifier().await;
-        let _ = self.inner.event_tx.send(AuthStateChange {
-            event: AuthChangeEvent::SignedOut,
-            session: None,
-        });
+            spent,
+        })
+        .await;
     }
 
     /// Build `base_url/seg1/seg2/...` from literal segments.
@@ -2606,6 +2529,12 @@ impl AuthClient {
 
     pub(crate) fn http(&self) -> &HttpClient {
         &self.inner.http
+    }
+
+    /// The OAuth spent-refresh-token guard (shared with the grants built
+    /// from this client).
+    pub(crate) fn oauth_spent_guard(&self) -> Arc<OAuthSpentGuard> {
+        self.inner.oauth_spent.clone()
     }
 
     pub(crate) fn api_key(&self) -> &str {
@@ -2735,17 +2664,27 @@ async fn handle_session_response(resp: reqwest::Response) -> Result<Session, Aut
 
 /// POST `/token?grant_type=refresh_token`.
 async fn refresh_request(
-    inner: &AuthClientInner,
+    http: &HttpClient,
+    base_url: &Url,
     refresh_token: &str,
 ) -> Result<Session, AuthError> {
     let body = json!({
         "refresh_token": refresh_token,
     });
-    let mut url = build_url(&inner.base_url, &["token"]);
+    let mut url = build_url(base_url, &["token"]);
     url.query_pairs_mut()
         .append_pair("grant_type", "refresh_token");
-    let resp = inner.http.post(url).json(&body).send().await?;
+    let resp = http.post(url).json(&body).send().await?;
     handle_session_response(resp).await
+}
+
+/// The error of a machine completion of the wrong shape. The machine is
+/// deterministic and completes every command with the shape its `Command`
+/// documents, so this is unreachable in practice; it is an error rather
+/// than a panic because a library must not take the caller down.
+fn unexpected_completion(got: &dyn std::fmt::Debug) -> AuthError {
+    tracing::error!(?got, "unexpected completion from the token machine");
+    AuthError::InvalidConfig("unexpected completion from the auth session driver".to_string())
 }
 
 /// Whether a refresh error means the refresh token itself is no good, so
@@ -2777,220 +2716,6 @@ pub(crate) fn is_invalid_refresh_token(err: &AuthError) -> bool {
         }
         _ => false,
     }
-}
-
-/// Load the session from storage on first use (see `AuthClient::initialize`).
-async fn recover_session(inner: &Arc<AuthClientInner>) -> Result<(), AuthError> {
-    if inner.session.read().await.is_some() {
-        // Signed in (or set_session) before initialize: that session wins
-        // and has already been written to storage.
-        return Ok(());
-    }
-    let Some(raw) = inner.storage.get_item(&inner.storage_key).await? else {
-        return Ok(());
-    };
-    let mut session: Session = match serde_json::from_str(&raw) {
-        Ok(session) => session,
-        Err(err) => {
-            tracing::warn!(error = %err, key = %inner.storage_key, "discarding unreadable stored auth session");
-            if let Err(err) = inner.storage.remove_item(&inner.storage_key).await {
-                tracing::warn!(error = %err, "failed to remove unreadable stored auth session");
-            }
-            return Ok(());
-        }
-    };
-    fill_expires_at(&mut session);
-    {
-        let mut guard = inner.session.write().await;
-        if guard.is_some() {
-            return Ok(());
-        }
-        // Came from storage, so no need to write it back. A new chain: no
-        // refresh token has been spent on it yet.
-        inner.spent_refresh_tokens().clear();
-        inner.sync_token_sink(Some(&session));
-        *guard = Some(session.clone());
-    }
-    if should_refresh(&session, &inner.refresh_margin()) {
-        match refresh_stored_session(inner, &session.refresh_token).await {
-            Ok(_) | Err(AuthError::NoSession) => {}
-            // Invalid refresh token: refresh_stored_session cleared the session.
-            Err(err) if is_invalid_refresh_token(&err) => {
-                tracing::info!(error = %err, "stored auth session can no longer be refreshed");
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "could not refresh the stored auth session; keeping it for a later retry");
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Refresh the stored session, single-flight.
-///
-/// `used` is the refresh token the caller saw. If, once the lock is held, the
-/// stored session has a different refresh token, someone else already
-/// refreshed (or replaced) it and that session is returned as is. The result
-/// of the HTTP call is only written back if the stored refresh token still
-/// equals `used`, so a sign-out (or `set_session`) during the request wins.
-/// On an invalid-refresh-token error the session is cleared, again only if it
-/// is still the one that was used.
-async fn refresh_stored_session(inner: &AuthClientInner, used: &str) -> Result<Session, AuthError> {
-    let flight = inner.refresh_lock.lock().await;
-    refresh_stored_session_locked(inner, used, &flight).await
-}
-
-/// [`refresh_stored_session`] for a caller that already holds the
-/// single-flight lock (`_flight`).
-async fn refresh_stored_session_locked(
-    inner: &AuthClientInner,
-    used: &str,
-    _flight: &tokio::sync::MutexGuard<'_, ()>,
-) -> Result<Session, AuthError> {
-    match inner.session.read().await.as_ref() {
-        None => return Err(AuthError::NoSession),
-        Some(s) if s.refresh_token != used => return Ok(s.clone()),
-        Some(_) => {}
-    }
-
-    match refresh_request(inner, used).await {
-        Ok(new_session) => {
-            let mut guard = inner.session.write().await;
-            match guard.as_ref() {
-                Some(s) if s.refresh_token == used => {
-                    inner
-                        .commit_refreshed_session(&mut guard, new_session.clone(), used)
-                        .await;
-                    drop(guard);
-                    let _ = inner.event_tx.send(AuthStateChange {
-                        event: AuthChangeEvent::TokenRefreshed,
-                        session: Some(new_session.clone()),
-                    });
-                    Ok(new_session)
-                }
-                // Replaced while the request was in flight: keep the newer one.
-                Some(s) => Ok(s.clone()),
-                // Signed out while the request was in flight: do not resurrect.
-                None => Err(AuthError::NoSession),
-            }
-        }
-        Err(err) => {
-            if is_invalid_refresh_token(&err) {
-                clear_session_if(inner, |s| s.refresh_token == used).await;
-            }
-            Err(err)
-        }
-    }
-}
-
-/// Clear the session and emit `SignedOut`, but only if the stored session
-/// satisfies `pred` (checked under the write lock). Returns whether it did.
-async fn clear_session_if(inner: &AuthClientInner, pred: impl FnOnce(&Session) -> bool) -> bool {
-    let mut guard = inner.session.write().await;
-    if !guard.as_ref().is_some_and(pred) {
-        return false;
-    }
-    inner.commit_session(&mut guard, None).await;
-    drop(guard);
-    inner.discard_code_verifier().await;
-    let _ = inner.event_tx.send(AuthStateChange {
-        event: AuthChangeEvent::SignedOut,
-        session: None,
-    });
-    true
-}
-
-fn spawn_auto_refresh(inner: &Arc<AuthClientInner>, config: AutoRefreshConfig) -> RefreshTask {
-    let cancel = Arc::new(Notify::new());
-    let done = Arc::new(AtomicBool::new(false));
-    let handle = platform::spawn(auto_refresh_loop(
-        Arc::downgrade(inner),
-        config,
-        cancel.clone(),
-        done.clone(),
-    ));
-    RefreshTask {
-        handle,
-        cancel,
-        done,
-    }
-}
-
-/// Background auto-refresh loop.
-///
-/// Holds only a `Weak` reference so it never keeps the client alive, and
-/// exits once the client is dropped or `cancel` is signalled. Refreshes go
-/// through the same single-flight path as `refresh_current_session`, and a
-/// refresh that is in flight when the loop is cancelled runs to completion
-/// (aborting it could lose a rotated refresh token).
-async fn auto_refresh_loop(
-    weak: Weak<AuthClientInner>,
-    config: AutoRefreshConfig,
-    cancel: Arc<Notify>,
-    done: Arc<AtomicBool>,
-) {
-    // Consecutive transient failures, and ticks skipped since the last
-    // attempt once in back-off (see `AutoRefreshConfig::max_retries`).
-    let backoff = config.max_retries.max(1);
-    let mut failures = 0u32;
-    let mut skipped = 0u32;
-    loop {
-        // Sleep one tick, waking early on cancel. A cancel that arrived while
-        // a refresh was running is kept by `Notify` and seen here.
-        if platform::timeout(config.check_interval, cancel.notified())
-            .await
-            .is_ok()
-        {
-            break;
-        }
-
-        let Some(inner) = weak.upgrade() else {
-            break;
-        };
-
-        let session = inner.session.read().await.clone();
-        let Some(session) = session else {
-            failures = 0;
-            continue;
-        };
-        if !should_refresh(&session, &config.refresh_margin) {
-            failures = 0;
-            continue;
-        }
-        if failures >= backoff && skipped + 1 < backoff {
-            skipped += 1;
-            continue;
-        }
-        skipped = 0;
-
-        match refresh_stored_session(&inner, &session.refresh_token).await {
-            Ok(_) => failures = 0,
-            Err(AuthError::NoSession) => failures = 0,
-            Err(err) if is_invalid_refresh_token(&err) => {
-                // Already cleared by refresh_stored_session (if unchanged).
-                failures = 0;
-            }
-            Err(_) => {
-                // Transient (network, 5xx, ...): the refresh token may still
-                // be valid, so keep the session and try again later.
-                failures = failures.saturating_add(1);
-            }
-        }
-    }
-    done.store(true, Ordering::Release);
-}
-
-/// Check if a session should be refreshed based on its expiry.
-fn should_refresh(session: &Session, margin: &std::time::Duration) -> bool {
-    session
-        .expires_at
-        .map(|exp| exp - now_secs() < margin.as_secs() as i64)
-        .unwrap_or(false)
-}
-
-/// Whether the session's access token has expired (no margin).
-fn is_expired(session: &Session) -> bool {
-    session.expires_at.is_some_and(|exp| exp <= now_secs())
 }
 
 /// `all` holds every factor; `totp`, `phone` and `webauthn` only the
@@ -3052,9 +2777,50 @@ fn assurance_level_from_claims(
     }
 }
 
-#[cfg(test)]
+/// White-box views of the token machine for the unit tests (the
+/// behaviour-level tests below reach the machine only through the public
+/// API; these let them wait for, and assert on, its internal state).
+#[cfg(all(test, not(target_arch = "wasm32")))] // tokio / wiremock: native-only dev-dependencies
+impl AuthClient {
+    /// A refresh request is in flight (callers may be queued behind it).
+    fn refresh_in_flight(&self) -> bool {
+        self.inner.tokens.with_machine(|m| m.flight().is_some())
+    }
+
+    /// The auto-refresh loop is sleeping until a deadline.
+    fn auto_refresh_deadline_armed(&self) -> bool {
+        self.inner
+            .tokens
+            .with_machine(|m| m.poll_timeout().is_some())
+    }
+
+    /// Whether `refresh_token` is one the stored session's chain rotated
+    /// away from.
+    fn is_spent_refresh_token(&self, refresh_token: &str) -> bool {
+        self.inner
+            .tokens
+            .with_machine(|m| m.is_spent(refresh_token))
+    }
+
+    /// The spent digests, oldest first.
+    fn spent_refresh_tokens(&self) -> Vec<crate::token_machine::RefreshTokenDigest> {
+        self.inner
+            .tokens
+            .with_machine(|m| m.spent().iter().copied().collect())
+    }
+
+    /// Record `refresh_token` as spent.
+    fn remember_spent_refresh_token(&self, refresh_token: &str) {
+        self.inner
+            .tokens
+            .with_machine_mut(|m| m.remember_spent(refresh_token))
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))] // tokio / wiremock: native-only dev-dependencies
 mod tests {
     use super::*;
+    use crate::token_machine::{refresh_token_digest, SPENT_REFRESH_TOKEN_HISTORY};
 
     #[tokio::test]
     async fn test_oauth_url_google() {
@@ -3350,34 +3116,28 @@ mod tests {
 
     #[tokio::test]
     async fn test_should_refresh_logic() {
+        use crate::token_machine::should_refresh;
         let margin = std::time::Duration::from_secs(60);
+        let now = token_driver::now();
+        let at = |expires_at: Option<i64>| {
+            let mut session = make_test_session();
+            session.expires_at = expires_at;
+            TokenSet::from_session(session)
+        };
 
         // Session with expires_at in the past → should refresh
-        let mut session = make_test_session();
-        session.expires_at = Some(0);
-        assert!(should_refresh(&session, &margin));
+        assert!(should_refresh(&at(Some(0)), margin, now));
 
         // Session with no expires_at → should not refresh
-        session.expires_at = None;
-        assert!(!should_refresh(&session, &margin));
+        assert!(!should_refresh(&at(None), margin, now));
 
         // Session expiring far in the future → should not refresh
-        let future = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64
-            + 3600;
-        session.expires_at = Some(future);
-        assert!(!should_refresh(&session, &margin));
+        let future = now_secs() + 3600;
+        assert!(!should_refresh(&at(Some(future)), margin, now));
 
         // Session expiring within margin → should refresh
-        let soon = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64
-            + 30;
-        session.expires_at = Some(soon);
-        assert!(should_refresh(&session, &margin));
+        let soon = now_secs() + 30;
+        assert!(should_refresh(&at(Some(soon)), margin, now));
     }
 
     /// Helper to create a test session for unit tests.
@@ -4016,21 +3776,20 @@ mod tests {
         s.received_requests().await.unwrap().len()
     }
 
-    /// No auto-refresh loop is running and every cancelled one has exited
-    /// (so any refresh it had in flight has finished).
+    /// No auto-refresh loop is running and no refresh is in flight (so a
+    /// refresh a cancelled loop had in flight has finished).
     fn refresh_loops_finished(a: &AuthClient) -> bool {
-        let state = a.inner.auto_refresh_state();
-        state.task.is_none()
-            && state
-                .retiring
-                .iter()
-                .all(|t| t.done.load(Ordering::Acquire))
+        !a.is_auto_refresh_running() && !a.refresh_in_flight()
     }
 
-    /// Wait until any refresh holding (or queued on) the single-flight lock
-    /// has finished. The lock is fair, so earlier waiters go first.
+    /// Wait until any refresh in flight (and every caller queued behind it
+    /// on the single-flight path) has finished. The queue is fair, so
+    /// earlier waiters go first.
     async fn wait_for_in_flight_refresh(a: &AuthClient) {
-        drop(a.inner.refresh_lock.lock().await);
+        wait_for("the in-flight refresh to finish", || {
+            std::future::ready(!a.refresh_in_flight())
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -6787,13 +6546,12 @@ mod tests {
         wait_for_in_flight_refresh(&a).await;
         assert_eq!(s.received_requests().await.unwrap().len(), 1);
         a.stop_auto_refresh();
-        // Retired loops are gone once they have finished.
+        // Nothing is left running or in flight once the loop is stopped.
         wait_for("the retired loops to exit", || {
             std::future::ready(refresh_loops_finished(&a))
         })
         .await;
-        a.inner.cancel_auto_refresh_task();
-        assert!(a.inner.auto_refresh_state().retiring.is_empty());
+        assert!(!a.auto_refresh_deadline_armed());
     }
 
     #[tokio::test]
@@ -6803,17 +6561,12 @@ mod tests {
             check_interval: Duration::from_secs(3600),
             ..AutoRefreshConfig::default()
         });
+        assert!(a.auto_refresh_deadline_armed());
         a.stop_auto_refresh();
-        // Well under the hour-long tick: only the stop signal can end it.
-        wait_for("the stopped loop to exit", || {
-            std::future::ready(refresh_loops_finished(&a))
-        })
-        .await;
-        a.inner.cancel_auto_refresh_task();
-        assert!(
-            a.inner.auto_refresh_state().retiring.is_empty(),
-            "loop did not exit"
-        );
+        // Well under the hour-long tick: the stop ends the loop at once,
+        // and nothing is left to wake the driver for.
+        assert!(refresh_loops_finished(&a));
+        assert!(!a.auto_refresh_deadline_armed(), "loop did not exit");
     }
 
     // ─── New-style API keys ──────────────────────────────────
@@ -7537,7 +7290,7 @@ mod tests {
             "RT2"
         );
         a.sign_out_current().await.unwrap();
-        assert!(a.inner.spent_refresh_tokens().is_empty());
+        assert!(a.spent_refresh_tokens().is_empty());
         assert_eq!(
             a.sign_in_with_password_email("a@b.c", "pw123456")
                 .await
@@ -7578,7 +7331,7 @@ mod tests {
             a.refresh_current_session().await.unwrap().refresh_token,
             "RT2"
         );
-        assert!(a.inner.is_spent_refresh_token("RT1"));
+        assert!(a.is_spent_refresh_token("RT1"));
 
         // Unknown token: sent as before, and its session replaces the stored one.
         let session = a.refresh_session("RT-OTHER").await.unwrap();
@@ -7589,8 +7342,8 @@ mod tests {
             vec!["RT1".to_string(), "RT-OTHER".to_string()]
         );
         // That started a new chain: RT1 is unknown again, RT-OTHER is spent.
-        assert!(!a.inner.is_spent_refresh_token("RT1"));
-        assert!(a.inner.is_spent_refresh_token("RT-OTHER"));
+        assert!(!a.is_spent_refresh_token("RT1"));
+        assert!(a.is_spent_refresh_token("RT-OTHER"));
         assert_eq!(a.refresh_session("RT1").await.unwrap().refresh_token, "RT2");
         assert_eq!(refresh_tokens_sent(&s).await.len(), 3);
     }
@@ -7709,8 +7462,8 @@ mod tests {
             a.refresh_current_session().await.unwrap().refresh_token,
             rt2
         );
-        assert!(a.inner.is_spent_refresh_token(rt1));
-        assert!(!a.inner.is_spent_refresh_token(rt2));
+        assert!(a.is_spent_refresh_token(rt1));
+        assert!(!a.is_spent_refresh_token(rt2));
 
         let digest_hex: String = refresh_token_digest(rt1)
             .iter()
@@ -7722,7 +7475,7 @@ mod tests {
         }
         // Only the digest is kept.
         assert_eq!(
-            a.inner.spent_refresh_tokens().iter().collect::<Vec<_>>(),
+            a.spent_refresh_tokens().iter().collect::<Vec<_>>(),
             vec![&refresh_token_digest(rt1)]
         );
     }
@@ -7731,21 +7484,18 @@ mod tests {
     async fn spent_refresh_token_history_is_bounded_and_deduplicated() {
         let a = AuthClient::new("https://x.supabase.co", "anon").unwrap();
         for i in 0..(SPENT_REFRESH_TOKEN_HISTORY + 4) {
-            a.inner.remember_spent_refresh_token(&format!("t{i}"));
+            a.remember_spent_refresh_token(&format!("t{i}"));
         }
-        a.inner.remember_spent_refresh_token("t19");
-        a.inner.remember_spent_refresh_token("t5");
-        assert_eq!(
-            a.inner.spent_refresh_tokens().len(),
-            SPENT_REFRESH_TOKEN_HISTORY
-        );
+        a.remember_spent_refresh_token("t19");
+        a.remember_spent_refresh_token("t5");
+        assert_eq!(a.spent_refresh_tokens().len(), SPENT_REFRESH_TOKEN_HISTORY);
         // The oldest four fell out; the rest are still known.
         for i in 0..4 {
-            assert!(!a.inner.is_spent_refresh_token(&format!("t{i}")), "t{i}");
+            assert!(!a.is_spent_refresh_token(&format!("t{i}")), "t{i}");
         }
         for i in 4..(SPENT_REFRESH_TOKEN_HISTORY + 4) {
-            assert!(a.inner.is_spent_refresh_token(&format!("t{i}")), "t{i}");
+            assert!(a.is_spent_refresh_token(&format!("t{i}")), "t{i}");
         }
-        assert!(!a.inner.is_spent_refresh_token("t99"));
+        assert!(!a.is_spent_refresh_token("t99"));
     }
 }

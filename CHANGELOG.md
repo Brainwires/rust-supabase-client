@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-12
+
+### Added
+
+- auth: `ManagedOAuthGrant` (module `oauth_grant`), a managed OAuth 2.1 grant for third-party clients of a Supabase project, on the same token state machine as `AuthClient`'s session. `ManagedOAuthGrant::builder(project_url, client_id)` / `builder_for(&auth, client_id)` / `from_code_exchange(&auth, params)`, then `.client_secret()`, `.client_auth(OAuthClientAuth)` (default `Basic` with a secret, `None` without), `.tokens()`, `.persist(callback)` (any `TokenPersister`; an async closure taking `OAuthTokens`) or `.store(Arc<dyn SessionStore>, key)`, `.refresh_margin()` (default 60 s), `.auto_refresh(bool)` / `.auto_refresh_config()`. `access_token()` refreshes single-flight within the margin; new tokens are persisted before they are handed out (a failed persist fails that call, holds the tokens and saves them again on the next call, never re-sending the spent refresh token); `invalidate()` forces the next refresh; `set_tokens()`; `tokens()`; `on_change()` (`OAuthGrantEvent::TokenRefreshed` / `Revoked { reason }`); `is_revoked()`. A terminal rejection (`refresh_token_already_used`, `refresh_token_not_found`, `session_not_found`, `session_expired`, `user_banned`, `invalid_grant`, `invalid_client`, `unauthorized_client`, in GoTrue's or the RFC 6749 error shape) revokes the grant: every call then fails with `AuthError::GrantRevoked` without a request until new tokens are set. Transient failures keep serving the unexpired token. A rejected client authentication (`invalid_credentials`, `invalid_client`, any other 401) fails with `AuthError::OAuthClientAuthFailed` at once, for every caller waiting on that request; the tokens are kept (not revoked) and nothing retries on its own (auto-refresh pauses) until the next `access_token()`, `invalidate()` or `set_tokens()`. GoTrue has no client-side token revocation endpoint, so there is no `revoke()`; a user ends a grant with `oauth_revoke_grant`.
+- auth: `OAuthTokens`, the persisted token record of a grant (serde, redacted `Debug`, `TryFrom<OAuthTokenResponse>`), and the `TokenPersister` trait.
+- auth: `OAuthClientAuth` (`Basic` / `Post` / `None`, the RFC 7591 `token_endpoint_auth_method` values `client_secret_basic` / `client_secret_post` / `none`). `CreateOAuthClientParams` and `UpdateOAuthClientParams` gain `token_endpoint_auth_method`, `OAuthClient::client_auth()` reads it back, `OAuthTokenExchangeParams::client_auth()` chooses the method of `oauth_token_exchange`, and `AuthClient::oauth_token_refresh_with_client_auth` is `oauth_token_refresh` with a method. `Basic` sends `Authorization: Basic` with the id and secret form-urlencoded (RFC 6749 §2.3.1) and neither in the body. Without a method the stateless functions behave as before (credentials in the form body), which GoTrue rejects for clients registered with its default `client_secret_basic`.
+- auth: `AuthError::RefreshTokenAlreadyUsed`, `AuthError::GrantRevoked` and `AuthError::OAuthClientAuthFailed`.
+
+### Changed
+
+- auth: `AuthClient::oauth_token_refresh` remembers the OAuth refresh tokens it rotated (the last 64, per client, shared with grants built by `builder_for`) and fails with `AuthError::RefreshTokenAlreadyUsed`, without sending a request, when given one again. GoTrue tolerates a reused token for a short window so a client that lost a response can retry; a client that rotated the token did not lose the response, so the guard is stricter on purpose.
+
+- auth: the session subsystem of `AuthClient` (stored session, single-flight refresh, spent refresh tokens, lazy storage load, auto-refresh loop) now runs on a Sans-IO token state machine driven by one background task per client, replacing the session `RwLock`, the refresh lock, the spent-token mutex, the auto-refresh task state and the lazy-init cell. The public API is unchanged and session behaviour is identical: the existing hardening, live and wasm suites pass unmodified.
+
+### Deprecated
+
+- auth: `AuthClient::oauth_revoke_token`. Supabase Auth has no RFC 7009 `/oauth/revoke` endpoint, so it always failed with 404. Use `oauth_revoke_grant` (the user revokes the client's grant); a `ManagedOAuthGrant` reports `Revoked` on its next refresh. Removal is planned for 0.6.0.
+
+### Fixed
+
+- auth: `clear_session()` (or a `sign_out()` of the stored token) called while the session was still being loaded from the `SessionStore` no longer loses to the load: the loaded session is discarded instead of being installed after the clear and resurrecting the signed-out user.
+
+### Tests and CI
+
+- auth: the token state machine is tested deterministically on a virtual wall clock (73 session and grant scenario tests, ports of the `AuthClient` session and hardening tests, also run on wasm32 in Node with `make wasm-test-auth-machine`) and by a whole-machine model-based property test over random interleavings of commands, refresh / storage / persist outcomes and clock movements, checking the machine's invariants after every step plus a determinism replay. CI runs it at 20,000 cases (`make test-auth-machine-proptest`, in the machine proptest job), and cargo-mutants covers `src/token_machine` nightly (`auth-token-machine`).
+- auth: `tests/oauth_grant.rs` (wiremock) is part of the offline integration tests and of `make coverage-ci`.
+- auth: the native-only dev-dependencies (tokio, wiremock, proptest, totp-rs, uuid) moved to the non-wasm32 dev-dependency table, and the unit test modules that need them are compiled on native targets only, so `cargo test -p supabase-client-auth --lib --target wasm32-unknown-unknown` builds.
+- Design notes: `docs/design/auth-sans-io-plan.md` and `auth-sans-io-types.md`.
+
 ## [0.5.2] - 2026-12-12
 
 ### Added

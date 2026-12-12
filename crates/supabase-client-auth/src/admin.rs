@@ -542,7 +542,7 @@ fn link_page(target: &str) -> Option<u32> {
         .and_then(|(_, v)| v.trim().parse().ok())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))] // tokio / wiremock: native-only dev-dependencies
 mod tests {
     use base64::Engine;
     use serde_json::{json, Value};

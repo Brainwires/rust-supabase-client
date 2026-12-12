@@ -4011,6 +4011,7 @@ async fn oauth_token_refresh_error() {
     );
 }
 
+#[allow(deprecated)] // oauth_revoke_token is deprecated (no such endpoint)
 #[tokio::test]
 async fn oauth_revoke_token_form_and_error() {
     let s = MockServer::start().await;

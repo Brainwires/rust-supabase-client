@@ -1,6 +1,6 @@
 .PHONY: test coverage coverage-html coverage-lcov coverage-summary clean-coverage \
        wasm wasm-web wasm-node clean-wasm wasm-test wasm-test-only wasm-test-machine \
-       test-machine-proptest \
+       wasm-test-auth-machine test-machine-proptest test-auth-machine-proptest \
        ci-offline fmt-check clippy clippy-wasm test-offline test-offline-integration docs \
        coverage-ci deny audit \
        live live-build live-test live-auth live-functions live-realtime live-storage \
@@ -25,7 +25,7 @@ coverage-ci:
 	cargo llvm-cov $(COV_FLAGS) --all-features --locked \
 		--lib --test session_token --test security_regressions \
 		--test wiremock_tests --test protocol_regressions --test offline \
-		--test hardening \
+		--test hardening --test oauth_grant \
 		--fail-under-lines $(COV_FAIL_UNDER_LINES) \
 		--lcov --output-path coverage/lcov.info
 
@@ -84,6 +84,13 @@ wasm-test-machine:
 		cargo test --locked --target wasm32-unknown-unknown \
 		-p supabase-client-realtime --all-features --lib machine
 
+# The same for the auth token machine's scenario tests (same requirements;
+# its proptests and the native-only unit test modules are cfg'd out).
+wasm-test-auth-machine:
+	CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$(WASM_BINDGEN_TEST_RUNNER) \
+		cargo test --locked --target wasm32-unknown-unknown \
+		-p supabase-client-auth --all-features --lib token_machine
+
 # Clean WASM output
 clean-wasm:
 	rm -rf pkg/
@@ -93,7 +100,7 @@ clean-wasm:
 # Offline integration tests: wiremock / in-process servers, no Supabase stack.
 OFFLINE_TESTS = --test session_token --test security_regressions \
 	--test wiremock_tests --test protocol_regressions --test derive_table \
-	--test offline --test derive_ui --test hardening
+	--test offline --test derive_ui --test hardening --test oauth_grant
 
 # Everything the offline CI jobs check (fmt, clippy, clippy wasm32, tests, docs).
 ci-offline: fmt-check clippy clippy-wasm test-offline docs
@@ -132,6 +139,12 @@ test-machine-proptest:
 	PROPTEST_CASES=$(MACHINE_PROPTEST_CASES) CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true \
 		CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true \
 		cargo test --locked --release -p supabase-client-realtime --all-features --lib machine
+
+# The auth token machine's property tests, the same way.
+test-auth-machine-proptest:
+	PROPTEST_CASES=$(MACHINE_PROPTEST_CASES) CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true \
+		CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true \
+		cargo test --locked --release -p supabase-client-auth --all-features --lib token_machine
 
 # Advisories, licenses, bans and sources (deny.toml).
 deny:

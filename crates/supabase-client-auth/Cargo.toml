@@ -57,9 +57,19 @@ tempfile = { version = "3", optional = true }
 [dev-dependencies]
 # PEM decoding of the fixed RSA test key (tests sign tokens to verify).
 rsa = { version = "0.10", default-features = false, features = ["pkcs1v15", "encoding"] }
+serde_json.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+# Runs the token machine's deterministic scenario tests on wasm32 under Node
+# (`make wasm-test-machine`).
+wasm-bindgen-test = "0.3"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# The integration suites and the native unit tests (a runtime, HTTP mocks).
 tokio = { workspace = true, features = ["full"] }
 totp-rs = "6"
 # Random file names in the `FileStore` tests.
 uuid.workspace = true
 wiremock.workspace = true
-serde_json.workspace = true
+# Model-based property tests of the token state machine (`src/token_machine`).
+proptest = "1"

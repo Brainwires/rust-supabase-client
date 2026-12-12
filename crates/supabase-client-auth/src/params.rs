@@ -896,6 +896,11 @@ pub struct CreateOAuthClientParams {
     /// Space-separated OAuth scopes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    /// How the client authenticates at the token endpoint. GoTrue's default
+    /// for a confidential client is [`OAuthClientAuth::Basic`](crate::OAuthClientAuth::Basic); `None` (the
+    /// method) registers a public client.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_endpoint_auth_method: Option<crate::types::OAuthClientAuth>,
 }
 
 impl CreateOAuthClientParams {
@@ -908,7 +913,14 @@ impl CreateOAuthClientParams {
             grant_types: None,
             response_types: None,
             scope: None,
+            token_endpoint_auth_method: None,
         }
+    }
+
+    /// Set the token endpoint authentication method.
+    pub fn token_endpoint_auth_method(mut self, method: crate::types::OAuthClientAuth) -> Self {
+        self.token_endpoint_auth_method = Some(method);
+        self
     }
 
     /// Set the client URI.
@@ -955,6 +967,9 @@ pub struct UpdateOAuthClientParams {
     /// OAuth grant types the client may use.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grant_types: Option<Vec<OAuthClientGrantType>>,
+    /// How the client authenticates at the token endpoint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_endpoint_auth_method: Option<crate::types::OAuthClientAuth>,
 }
 
 impl UpdateOAuthClientParams {
@@ -990,6 +1005,12 @@ impl UpdateOAuthClientParams {
     /// Set the grant types.
     pub fn grant_types(mut self, types: Vec<OAuthClientGrantType>) -> Self {
         self.grant_types = Some(types);
+        self
+    }
+
+    /// Set the token endpoint authentication method.
+    pub fn token_endpoint_auth_method(mut self, method: crate::types::OAuthClientAuth) -> Self {
+        self.token_endpoint_auth_method = Some(method);
         self
     }
 }
@@ -1070,6 +1091,11 @@ pub struct OAuthTokenExchangeParams {
     pub client_secret: Option<String>,
     /// PKCE code verifier matching the challenge sent at authorization.
     pub code_verifier: Option<String>,
+    /// How the client authenticates. `None` (the default) keeps the
+    /// original behaviour: `client_id`, and `client_secret` if set, in the
+    /// form body. Set [`OAuthClientAuth::Basic`](crate::OAuthClientAuth::Basic)
+    /// for a client registered with GoTrue's default `client_secret_basic`.
+    pub client_auth: Option<crate::types::OAuthClientAuth>,
 }
 
 impl fmt::Debug for OAuthTokenExchangeParams {
@@ -1080,6 +1106,7 @@ impl fmt::Debug for OAuthTokenExchangeParams {
             .field("client_id", &self.client_id)
             .field("client_secret", &redact_opt(&self.client_secret))
             .field("code_verifier", &redact_opt(&self.code_verifier))
+            .field("client_auth", &self.client_auth)
             .finish()
     }
 }
@@ -1093,7 +1120,15 @@ impl OAuthTokenExchangeParams {
             client_id: client_id.to_string(),
             client_secret: None,
             code_verifier: None,
+            client_auth: None,
         }
+    }
+
+    /// Choose how the client authenticates (see
+    /// [`client_auth`](Self::client_auth)).
+    pub fn client_auth(mut self, method: crate::types::OAuthClientAuth) -> Self {
+        self.client_auth = Some(method);
+        self
     }
 
     /// Set the client secret (for confidential clients).

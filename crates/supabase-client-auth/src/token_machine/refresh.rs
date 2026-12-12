@@ -1,0 +1,635 @@
+//! The single-flight refresh.
+//!
+//! The old client serialized refreshes on a fair tokio `Mutex`
+//! (`refresh_lock`): one caller at a time held it across its HTTP request,
+//! and every other caller waited in arrival order and then ran *its own*
+//! decision against the state the previous holder had committed
+//! (`refresh_stored_session_locked`, `refresh_session`'s three arms). This
+//! module is that lock as data: [`Flight`] is the holder, [`Waiter`]s are the
+//! queue, and [`TokenMachine::drain`] is the handover. On a successful
+//! refresh every waiter of the stored chain finds the token rotated and gets
+//! the new tokens without a request; after a transient failure the next
+//! waiter sends its own request, as before.
+//!
+//! For grants the lock is also held while the refresh result is persisted
+//! (`Stage::Persisting`): the new tokens become visible, and are handed
+//! out, only once the driver reports the persist succeeded (brief §4).
+
+use std::fmt;
+
+use tracing::{debug, info, warn};
+
+use super::{
+    fill_expires_at, is_expired, should_refresh, AttemptId, AuthChangeEvent, AuthError, Held, Now,
+    OpId, OpOk, Output, PersistId, RefreshError, TokenKind, TokenMachine, TokenSet,
+};
+use crate::error::AuthErrorCode;
+
+/// Who asked for a refresh of the stored chain, and so how its outcome is
+/// turned into a completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Path {
+    /// `get_session()`: `NoSession` is `Ok(None)`; another error returns the
+    /// stored tokens if they have not expired.
+    GetSession(OpId),
+    /// `refresh_current_session()`: errors as they are.
+    RefreshCurrent(OpId),
+    /// `refresh_session(token)` on the stored or a spent token: errors as
+    /// they are.
+    RefreshWith(OpId),
+    /// The `InitialSession` read: never fails, falls back to the stored
+    /// tokens.
+    InitialSession(OpId),
+    /// `OAuthGrant::access_token()`: the stored token is returned on a
+    /// transient failure while it has not expired and was not invalidated.
+    AccessToken(OpId),
+    /// `recover_session`'s refresh of the loaded tokens: the outcome is
+    /// logged and initialization completes.
+    Recover,
+    /// The auto-refresh loop (this generation of it): the outcome drives
+    /// the backoff counters.
+    Auto(u64),
+}
+
+impl Path {
+    /// The caller's operation, if a caller is waiting.
+    pub(crate) fn op(&self) -> Option<OpId> {
+        match self {
+            Path::GetSession(op)
+            | Path::RefreshCurrent(op)
+            | Path::RefreshWith(op)
+            | Path::InitialSession(op)
+            | Path::AccessToken(op) => Some(*op),
+            Path::Recover | Path::Auto(_) => None,
+        }
+    }
+}
+
+/// A caller waiting for the single-flight lock.
+#[derive(Clone)]
+pub(crate) enum Waiter {
+    /// `refresh_stored_session_locked(used)`: refresh the stored chain if
+    /// its token is still `used`; if it was rotated meanwhile, the stored
+    /// tokens are the answer; if it is gone, `NoSession`.
+    Stored {
+        /// The refresh token the caller saw.
+        used: String,
+        /// Who is asking.
+        path: Path,
+    },
+    /// `refresh_session(token)`'s decision, made once the lock is held.
+    With {
+        /// The caller.
+        op: OpId,
+        /// The token the caller holds.
+        token: String,
+    },
+}
+
+impl fmt::Debug for Waiter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Waiter::Stored { path, .. } => f
+                .debug_struct("Stored")
+                .field("used", &"[redacted]")
+                .field("path", path)
+                .finish(),
+            Waiter::With { op, .. } => f
+                .debug_struct("With")
+                .field("op", op)
+                .field("token", &"[redacted]")
+                .finish(),
+        }
+    }
+}
+
+/// The holder of the lock: what the in-flight request is for.
+#[derive(Clone)]
+pub(crate) enum Holder {
+    /// A refresh of the stored chain's `used` token.
+    Stored {
+        /// The token sent.
+        used: String,
+        /// Who asked.
+        path: Path,
+    },
+    /// `refresh_session`'s unknown-token arm: `token` is not the stored
+    /// chain's. Its result replaces the stored tokens; errors are returned
+    /// as they are and clear nothing.
+    Unknown {
+        /// The caller.
+        op: OpId,
+        /// The token sent.
+        token: String,
+    },
+}
+
+impl Holder {
+    /// The refresh token this request spends.
+    pub(crate) fn token(&self) -> &str {
+        match self {
+            Holder::Stored { used, .. } => used,
+            Holder::Unknown { token, .. } => token,
+        }
+    }
+
+    /// Who is waiting on this request.
+    pub(crate) fn path(&self) -> Path {
+        match self {
+            Holder::Stored { path, .. } => *path,
+            Holder::Unknown { op, .. } => Path::RefreshWith(*op),
+        }
+    }
+}
+
+impl fmt::Debug for Holder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Holder::Stored { path, .. } => f
+                .debug_struct("Stored")
+                .field("used", &"[redacted]")
+                .field("path", path)
+                .finish(),
+            Holder::Unknown { op, .. } => f
+                .debug_struct("Unknown")
+                .field("op", op)
+                .field("token", &"[redacted]")
+                .finish(),
+        }
+    }
+}
+
+/// Where the in-flight work stands.
+#[derive(Clone)]
+pub(crate) enum Stage {
+    /// The `Refresh` is out.
+    Requesting {
+        /// Its attempt.
+        attempt: AttemptId,
+        /// The token it spends (the holder's); `check_invariants` compares
+        /// it with the holder's.
+        #[cfg_attr(not(test), allow(dead_code))]
+        token: String,
+    },
+    /// Grants: the refresh produced `set`, whose `Persist` is out.
+    Persisting {
+        /// The persist.
+        id: PersistId,
+        /// The new tokens, invisible until it succeeds.
+        set: TokenSet,
+    },
+}
+
+impl fmt::Debug for Stage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Stage::Requesting { attempt, .. } => f
+                .debug_struct("Requesting")
+                .field("attempt", attempt)
+                .field("token", &"[redacted]")
+                .finish(),
+            Stage::Persisting { id, set } => f
+                .debug_struct("Persisting")
+                .field("id", id)
+                .field("set", set)
+                .finish(),
+        }
+    }
+}
+
+/// The single-flight lock, held.
+#[derive(Debug, Clone)]
+pub(crate) struct Flight {
+    /// What the request is for.
+    pub holder: Holder,
+    /// Request out, or (grants) persist out.
+    pub stage: Stage,
+}
+
+impl Flight {
+    /// The attempt of the request in flight, if the request is still out.
+    pub(crate) fn attempt(&self) -> Option<AttemptId> {
+        match &self.stage {
+            Stage::Requesting { attempt, .. } => Some(*attempt),
+            Stage::Persisting { .. } => None,
+        }
+    }
+
+    /// The persist in flight, if the refresh result is being persisted.
+    pub(crate) fn persist(&self) -> Option<PersistId> {
+        match &self.stage {
+            Stage::Requesting { .. } => None,
+            Stage::Persisting { id, .. } => Some(*id),
+        }
+    }
+}
+
+/// How a refresh of the stored chain ended, for the path that asked.
+pub(crate) enum Outcome {
+    /// The new tokens, or the newer stored tokens when the chain was rotated
+    /// or replaced meanwhile (both `Ok(session)` in the old code).
+    Tokens(TokenSet),
+    /// The tokens are gone (signed out before or during the request).
+    NoSession,
+    /// The request failed; `terminal` says whether the token was rejected
+    /// for good (for a grant whose chain was revoked by it, `err` is already
+    /// the `GrantRevoked` error).
+    Failed {
+        /// The error.
+        err: AuthError,
+        /// Terminal or transient.
+        terminal: bool,
+    },
+    /// Grants: the refresh succeeded but its persist failed; the new tokens
+    /// are held back and the op fails with the persist error.
+    PersistFailed(AuthError),
+    /// Grants: the client's authentication was rejected
+    /// (`AuthError::OAuthClientAuthFailed`); the tokens are kept, the op
+    /// fails at once (no stale fallback).
+    ClientAuth(AuthError),
+}
+
+/// Classify a refresh error the way the old `is_invalid_refresh_token` did
+/// (a 400 / 401 / 403 / 404 whose code or message says the refresh token is
+/// no good), with the grant-specific rules: `unauthorized_client` is
+/// terminal too, and a rejected client authentication (`invalid_client`,
+/// GoTrue's `invalid_credentials`, or any other 401 from `/oauth/token`) is
+/// [`RefreshError::ClientAuth`]. Everything else is transient.
+pub(crate) fn classify_refresh_error(kind: TokenKind, err: AuthError) -> RefreshError {
+    if crate::client::is_invalid_refresh_token(&err) {
+        return RefreshError::Terminal(err);
+    }
+    if kind != TokenKind::OAuthGrant {
+        return RefreshError::Transient(err);
+    }
+    let code = match &err {
+        AuthError::Api {
+            error_code: Some(AuthErrorCode::Unknown(code)),
+            ..
+        } => Some(code.as_str()),
+        AuthError::Api {
+            error_code: Some(AuthErrorCode::InvalidCredentials),
+            ..
+        } => Some("invalid_credentials"),
+        _ => None,
+    };
+    match (err.status(), code) {
+        (Some(400 | 401 | 403 | 404), Some("unauthorized_client")) => RefreshError::Terminal(err),
+        (Some(400 | 401), Some("invalid_client" | "invalid_credentials")) | (Some(401), _) => {
+            RefreshError::ClientAuth(err)
+        }
+        _ => RefreshError::Transient(err),
+    }
+}
+
+impl TokenMachine {
+    /// Allocate an `AttemptId`.
+    fn next_attempt_id(&mut self) -> AttemptId {
+        let id = AttemptId(self.next_attempt);
+        self.next_attempt = self.next_attempt.wrapping_add(1);
+        id
+    }
+
+    /// Allocate a `PersistId`.
+    pub(crate) fn next_persist_id(&mut self) -> PersistId {
+        let id = PersistId(self.next_persist);
+        self.next_persist = self.next_persist.wrapping_add(1);
+        id
+    }
+
+    /// Queue a caller behind the lock and run as many decisions as the lock
+    /// allows (`refresh_lock.lock().await`).
+    pub(crate) fn enqueue(&mut self, now: Now, waiter: Waiter) {
+        self.queue.push_back(waiter);
+        self.drain(now);
+    }
+
+    /// While the lock is free, let the next waiter decide; the first one
+    /// that sends a request takes the lock.
+    fn drain(&mut self, now: Now) {
+        while self.flight.is_none() {
+            let Some(waiter) = self.queue.pop_front() else {
+                break;
+            };
+            match waiter {
+                Waiter::Stored { used, path } => self.decide_stored(now, used, path),
+                Waiter::With { op, token } => self.decide_with(now, op, token),
+            }
+        }
+    }
+
+    /// `refresh_stored_session_locked(used)`, lock held.
+    fn decide_stored(&mut self, now: Now, used: String, path: Path) {
+        let outcome = match &self.tokens {
+            None => Some(Outcome::NoSession),
+            Some(set) if set.refresh_token != used => Some(Outcome::Tokens(set.clone())),
+            Some(_) => None,
+        };
+        if let Some(outcome) = outcome {
+            self.resolve(now, path, outcome);
+            return;
+        }
+        // Grants: after a client-authentication failure nobody re-sends the
+        // request until it is reset (a store, `Invalidate`, a new
+        // `AccessToken`): the callers queued on it fail as it did.
+        if let Some(info) = &self.client_auth_failed {
+            let err = info.to_client_auth_error();
+            self.resolve(now, path, Outcome::ClientAuth(err));
+            return;
+        }
+        // Grants: a successor whose persist failed is persisted again
+        // instead of spending the (already rotated) token once more.
+        if let Some(held) = self.held.take_if(|held| held.spent == used) {
+            self.start_persist(now, Holder::Stored { used, path }, held.set);
+            return;
+        }
+        self.start_refresh(Holder::Stored { used, path });
+    }
+
+    /// `refresh_session(token)`'s decision, lock held: the stored token
+    /// refreshes the chain; a spent one returns the stored tokens
+    /// (refreshing them with their own token if due); any other token is
+    /// sent.
+    fn decide_with(&mut self, now: Now, op: OpId, token: String) {
+        let spent = self.tokens.is_some() && self.is_spent(&token);
+        let margin = self.margin();
+        match &self.tokens {
+            Some(set) if set.refresh_token == token => {
+                self.decide_stored(now, token, Path::RefreshWith(op));
+            }
+            Some(set) if spent => {
+                if should_refresh(set, margin, now) {
+                    let used = set.refresh_token.clone();
+                    self.decide_stored(now, used, Path::RefreshWith(op));
+                } else {
+                    let current = set.clone();
+                    self.complete(op, Ok(OpOk::Tokens(current)));
+                }
+            }
+            _ => {
+                if let Some(held) = self.held.take_if(|held| held.spent == token) {
+                    self.start_persist(now, Holder::Unknown { op, token }, held.set);
+                    return;
+                }
+                self.start_refresh(Holder::Unknown { op, token });
+            }
+        }
+    }
+
+    /// Take the lock and send the request.
+    fn start_refresh(&mut self, holder: Holder) {
+        let attempt = self.next_attempt_id();
+        let token = holder.token().to_string();
+        self.flight = Some(Flight {
+            holder,
+            stage: Stage::Requesting {
+                attempt,
+                token: token.clone(),
+            },
+        });
+        self.emit(Output::Refresh {
+            attempt,
+            refresh_token: token,
+        });
+    }
+
+    /// Grants: keep the lock while `set` is persisted. A set that cannot be
+    /// serialized fails the holder at once (the tokens are held).
+    fn start_persist(&mut self, now: Now, holder: Holder, set: TokenSet) {
+        let value = match set.stored_json() {
+            Ok(json) => json,
+            Err(err) => {
+                self.held = Some(Held {
+                    spent: holder.token().to_string(),
+                    set,
+                });
+                self.resolve(
+                    now,
+                    holder.path(),
+                    Outcome::PersistFailed(AuthError::Serialization(err)),
+                );
+                return;
+            }
+        };
+        let id = self.next_persist_id();
+        self.flight = Some(Flight {
+            holder,
+            stage: Stage::Persisting { id, set },
+        });
+        self.emit(Output::Persist {
+            id,
+            value: Some(value),
+        });
+    }
+
+    /// The outcome of the request in flight.
+    pub(crate) fn on_refresh_done(
+        &mut self,
+        now: Now,
+        attempt: AttemptId,
+        result: Result<TokenSet, RefreshError>,
+    ) {
+        if self.flight.as_ref().and_then(Flight::attempt) != Some(attempt) {
+            debug!(
+                ?attempt,
+                "refresh result for an attempt nobody waits for; dropped"
+            );
+            return;
+        }
+        let Some(flight) = self.flight.take() else {
+            return;
+        };
+        match result {
+            Ok(mut set) => {
+                fill_expires_at(&mut set, now);
+                if self.kind == TokenKind::OAuthGrant {
+                    // Visible only once persisted.
+                    self.start_persist(now, flight.holder, set);
+                } else {
+                    self.commit_result(now, flight.holder, set);
+                }
+            }
+            Err(err) if err.is_client_auth() => {
+                let info = super::RevokedInfo::of(&err.into_inner());
+                match flight.holder {
+                    Holder::Stored { used, path } => {
+                        // Remembered only while the rejected chain is the
+                        // stored one.
+                        if self
+                            .tokens
+                            .as_ref()
+                            .is_some_and(|s| s.refresh_token == used)
+                        {
+                            self.client_auth_failed = Some(info.clone());
+                        }
+                        self.resolve(now, path, Outcome::ClientAuth(info.to_client_auth_error()));
+                    }
+                    Holder::Unknown { op, .. } => {
+                        self.complete(op, Err(info.to_client_auth_error()))
+                    }
+                }
+            }
+            Err(err) => {
+                let terminal = err.is_terminal();
+                let err = err.into_inner();
+                match flight.holder {
+                    Holder::Stored { used, path } => {
+                        // Terminal: the chain is cleared (session) or
+                        // revoked (grant) if it is still the one rejected.
+                        let err = if terminal {
+                            self.clear_terminal(&used, err)
+                        } else {
+                            err
+                        };
+                        self.resolve(now, path, Outcome::Failed { err, terminal });
+                    }
+                    // The token was not the stored chain's: nothing to clear.
+                    Holder::Unknown { op, .. } => self.complete(op, Err(err)),
+                }
+            }
+        }
+        self.drain(now);
+    }
+
+    /// The outcome of a grant's refresh-result persist.
+    pub(crate) fn on_persisted(&mut self, now: Now, id: PersistId, result: Result<(), AuthError>) {
+        if self.flight.as_ref().and_then(Flight::persist) != Some(id) {
+            // A session persist (fire-and-forget), or an unknown id.
+            return;
+        }
+        let Some(Flight {
+            holder,
+            stage: Stage::Persisting { set, .. },
+        }) = self.flight.take()
+        else {
+            return;
+        };
+        match result {
+            Ok(()) => self.commit_result(now, holder, set),
+            Err(err) => {
+                self.held = Some(Held {
+                    spent: holder.token().to_string(),
+                    set,
+                });
+                self.resolve(now, holder.path(), Outcome::PersistFailed(err));
+            }
+        }
+        self.drain(now);
+    }
+
+    /// Commit a refresh result (already persisted for grants) under the
+    /// "still current" checks, then resolve the holder.
+    fn commit_result(&mut self, now: Now, holder: Holder, set: TokenSet) {
+        let persist = self.kind != TokenKind::OAuthGrant;
+        match holder {
+            Holder::Stored { used, path } => {
+                let outcome = match &self.tokens {
+                    Some(s) if s.refresh_token == used => {
+                        self.commit_refresh(set.clone(), &used, persist);
+                        Outcome::Tokens(set)
+                    }
+                    // Replaced while the request was in flight: keep the
+                    // newer one.
+                    Some(s) => Outcome::Tokens(s.clone()),
+                    // Signed out while the request was in flight: do not
+                    // resurrect.
+                    None => Outcome::NoSession,
+                };
+                self.resolve(now, path, outcome);
+            }
+            Holder::Unknown { op, token } => {
+                let set = if persist {
+                    self.store_spending(now, set, AuthChangeEvent::TokenRefreshed, Some(&token))
+                } else {
+                    self.store_spending_persisted(now, set, &token)
+                };
+                self.complete(op, Ok(OpOk::Tokens(set)));
+            }
+        }
+    }
+
+    /// Turn a refresh outcome into the completion (or bookkeeping) of the
+    /// path that asked.
+    fn resolve(&mut self, now: Now, path: Path, outcome: Outcome) {
+        match path {
+            Path::GetSession(op) => {
+                let result = match outcome {
+                    Outcome::Tokens(set) => Ok(OpOk::Current(Some(set))),
+                    Outcome::NoSession => Ok(OpOk::Current(None)),
+                    Outcome::ClientAuth(err) => Err(err),
+                    Outcome::Failed { err, .. } | Outcome::PersistFailed(err) => {
+                        match &self.tokens {
+                            // The stored tokens still work while they have
+                            // not actually expired (and were not invalidated).
+                            Some(stored) if !is_expired(stored, now) && !self.invalidated => {
+                                Ok(OpOk::Current(Some(stored.clone())))
+                            }
+                            _ => Err(err),
+                        }
+                    }
+                };
+                self.complete(op, result);
+            }
+            Path::InitialSession(op) => {
+                let result = match outcome {
+                    Outcome::Tokens(set) => Some(set),
+                    Outcome::NoSession => None,
+                    // Refresh failed (network, ...): report what is stored.
+                    Outcome::Failed { .. } | Outcome::PersistFailed(_) | Outcome::ClientAuth(_) => {
+                        self.tokens.clone()
+                    }
+                };
+                self.complete(op, Ok(OpOk::Current(result)));
+            }
+            Path::RefreshCurrent(op) | Path::RefreshWith(op) => {
+                let result = match outcome {
+                    Outcome::Tokens(set) => Ok(OpOk::Tokens(set)),
+                    Outcome::NoSession => Err(self.no_tokens_error()),
+                    Outcome::Failed { err, .. }
+                    | Outcome::PersistFailed(err)
+                    | Outcome::ClientAuth(err) => Err(err),
+                };
+                self.complete(op, result);
+            }
+            Path::AccessToken(op) => {
+                let result = match outcome {
+                    Outcome::Tokens(set) => Ok(OpOk::AccessToken(set.access_token)),
+                    Outcome::NoSession => Err(self.no_tokens_error()),
+                    Outcome::Failed {
+                        err,
+                        terminal: false,
+                    } => match &self.tokens {
+                        // Transient: the stored token still works while it
+                        // has not expired (and was not invalidated).
+                        Some(s) if !is_expired(s, now) && !self.invalidated => {
+                            Ok(OpOk::AccessToken(s.access_token.clone()))
+                        }
+                        _ => Err(err),
+                    },
+                    Outcome::Failed { err, .. }
+                    | Outcome::PersistFailed(err)
+                    | Outcome::ClientAuth(err) => Err(err),
+                };
+                self.complete(op, result);
+            }
+            Path::Recover => {
+                match &outcome {
+                    Outcome::Tokens(_) | Outcome::NoSession => {}
+                    Outcome::Failed {
+                        err,
+                        terminal: true,
+                    } => {
+                        info!(error = %err, "stored auth session can no longer be refreshed");
+                    }
+                    Outcome::Failed { err, .. }
+                    | Outcome::PersistFailed(err)
+                    | Outcome::ClientAuth(err) => {
+                        warn!(error = %err, "could not refresh the stored auth session; keeping it for a later retry");
+                    }
+                }
+                self.finish_recover(now);
+            }
+            Path::Auto(generation) => self.on_auto_outcome(now, generation, &outcome),
+        }
+    }
+}
