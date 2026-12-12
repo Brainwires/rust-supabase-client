@@ -767,3 +767,201 @@ fn invalidate_and_store_lift_the_client_auth_pause() {
     let op = h.access_token();
     assert_eq!(h.expect_access_token(op), "A3");
 }
+
+/// `refresh_session(R1)` takes the unknown arm (nothing held), a store of
+/// the same tokens lands under the request, and the server then rejects R1
+/// for good: the rejection is the stored chain's and revokes the grant. The
+/// caller and the `access_token()` queued behind the request get
+/// `GrantRevoked`, and the dead token is not sent again. 0.6.0 kept the
+/// tokens, so the queued caller sent R1 once more (invariant 3).
+#[test]
+fn terminal_error_for_an_unknown_token_that_became_the_stored_one_revokes_the_grant() {
+    let mut h = Harness::grants();
+    h.grant_store_ok(grant("A0", "R0", Some(FAR_FUTURE)));
+    let op = h.access_token();
+    assert_eq!(h.expect_access_token(op), "A0");
+    let clear = h.clear();
+    h.expect_persist_none();
+    assert!(matches!(h.expect_grant_revoked(), RevokedReason::Explicit));
+    assert!(h.expect_cleared(clear));
+    h.expect_nothing();
+
+    let r = h.refresh_with("R1");
+    h.expect_refresh("R1");
+    h.grant_store_ok(grant("A1", "R1", Some(0)));
+    let access = h.access_token();
+    h.expect_nothing();
+    assert_eq!(h.m.queue().len(), 1);
+
+    h.refresh_invalid();
+    h.expect_persist_none();
+    assert!(matches!(
+        h.expect_grant_revoked(),
+        RevokedReason::Terminal(_)
+    ));
+    assert!(matches!(
+        h.expect_complete_err(r),
+        AuthError::GrantRevoked { .. }
+    ));
+    assert!(matches!(
+        h.expect_complete_err(access),
+        AuthError::GrantRevoked { .. }
+    ));
+    h.expect_nothing();
+    assert!(h.m.is_revoked());
+    assert!(h.m.tokens().is_none());
+    assert!(h.m.flight().is_none());
+    assert_eq!(h.refreshes, ["R1"], "the dead token is not sent again");
+    h.assert_all_ops_completed_once();
+}
+
+/// The same request rejected on the client's authentication pauses the
+/// stored chain, as a rejection of one of its own requests does: the
+/// auto-refresh loop ticks without refreshing until an explicit
+/// `access_token()` retries.
+#[test]
+fn client_auth_failure_for_an_unknown_token_that_became_the_stored_one_pauses_the_chain() {
+    let mut h = Harness::grants();
+    h.grant_store_ok(grant("A0", "R0", Some(FAR_FUTURE)));
+    let start = h.start_auto(fast_refresh());
+    h.expect_unit(start);
+    let op = h.access_token();
+    assert_eq!(h.expect_access_token(op), "A0");
+    let clear = h.clear();
+    h.expect_persist_none();
+    assert!(matches!(h.expect_grant_revoked(), RevokedReason::Explicit));
+    assert!(h.expect_cleared(clear));
+    h.expect_nothing();
+
+    let r = h.refresh_with("R1");
+    h.expect_refresh("R1");
+    h.grant_store_ok(grant("A1", "R1", Some(0)));
+    h.refresh_err(client_auth_error());
+    assert!(matches!(
+        h.expect_complete_err(r),
+        AuthError::OAuthClientAuthFailed { .. }
+    ));
+    h.expect_nothing();
+    assert!(h.m.client_auth_failed());
+    assert!(!h.m.is_revoked());
+    assert_eq!(h.m.tokens().unwrap().refresh_token, "R1");
+
+    for _ in 0..5 {
+        h.tick();
+        h.expect_nothing();
+    }
+    assert_eq!(h.refreshes, ["R1"]);
+
+    let op = h.access_token();
+    h.expect_refresh("R1");
+    h.refresh_ok(grant("A2", "R2", Some(FAR_FUTURE)));
+    h.expect_persist_some("A2");
+    h.persisted(Ok(()));
+    h.expect_grant_refreshed("A2");
+    assert_eq!(h.expect_access_token(op), "A2");
+    assert!(!h.m.client_auth_failed());
+    h.assert_all_ops_completed_once();
+}
+
+/// `Clear` while an unknown-token result is being persisted: when the
+/// persist completes the result is discarded (not made visible, nothing
+/// held), the caller gets `NoSession`, and storage ends empty (the clear's
+/// `Persist(None)` followed the result's `Persist`). 0.6.0 installed the
+/// result over the clear.
+#[test]
+fn clear_during_the_persist_of_an_unknown_token_result_discards_it() {
+    let mut h = Harness::grants();
+    h.grant_store_ok(grant("A0", "R0", Some(FAR_FUTURE)));
+    let op = h.access_token();
+    assert_eq!(h.expect_access_token(op), "A0");
+    let r = h.refresh_with("R-OLD");
+    h.expect_refresh("R-OLD");
+    h.refresh_ok(grant("A2", "R2", Some(FAR_FUTURE)));
+    h.expect_persist_some("A2");
+    h.expect_nothing();
+    let clear = h.clear();
+    h.expect_persist_none();
+    assert!(matches!(h.expect_grant_revoked(), RevokedReason::Explicit));
+    assert!(h.expect_cleared(clear));
+    h.expect_nothing();
+    assert!(h.storage.is_none());
+
+    h.persisted(Ok(()));
+    assert!(matches!(h.expect_complete_err(r), AuthError::NoSession));
+    h.expect_nothing();
+    assert!(h.m.tokens().is_none(), "not resurrected");
+    assert!(h.m.held().is_none());
+    assert!(h.m.flight().is_none());
+    let op = h.access_token();
+    assert!(matches!(h.expect_complete_err(op), AuthError::NoSession));
+    h.expect_nothing();
+    assert_eq!(h.refreshes, ["R-OLD"]);
+    h.assert_all_ops_completed_once();
+}
+
+/// The same when that persist fails: the result is not held for a retry
+/// either (a later `refresh_session(R-OLD)` sends the token, it does not
+/// re-persist the discarded tokens).
+#[test]
+fn clear_during_the_persist_of_an_unknown_token_result_does_not_hold_it() {
+    let mut h = Harness::grants();
+    h.grant_store_ok(grant("A0", "R0", Some(FAR_FUTURE)));
+    let op = h.access_token();
+    assert_eq!(h.expect_access_token(op), "A0");
+    let r = h.refresh_with("R-OLD");
+    h.expect_refresh("R-OLD");
+    h.refresh_ok(grant("A2", "R2", Some(FAR_FUTURE)));
+    h.expect_persist_some("A2");
+    let clear = h.clear();
+    h.expect_persist_none();
+    h.expect_grant_revoked();
+    assert!(h.expect_cleared(clear));
+    h.persisted(Err(AuthError::Storage("disk full".to_string())));
+    assert!(matches!(h.expect_complete_err(r), AuthError::NoSession));
+    h.expect_nothing();
+    assert!(h.m.held().is_none(), "a discarded result is not held");
+    let again = h.refresh_with("R-OLD");
+    h.expect_refresh("R-OLD");
+    h.expect_nothing();
+    assert_eq!(h.refreshes, ["R-OLD", "R-OLD"]);
+    h.refresh_ok(grant("A3", "R3", Some(FAR_FUTURE)));
+    h.expect_persist_some("A3");
+    h.persisted(Ok(()));
+    h.expect_grant_refreshed("A3");
+    assert_eq!(h.expect_tokens(again).access_token, "A3");
+    h.assert_all_ops_completed_once();
+}
+
+/// A revoked grant: the discarded result's caller gets `GrantRevoked`, like
+/// every other read of a revoked grant.
+#[test]
+fn clear_during_an_unknown_token_refresh_of_a_revoked_grant_fails_with_grant_revoked() {
+    let mut h = Harness::grants();
+    h.grant_store_ok(grant("A1", "R1", Some(0)));
+    let op = h.access_token();
+    h.expect_refresh("R1");
+    h.refresh_invalid();
+    h.expect_persist_none();
+    h.expect_grant_revoked();
+    assert!(matches!(
+        h.expect_complete_err(op),
+        AuthError::GrantRevoked { .. }
+    ));
+    assert!(h.m.is_revoked());
+
+    let r = h.refresh_with("R-OLD");
+    h.expect_refresh("R-OLD");
+    let clear = h.clear();
+    h.expect_persist_none();
+    h.expect_grant_revoked();
+    assert!(h.expect_cleared(clear));
+    h.refresh_ok(grant("A2", "R2", Some(FAR_FUTURE)));
+    assert!(matches!(
+        h.expect_complete_err(r),
+        AuthError::GrantRevoked { .. }
+    ));
+    h.expect_nothing();
+    assert!(h.m.tokens().is_none());
+    assert!(h.m.is_revoked());
+    h.assert_all_ops_completed_once();
+}
