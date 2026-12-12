@@ -3,6 +3,11 @@
 //! server answers, on a virtual clock, asserting the exact outputs. Each
 //! test names the test it ports in its doc comment.
 
+// On wasm32 these scenarios run under `wasm-bindgen-test` in Node
+// (`make wasm-test-machine`); the import shadows the built-in `#[test]`.
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
 use std::time::Duration;
 
 use super::harness::*;

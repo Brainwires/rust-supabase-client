@@ -269,7 +269,7 @@ impl SessionStore for FileStore {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))] // tokio / wiremock: native-only dev-dependencies
 mod tests {
     use super::*;
 

@@ -116,10 +116,11 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
   machine_proptest:
-    name: Realtime machine proptests (20k cases)
-    # The machine's model-based property tests at PROPTEST_CASES=20000 (the
-    # `test` job runs them at their small local defaults). Release build with
-    # debug assertions: the run itself takes seconds; the time is the build.
+    name: Machine proptests (20k cases)
+    # The Sans-IO machines' model-based property tests (the realtime machine
+    # and the auth token machine) at PROPTEST_CASES=20000 (the `test` job runs
+    # them at their small local defaults). Release build with debug
+    # assertions: each run takes seconds; the time is the build.
     needs: runners
     if: ${{ !cancelled() }}
     runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').machine_proptest || 'ubuntu-latest' }}
@@ -135,10 +136,15 @@ jobs:
       - name: Build
         run: >-
           CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true
-          cargo test --locked --release -p supabase-client-realtime --all-features --lib --no-run
-      - name: Machine proptests (PROPTEST_CASES=20000)
+          cargo test --locked --release -p supabase-client-realtime -p supabase-client-auth
+          --all-features --lib --no-run
+      - name: Realtime machine proptests (PROPTEST_CASES=20000)
         timeout-minutes: 5
         run: make test-machine-proptest
+      - name: Auth token machine proptests (PROPTEST_CASES=20000)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: make test-auth-machine-proptest
 
   msrv:
     name: MSRV (1.94)
@@ -284,8 +290,9 @@ jobs:
       # node:test runs tests/wasm-node/*.test.js against in-process mock
       # servers (no Supabase stack).
       - run: make wasm-test
-      # The realtime machine's scenario tests on wasm32 (wasm-bindgen-test in
-      # Node). The runner must match the wasm-bindgen version in Cargo.lock.
+      # The realtime and auth token machines' scenario tests on wasm32
+      # (wasm-bindgen-test in Node). The runner must match the wasm-bindgen
+      # version in Cargo.lock.
       - name: wasm-bindgen version (Cargo.lock)
         id: wasm_bindgen
         run: >-
@@ -294,8 +301,11 @@ jobs:
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: wasm-bindgen@${{ steps.wasm_bindgen.outputs.version }}
-      - name: Machine scenarios on wasm32
+      - name: Realtime machine scenarios on wasm32
         run: make wasm-test-machine
+      - name: Auth token machine scenarios on wasm32
+        if: ${{ !cancelled() }}
+        run: make wasm-test-auth-machine
 
   live_integration:
     name: Live integration (supabase start)

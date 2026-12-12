@@ -43,9 +43,11 @@ jobs:
               -p supabase-client-query --all-features
               -- --lib --test wiremock_tests --test security_regressions
           - name: auth
+            # The token machine has its own entry (auth-token-machine).
             args: >-
               -p supabase-client-auth --all-features
-              -- --lib --test hardening
+              --exclude 'crates/supabase-client-auth/src/token_machine/**'
+              -- --lib --test hardening --test oauth_grant
           - name: realtime-protocol
             args: >-
               -p supabase-client-realtime --all-features
@@ -60,6 +62,13 @@ jobs:
               -p supabase-client-realtime --all-features
               --file 'crates/supabase-client-realtime/src/machine/**'
               -- --lib machine
+          - name: auth-token-machine
+            # The auth token machine, the same way (session and grant
+            # scenarios + the whole-machine model proptest).
+            args: >-
+              -p supabase-client-auth --all-features
+              --file 'crates/supabase-client-auth/src/token_machine/**'
+              -- --lib token_machine
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)

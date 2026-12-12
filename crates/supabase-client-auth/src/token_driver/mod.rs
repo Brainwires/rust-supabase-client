@@ -225,7 +225,7 @@ impl TokenDriver {
 
     /// Change the machine's state outside a command (the unit tests' spent
     /// history setup). Outputs it produces, if any, wait for the next step.
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn with_machine_mut<R>(&self, f: impl FnOnce(&mut TokenMachine) -> R) -> R {
         f(&mut self.lock().machine)
     }

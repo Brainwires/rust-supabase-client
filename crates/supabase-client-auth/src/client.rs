@@ -2780,7 +2780,7 @@ fn assurance_level_from_claims(
 /// White-box views of the token machine for the unit tests (the
 /// behaviour-level tests below reach the machine only through the public
 /// API; these let them wait for, and assert on, its internal state).
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))] // tokio / wiremock: native-only dev-dependencies
 impl AuthClient {
     /// A refresh request is in flight (callers may be queued behind it).
     fn refresh_in_flight(&self) -> bool {
@@ -2817,7 +2817,7 @@ impl AuthClient {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))] // tokio / wiremock: native-only dev-dependencies
 mod tests {
     use super::*;
     use crate::token_machine::{refresh_token_digest, SPENT_REFRESH_TOKEN_HISTORY};

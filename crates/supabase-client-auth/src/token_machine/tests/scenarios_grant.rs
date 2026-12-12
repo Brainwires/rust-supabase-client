@@ -4,6 +4,11 @@
 //! grant, transient failures backing off while the old token is served,
 //! and persist-before-visible, including a failed persist.
 
+// On wasm32 these scenarios run under `wasm-bindgen-test` in Node
+// (`make wasm-test-machine`); the import shadows the built-in `#[test]`.
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
 use super::harness::*;
 use crate::error::{AuthError, AuthErrorCode};
 use crate::token_machine::{classify_refresh_error, RefreshError, RevokedReason, TokenKind};

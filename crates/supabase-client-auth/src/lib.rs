@@ -34,6 +34,20 @@
 //! refreshes in the background. Subscribe with `on_auth_state_change()`;
 //! the first event is always `InitialSession`.
 //!
+//! The session (and every [`ManagedOAuthGrant`]) runs on a Sans-IO token
+//! state machine, driven by one background task per client that performs
+//! the HTTP, storage and timer work it asks for; the machine itself is
+//! tested deterministically on a virtual clock.
+//!
+//! # Third-party OAuth clients
+//!
+//! [`ManagedOAuthGrant`] keeps an OAuth 2.1 grant of a third-party client of
+//! a Supabase project fresh: `access_token()` refreshes single-flight
+//! against `/oauth/token` within a margin of expiry, persists the rotated
+//! tokens before handing them out, and revokes the grant on a terminal
+//! rejection. Build one with [`ManagedOAuthGrant::builder`] or
+//! [`ManagedOAuthGrant::builder_for`].
+//!
 //! # Verified claims
 //!
 //! `get_claims()` returns the claims of an access token after checking it:
@@ -58,7 +72,8 @@ pub mod store;
 /// Response and data types returned by GoTrue.
 pub mod types;
 
-#[cfg(test)]
+// Used by the native-only test modules (client, admin).
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod test_support;
 /// The driver that runs the token machine for an [`AuthClient`]: one task
 /// per client doing the I/O the machine asks for (phase 2 of
@@ -168,7 +183,7 @@ impl ClientBuilderAuthExt for ClientBuilder {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))] // tokio / wiremock: native-only dev-dependencies
 mod tests {
     use super::*;
     use supabase_client_core::config::SupabaseConfig;

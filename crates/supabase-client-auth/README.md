@@ -56,6 +56,19 @@ let grant = ManagedOAuthGrant::builder_for(&auth, "client-id")
 let token = grant.access_token().await?; // refreshed single-flight within 60 s of expiry
 ```
 
+## Architecture
+
+The session subsystem of `AuthClient` (stored session, single-flight
+refresh, spent refresh tokens, lazy storage load, auto-refresh) and
+`ManagedOAuthGrant` run on one Sans-IO token state machine: a pure,
+synchronous state machine that takes commands, I/O results and the current
+time and returns the I/O to perform, driven by one background task per
+client that does the HTTP, storage and timer work. Because the machine does
+no I/O and reads no clock, it is tested deterministically on a virtual
+clock: scenario tests (also run on wasm32 in Node) and a model-based
+property test over random interleavings of commands, server answers and
+clock jumps. Design notes: `docs/design/auth-sans-io-plan.md`.
+
 ## Cargo features
 
 | Feature | Default | Description |
