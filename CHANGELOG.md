@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-12
+
 ### Migration notes
 
 - Rust 1.94 or newer is required (sqlx 0.9). With `direct-sql`, depend on `sqlx = "0.9"` yourself when you pass in or use a `PgPool`; in sqlx 0.9 `sqlx::query(..)` and friends take only `&'static str` or `sqlx::AssertSqlSafe(..)` for your own dynamic statements (the client's query builders need no change on your side).
