@@ -11,10 +11,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - realtime: `subscribe()` now connects on its own. Code that calls `connect()` first keeps working unchanged. Code that relied on `subscribe()` failing with `ConnectionClosed` while the client is not connected (never connected, after `disconnect()`, or after the reconnect gave up) must opt out with `RealtimeConfig::with_auto_connect(false)` (or `config.auto_connect = false`).
 - realtime: `ChannelState::Leaving` is gone; drop it from `match` arms (it was never entered since 0.5.1).
+- wasm: in a browser the session is now persisted in `window.localStorage` (key `sb-<project-ref>-auth-token`, the same as supabase-js) and synced across tabs by default. A page that must not persist the session passes `WasmSupabaseClient.withOptions(url, key, { auth: { persistSession: false } })`. Node.js and other environments without `localStorage` keep the session in memory as before.
+
+### Added
+
+- auth: cross-tab / cross-process session sync, the lockless scheme of auth-js 2.107+ (no Web Locks): `AuthClientOptions::cross_tab(bool)` (field `cross_tab: Option<bool>`; default follows the store's new `SessionStore::is_shared()`, `true` for `LocalStorageStore` and `FileStore`, `false` for `MemoryStore`). In cross-tab mode a refresh result is committed only if storage still holds the refresh token the request spent, and a terminal rejection clears the session only if storage still holds the rejected chain; otherwise the result is discarded and the session in storage is adopted (reported to the subscribers as `SignedIn` / `SignedOut`, never written back). Costs one storage read per commit. `AuthClient::cross_tab()` reports the mode.
+- auth: `AuthClient::reload_session()`: read the `SessionStore` again after the first load and adopt what another client (tab, process) wrote there, then refresh if due; `initialize()` still reads once.
+- auth: `SessionStore::is_shared()` (default `false`): a store other clients write too says so and turns cross-tab mode on by default (`FileStore` and `LocalStorageStore` do).
+- auth (wasm32): `LocalStorageStore`, a `SessionStore` on `window.localStorage` (`LocalStorageStore::new()` fails with `AuthError::Storage` where there is no window, e.g. Node.js; `is_available()`), and the browser side of cross-tab mode: a `BroadcastChannel` named after the storage key posts this client's session events as `{ event, session }` (the auth-js message shape, so supabase-js tabs on the same key interoperate) and adopts received ones without re-posting them, and a `visibilitychange` listener pauses auto-refresh in a hidden tab and makes a tab that becomes visible re-read storage (and refresh if due), announcing the stored session as `SignedIn` like auth-js; a client created in a hidden tab starts paused (the visibility state is sampled at construction, as auth-js does in `initialize()`). Both are torn down when the client is dropped.
+- wasm: `WasmSupabaseClient.withOptions(url, key, { auth: { persistSession, storageKey, crossTab, autoRefreshToken, flowType } })` (`ClientOptions` / `AuthOptions` in the TypeScript declarations), and on `WasmAuthClient`: `onAuthStateChange(callback)` (first `INITIAL_SESSION`, then every event including those adopted from other tabs; returns a `WasmAuthSubscription` with `unsubscribe()`), `initialize()`, `startAutoRefresh()`, `stopAutoRefresh()`, `isAutoRefreshRunning()`.
 
 ### Changed (breaking)
 
 - realtime: auto-connect is the default (realtime-js parity: `channel.subscribe()` connects the socket). `RealtimeConfig::new` and `RealtimeConfig::default` set `auto_connect = true`, so `subscribe()` on a client that is not connected registers the channel, opens the connection and joins once it is open; a failed connection attempt fails the subscribe with the connect error and registers nothing. `with_auto_connect(false)` restores the 0.5.x behaviour (`ConnectionClosed`, nothing registered).
+- wasm: `new WasmSupabaseClient(url, key)` persists the session in `localStorage` and syncs it across tabs when it runs in a browser (supabase-js `persistSession: true` parity); it used to keep every session in memory. `withOptions(..., { auth: { persistSession: false } })` restores the 0.5.x behaviour. Outside a browser (Node.js) nothing changes.
+- wasm: the session is refreshed in the background by default (`autoRefreshToken: true`, supabase-js parity): `client.auth()` starts the loop `startAutoRefresh()` starts (30 s checks, 90 s margin; paused while the tab is hidden in cross-tab mode). It used to run only after an explicit `startAutoRefresh()`. `withOptions(..., { auth: { autoRefreshToken: false } })` keeps it off; `auth.free()` / `client.free()` stop it. As in auth-js, the refresh timer is unref'd in Node.js and Deno (`timeout.unref()` / `Deno.unrefTimer`), so a client that is never freed does not keep the process alive.
+- auth: `FileStore::is_shared()` is `true`, so an `AuthClient` on a `FileStore` runs in cross-tab mode by default: several processes sharing one session file (CLI invocations, a daemon and a CLI) have the same stale-writer hazard as browser tabs. Cost: one extra file read per refresh commit and per terminal rejection; no behaviour change otherwise (there is no broadcast on native; `reload_session()` is the other half). `AuthClientOptions::cross_tab(false)` opts out.
 
 ### Removed
 
@@ -24,6 +36,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - realtime: `RealtimeClient::connect()` called while another `connect()`, or a connection started by `subscribe()`, is being opened now waits for that connection and returns its outcome: `Ok(())` once it is open, the connect error if it fails, `ConnectionClosed` if `disconnect()` abandons it. It used to return `Ok(())` at once. `connect()` while connected, or while the client reconnects on its own (during a backoff or an attempt), is still an immediate `Ok(())` no-op.
+
+### Fixed
+
+- auth: a client that fell behind another client's refresh-token rotation on a shared store (a second browser tab, two rotations behind) got `refresh_token_already_used` and removed the stored session, signing the other tab out. In cross-tab mode (the default on `LocalStorageStore`) the rejection is checked against a fresh storage read: when storage holds another chain, that chain is adopted and nothing is cleared.
+
+### Tests and CI
+
+- auth: 46 cross-tab scenario tests (`src/token_machine/tests/scenarios_sync.rs`: adopted events, reload, visibility, the commit guard, the stale-tab hazard above), also run on wasm32 in Node, where `make wasm-test-auth-machine` now runs the auth crate's whole `--lib` (the cross-tab component's tests included); the whole-machine property test now runs session machines in cross-tab mode at random with another tab's events, reloads, visibility changes and storage changing behind the machine's back, checking that a guarded result never commits or clears before the storage read, that a terminal rejection never deletes a chain storage replaced, and the usual exactly-once and replay-determinism invariants.
+- wasm: `tests/wasm-node/auth.test.js` covers `withOptions`, `onAuthStateChange`, `initialize`, the auto-refresh default and controls, and cross-tab sync between two clients of one Node process over a real `BroadcastChannel` (Node has no `localStorage`, so the shared-storage half is covered by the Rust scenarios; no headless-browser run).
 
 ## [0.5.3] - 2026-12-12
 

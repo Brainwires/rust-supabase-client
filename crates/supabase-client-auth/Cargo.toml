@@ -13,6 +13,8 @@ categories = ["authentication", "web-programming::http-client"]
 
 [package.metadata.docs.rs]
 all-features = true
+# wasm32 too: `LocalStorageStore` and the cross-tab notes exist only there.
+targets = ["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
@@ -53,6 +55,17 @@ ed25519-dalek = { version = "3", default-features = false, optional = true }
 tokio = { workspace = true, features = ["rt", "time"] }
 # `FileStore` writes through an exclusively created, randomly named temp file.
 tempfile = { version = "3", optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# `LocalStorageStore` (window.localStorage) and cross-tab mode: the
+# BroadcastChannel the tabs share session events on, and the
+# `visibilitychange` listener that pauses auto-refresh in hidden tabs.
+wasm-bindgen.workspace = true
+js-sys.workspace = true
+web-sys = { workspace = true, features = [
+    "Window", "Storage", "BroadcastChannel", "MessageEvent", "Document",
+    "VisibilityState", "EventTarget",
+] }
 
 [dev-dependencies]
 # PEM decoding of the fixed RSA test key (tests sign tokens to verify).

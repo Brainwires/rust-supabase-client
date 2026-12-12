@@ -57,9 +57,23 @@ pub(crate) struct AutoRefresh {
     task: Option<Task>,
     /// The next generation.
     next_generation: u64,
+    /// The tab is hidden (`TokenMachine::visibility(false)`): no loop runs
+    /// until it is visible again, as auth-js stops its ticker on hidden
+    /// tabs. The configuration is kept; a store does not resume the loop
+    /// while hidden.
+    hidden: bool,
 }
 
 impl AutoRefresh {
+    /// No configuration, no loop; `hidden` says whether the tab starts
+    /// hidden (nothing spawns until `set_hidden(false)`).
+    pub(crate) fn new(hidden: bool) -> Self {
+        Self {
+            hidden,
+            ..Self::default()
+        }
+    }
+
     /// The configured margin, if any.
     pub(crate) fn margin(&self) -> Option<Duration> {
         self.config.as_ref().map(|c| c.refresh_margin)
@@ -68,6 +82,22 @@ impl AutoRefresh {
     /// `is_auto_refresh_running()`.
     pub(crate) fn is_running(&self) -> bool {
         self.task.is_some()
+    }
+
+    /// Whether the loop is paused because the tab is hidden.
+    #[cfg(test)]
+    pub(crate) fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+
+    /// Another client refreshed or signed in (auth-js clears its cached
+    /// refresh failure on `TOKEN_REFRESHED` / `SIGNED_IN` from another
+    /// tab): a running loop's back-off is over.
+    pub(crate) fn reset_backoff(&mut self) {
+        if let Some(task) = self.task.as_mut() {
+            task.failures = 0;
+            task.skipped = 0;
+        }
     }
 
     /// The running loop.
@@ -114,8 +144,13 @@ impl AutoRefresh {
         }
     }
 
-    /// `spawn_auto_refresh`: a fresh loop, sleeping its first tick.
+    /// `spawn_auto_refresh`: a fresh loop, sleeping its first tick. Nothing
+    /// is spawned while the tab is hidden (the loop starts when it is
+    /// visible again).
     fn spawn(&mut self, now: Now, config: AutoRefreshConfig) {
+        if self.hidden {
+            return;
+        }
         let generation = self.next_generation;
         self.next_generation = generation.wrapping_add(1);
         let until = deadline(now, config.check_interval);
@@ -182,6 +217,18 @@ impl TokenMachine {
             if let Some(config) = self.auto.config.clone() {
                 self.auto.spawn(now, config);
             }
+        }
+    }
+
+    /// The tab was hidden or shown: a hidden tab runs no loop (one in
+    /// flight finishes, like a cancelled one); a visible tab resumes the
+    /// configured loop.
+    pub(crate) fn set_hidden(&mut self, now: Now, hidden: bool) {
+        self.auto.hidden = hidden;
+        if hidden {
+            self.auto.cancel();
+        } else {
+            self.resume_auto_refresh(now);
         }
     }
 

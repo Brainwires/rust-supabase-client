@@ -7,7 +7,8 @@ WASM/TypeScript bindings for supabase-client-sdk.
 ## Key Features
 
 - **`WasmSupabaseClient`** — main entry point with CRUD methods (`fromSelect`, `fromInsert`, `fromUpdate`, `fromDelete`) and `setAccessToken`
-- **`WasmAuthClient`** — sign up/in, sessions (`getSession`, `setSession`, `refreshSession`), OAuth URLs, password reset
+- **`WasmAuthClient`** — sign up/in, sessions (`getSession`, `setSession`, `refreshSession`, `initialize`), `onAuthStateChange`, background refresh (`startAutoRefresh` / `stopAutoRefresh`), OAuth URLs, password reset
+- Session persistence like supabase-js: in a browser the session lives in `localStorage` and is kept in sync across tabs (`BroadcastChannel`, same key and message shape as supabase-js); `WasmSupabaseClient.withOptions(url, key, { auth: { persistSession, storageKey, crossTab, autoRefreshToken, flowType } })` changes that
 - **`WasmStorageClient`** / **`WasmStorageBucket`** — bucket CRUD; upload (`Uint8Array`), download, list, move, copy, remove, signed and public URLs, signed uploads
 - **`WasmFunctionsClient`** — edge function invocation with JSON, text or binary bodies
 - **`WasmGraphqlClient`** — raw GraphQL queries returning `{ data, errors }`
@@ -54,9 +55,23 @@ const client = new WasmSupabaseClient(
   'your-anon-key'
 );
 
-// Auth: the session is shared with every other service
+// Auth: the session is shared with every other service, persisted in
+// localStorage (browser) and synced across tabs
 const auth = client.auth();
 const session = await auth.signInWithPassword('user@example.com', 'password');
+
+// Events: INITIAL_SESSION first (the stored session, refreshed if due),
+// then SIGNED_IN / TOKEN_REFRESHED / SIGNED_OUT ..., including those from
+// other tabs
+const subscription = auth.onAuthStateChange((event, session) => {
+  console.log(event, session?.user.email);
+});
+// later: subscription.unsubscribe();
+
+// The session is refreshed in the background before it expires (on by
+// default; pauses while the tab is hidden). Turn it off and on by hand:
+auth.stopAutoRefresh();
+auth.startAutoRefresh();
 
 // Query (runs as the signed-in user)
 const rows = await client.fromSelect('cities', '*');
@@ -83,6 +98,33 @@ try {
 } catch (err) {
   console.log(err.name, err.status, err.code); // "AuthApiError" 400 "invalid_credentials"
 }
+```
+
+## Session persistence and cross-tab sync
+
+`new WasmSupabaseClient(url, key)` behaves like supabase-js `createClient`
+with its default `auth` options: in a browser the session is persisted in
+`window.localStorage` under `sb-<project-ref>-auth-token`, so a page reload
+resumes the signed-in user, and every tab of the origin is kept in sync: a
+`BroadcastChannel` of the same name carries sign-in / sign-out / refresh
+events (the message shape is supabase-js's, so tabs running supabase-js on
+the same key interoperate), a tab that becomes visible re-reads storage, a
+hidden tab pauses its background refresh (`autoRefreshToken`, on by
+default), and a refresh is committed only if
+storage still holds the token it was obtained for (a tab that fell behind
+adopts the stored session instead of signing everyone out). Where there is
+no `localStorage` (Node.js, workers) the session is kept in memory.
+
+```typescript
+const client = WasmSupabaseClient.withOptions(url, key, {
+  auth: {
+    persistSession: false,     // memory only (default: true in a browser)
+    storageKey: 'my-app-auth', // default: sb-<project-ref>-auth-token
+    crossTab: true,            // default: on when persisted in localStorage
+    autoRefreshToken: false,   // default: true (supabase-js parity); see startAutoRefresh()
+    flowType: 'pkce',          // default: 'implicit'
+  },
+});
 ```
 
 ## License

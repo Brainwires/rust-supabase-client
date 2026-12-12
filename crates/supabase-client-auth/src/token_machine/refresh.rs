@@ -46,6 +46,10 @@ pub(crate) enum Path {
     /// `recover_session`'s refresh of the loaded tokens: the outcome is
     /// logged and initialization completes.
     Recover,
+    /// A reload (`Command::Reload` / tab visibility) found the re-read
+    /// tokens due: like `Recover`, the outcome is logged, and the `Reload`
+    /// callers waiting in `reload_ops` complete with the current tokens.
+    Reload,
     /// The auto-refresh loop (this generation of it): the outcome drives
     /// the backoff counters.
     Auto(u64),
@@ -60,7 +64,7 @@ impl Path {
             | Path::RefreshWith(op)
             | Path::InitialSession(op)
             | Path::AccessToken(op) => Some(*op),
-            Path::Recover | Path::Auto(_) => None,
+            Path::Recover | Path::Reload | Path::Auto(_) => None,
         }
     }
 }
@@ -159,8 +163,53 @@ impl fmt::Debug for Holder {
     }
 }
 
+/// What the commit guard holds back until storage has been read again
+/// (cross-tab mode, sessions): the refresh result, or the terminal
+/// rejection of the stored chain.
+pub(crate) enum Pending {
+    /// The server issued `set` for the holder's token.
+    Ok(TokenSet),
+    /// The server rejected the holder's token for good.
+    Terminal(AuthError),
+}
+
+impl fmt::Debug for Pending {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Pending::Ok(set) => f.debug_tuple("Ok").field(set).finish(),
+            Pending::Terminal(err) => f.debug_tuple("Terminal").field(&err.to_string()).finish(),
+        }
+    }
+}
+
+/// The commit guard (auth-js `_callRefreshToken`: snapshot storage before
+/// the request, read it again after; a changed slot discards the rotated
+/// tokens). Here the snapshot is what the machine knew it had written:
+/// the token the stored chain's request spent, or, for the unknown-token
+/// arm, the chain held when the result arrived.
+pub(crate) struct Verify {
+    /// The refresh token storage is expected to hold; `None` when nothing
+    /// was held (no guard, as in auth-js: a `null` snapshot never fires).
+    pub snapshot: Option<String>,
+    /// What is decided once storage has been read.
+    pub pending: Pending,
+    /// The `LoadStored` out was issued for this verify (or after it was
+    /// registered). A read issued earlier may predate the refresh, so its
+    /// result is not used: a new read goes out instead.
+    pub fresh: bool,
+}
+
+impl fmt::Debug for Verify {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Verify")
+            .field("snapshot", &self.snapshot.as_ref().map(|_| "[redacted]"))
+            .field("pending", &self.pending)
+            .field("fresh", &self.fresh)
+            .finish()
+    }
+}
+
 /// Where the in-flight work stands.
-#[derive(Clone)]
 pub(crate) enum Stage {
     /// The `Refresh` is out.
     Requesting {
@@ -178,6 +227,9 @@ pub(crate) enum Stage {
         /// The new tokens, invisible until it succeeds.
         set: TokenSet,
     },
+    /// Cross-tab mode: the result is in and storage is being read again
+    /// before it is committed (or clears anything).
+    Verifying(Verify),
 }
 
 impl fmt::Debug for Stage {
@@ -193,16 +245,17 @@ impl fmt::Debug for Stage {
                 .field("id", id)
                 .field("set", set)
                 .finish(),
+            Stage::Verifying(verify) => f.debug_tuple("Verifying").field(verify).finish(),
         }
     }
 }
 
 /// The single-flight lock, held.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct Flight {
     /// What the request is for.
     pub holder: Holder,
-    /// Request out, or (grants) persist out.
+    /// Request out, (grants) persist out, or (cross-tab) storage read out.
     pub stage: Stage,
 }
 
@@ -211,15 +264,24 @@ impl Flight {
     pub(crate) fn attempt(&self) -> Option<AttemptId> {
         match &self.stage {
             Stage::Requesting { attempt, .. } => Some(*attempt),
-            Stage::Persisting { .. } => None,
+            Stage::Persisting { .. } | Stage::Verifying(_) => None,
         }
     }
 
     /// The persist in flight, if the refresh result is being persisted.
     pub(crate) fn persist(&self) -> Option<PersistId> {
         match &self.stage {
-            Stage::Requesting { .. } => None,
+            Stage::Requesting { .. } | Stage::Verifying(_) => None,
             Stage::Persisting { id, .. } => Some(*id),
+        }
+    }
+
+    /// The commit guard, if the result waits for a storage read.
+    #[cfg(test)]
+    pub(crate) fn verify(&self) -> Option<&Verify> {
+        match &self.stage {
+            Stage::Verifying(verify) => Some(verify),
+            Stage::Requesting { .. } | Stage::Persisting { .. } => None,
         }
     }
 }
@@ -306,7 +368,7 @@ impl TokenMachine {
 
     /// While the lock is free, let the next waiter decide; the first one
     /// that sends a request takes the lock.
-    fn drain(&mut self, now: Now) {
+    pub(super) fn drain(&mut self, now: Now) {
         while self.flight.is_none() {
             let Some(waiter) = self.queue.pop_front() else {
                 break;
@@ -445,6 +507,9 @@ impl TokenMachine {
                 if self.kind == TokenKind::OAuthGrant {
                     // Visible only once persisted.
                     self.start_persist(now, flight.holder, set);
+                } else if self.cross_tab {
+                    // Committed only once storage has been read again.
+                    self.start_verify(flight.holder, Pending::Ok(set));
                 } else {
                     self.commit_result(now, flight.holder, set);
                 }
@@ -473,6 +538,11 @@ impl TokenMachine {
                 let terminal = err.is_terminal();
                 let err = err.into_inner();
                 match flight.holder {
+                    Holder::Stored { used, path } if terminal && self.cross_tab => {
+                        // Cleared only if storage still holds the rejected
+                        // chain (another tab may have rotated it).
+                        self.start_verify(Holder::Stored { used, path }, Pending::Terminal(err));
+                    }
                     Holder::Stored { used, path } => {
                         // Terminal: the chain is cleared (session) or
                         // revoked (grant) if it is still the one rejected.
@@ -489,6 +559,28 @@ impl TokenMachine {
             }
         }
         self.drain(now);
+    }
+
+    /// Cross-tab mode: keep the lock while storage is read again, then
+    /// decide `pending` against what it holds (`on_verify_loaded`).
+    fn start_verify(&mut self, holder: Holder, pending: Pending) {
+        let snapshot = match &holder {
+            // The request spent the stored chain's token: storage held it.
+            Holder::Stored { used, .. } => Some(used.clone()),
+            // The unknown-token arm: storage is expected to hold what the
+            // machine holds (its own last write), if anything.
+            Holder::Unknown { .. } => self.tokens.as_ref().map(|t| t.refresh_token.clone()),
+        };
+        // A read already out may predate the refresh: it is not used.
+        let fresh = self.request_load();
+        self.flight = Some(Flight {
+            holder,
+            stage: Stage::Verifying(Verify {
+                snapshot,
+                pending,
+                fresh,
+            }),
+        });
     }
 
     /// The outcome of a grant's refresh-result persist.
@@ -519,7 +611,7 @@ impl TokenMachine {
 
     /// Commit a refresh result (already persisted for grants) under the
     /// "still current" checks, then resolve the holder.
-    fn commit_result(&mut self, now: Now, holder: Holder, set: TokenSet) {
+    pub(super) fn commit_result(&mut self, now: Now, holder: Holder, set: TokenSet) {
         let persist = self.kind != TokenKind::OAuthGrant;
         match holder {
             Holder::Stored { used, path } => {
@@ -550,7 +642,7 @@ impl TokenMachine {
 
     /// Turn a refresh outcome into the completion (or bookkeeping) of the
     /// path that asked.
-    fn resolve(&mut self, now: Now, path: Path, outcome: Outcome) {
+    pub(super) fn resolve(&mut self, now: Now, path: Path, outcome: Outcome) {
         match path {
             Path::GetSession(op) => {
                 let result = match outcome {
@@ -628,6 +720,27 @@ impl TokenMachine {
                     }
                 }
                 self.finish_recover(now);
+            }
+            Path::Reload => {
+                match &outcome {
+                    Outcome::Tokens(_) | Outcome::NoSession => {}
+                    Outcome::Failed {
+                        err,
+                        terminal: true,
+                    } => {
+                        info!(error = %err, "re-read auth session can no longer be refreshed");
+                    }
+                    Outcome::Failed { err, .. }
+                    | Outcome::PersistFailed(err)
+                    | Outcome::ClientAuth(err) => {
+                        warn!(error = %err, "could not refresh the re-read auth session; keeping it for a later retry");
+                    }
+                }
+                // Like `Initialize`: the callers get what is held now.
+                let current = self.tokens.clone();
+                for op in std::mem::take(&mut self.reload_ops) {
+                    self.complete(op, Ok(OpOk::Current(current.clone())));
+                }
             }
             Path::Auto(generation) => self.on_auto_outcome(now, generation, &outcome),
         }

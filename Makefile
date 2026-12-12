@@ -84,12 +84,14 @@ wasm-test-machine:
 		cargo test --locked --target wasm32-unknown-unknown \
 		-p supabase-client-realtime --all-features --lib machine
 
-# The same for the auth token machine's scenario tests (same requirements;
-# its proptests and the native-only unit test modules are cfg'd out).
+# The same for the auth crate's wasm32 unit tests: the token machine's
+# scenario tests plus the cross-tab component's (`cross_tab`,
+# `LocalStorageStore`); the whole `--lib` runs, since the proptests and the
+# native-only unit test modules are cfg'd out on wasm32.
 wasm-test-auth-machine:
 	CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$(WASM_BINDGEN_TEST_RUNNER) \
 		cargo test --locked --target wasm32-unknown-unknown \
-		-p supabase-client-auth --all-features --lib token_machine
+		-p supabase-client-auth --all-features --lib
 
 # Clean WASM output
 clean-wasm:

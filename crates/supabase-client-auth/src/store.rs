@@ -9,9 +9,11 @@
 //! reload on wasm, resumes the signed-in user.
 //!
 //! [`MemoryStore`] is the default and forgets everything when dropped. On
-//! native targets the `file-store` feature adds [`FileStore`], a JSON file.
-//! Implement the trait yourself to persist into a keychain, a database or
-//! `localStorage`.
+//! native targets the `file-store` feature adds [`FileStore`], a JSON file;
+//! on wasm32 `LocalStorageStore` is the browser's `localStorage`.
+//! Implement the trait yourself to persist into a keychain or a database.
+//! A store other clients write too (tabs, processes) should say so with
+//! [`SessionStore::is_shared`].
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -71,6 +73,18 @@ pub trait SessionStore: MaybeSendSync + 'static {
     fn set_item<'a>(&'a self, key: &'a str, value: &'a str) -> StoreFuture<'a, ()>;
     /// Remove `key`; removing a missing key is not an error.
     fn remove_item<'a>(&'a self, key: &'a str) -> StoreFuture<'a, ()>;
+    /// Whether other clients (browser tabs, processes) may write the same
+    /// keys while this client runs. `true` turns on the client's cross-tab
+    /// mode by default (see
+    /// [`AuthClientOptions::cross_tab`](crate::AuthClientOptions::cross_tab)):
+    /// a refresh result is committed only if storage still holds the chain
+    /// it was obtained for, and a tab that falls behind adopts the stored
+    /// session instead of deleting it. `false` (the default) for a store
+    /// this client owns alone, like [`MemoryStore`]. `FileStore` and
+    /// `LocalStorageStore` are shared.
+    fn is_shared(&self) -> bool {
+        false
+    }
 }
 
 /// In-memory [`SessionStore`]; the default. Nothing survives the process.
@@ -123,6 +137,110 @@ impl<S: SessionStore> SessionStore for Arc<S> {
 
     fn remove_item<'a>(&'a self, key: &'a str) -> StoreFuture<'a, ()> {
         (**self).remove_item(key)
+    }
+
+    fn is_shared(&self) -> bool {
+        (**self).is_shared()
+    }
+}
+
+/// [`SessionStore`] on the browser's `window.localStorage` (wasm32 only):
+/// what `supabase-js` uses by default (`persistSession: true`), so a page
+/// reload resumes the signed-in user and every tab of the origin shares
+/// the session. It reports itself as [shared](SessionStore::is_shared), so
+/// an [`AuthClient`](crate::AuthClient) on it runs in cross-tab mode unless
+/// [`AuthClientOptions::cross_tab(false)`](crate::AuthClientOptions::cross_tab)
+/// says otherwise.
+///
+/// [`LocalStorageStore::new`] fails with [`AuthError::Storage`] where there
+/// is no `window.localStorage` (Node.js, a worker, a browser that blocks
+/// storage): fall back to [`MemoryStore`] then. Reads and writes are
+/// synchronous in the browser; a quota or security error is reported as
+/// `AuthError::Storage`.
+#[cfg(target_arch = "wasm32")]
+#[cfg_attr(docsrs, doc(cfg(target_arch = "wasm32")))]
+pub struct LocalStorageStore {
+    storage: web_sys::Storage,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl std::fmt::Debug for LocalStorageStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalStorageStore").finish()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl LocalStorageStore {
+    /// `window.localStorage`, or `AuthError::Storage` when the environment
+    /// has no window (Node.js, a worker) or no usable local storage.
+    pub fn new() -> Result<Self, AuthError> {
+        let window = web_sys::window().ok_or_else(|| {
+            AuthError::Storage(
+                "window.localStorage is not available: no window (not a browser document)"
+                    .to_string(),
+            )
+        })?;
+        match window.local_storage() {
+            Ok(Some(storage)) => Ok(Self { storage }),
+            Ok(None) => Err(AuthError::Storage(
+                "window.localStorage is not available".to_string(),
+            )),
+            Err(err) => Err(AuthError::Storage(format!(
+                "window.localStorage is not accessible: {}",
+                js_error_message(&err)
+            ))),
+        }
+    }
+
+    /// Whether `window.localStorage` can be used here.
+    pub fn is_available() -> bool {
+        Self::new().is_ok()
+    }
+}
+
+/// The message of a JS exception (`DOMException` / `Error`), or its
+/// `Debug` form.
+#[cfg(target_arch = "wasm32")]
+fn js_error_message(err: &wasm_bindgen::JsValue) -> String {
+    if let Some(message) = js_sys::Reflect::get(err, &"message".into())
+        .ok()
+        .and_then(|m| m.as_string())
+    {
+        return message;
+    }
+    format!("{err:?}")
+}
+
+#[cfg(target_arch = "wasm32")]
+impl SessionStore for LocalStorageStore {
+    fn get_item<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<String>> {
+        let result = self
+            .storage
+            .get_item(key)
+            .map_err(|e| AuthError::Storage(js_error_message(&e)));
+        Box::pin(async move { result })
+    }
+
+    fn set_item<'a>(&'a self, key: &'a str, value: &'a str) -> StoreFuture<'a, ()> {
+        let result = self
+            .storage
+            .set_item(key, value)
+            .map_err(|e| AuthError::Storage(js_error_message(&e)));
+        Box::pin(async move { result })
+    }
+
+    fn remove_item<'a>(&'a self, key: &'a str) -> StoreFuture<'a, ()> {
+        let result = self
+            .storage
+            .remove_item(key)
+            .map_err(|e| AuthError::Storage(js_error_message(&e)));
+        Box::pin(async move { result })
+    }
+
+    /// Every tab of the origin reads and writes the same keys.
+    fn is_shared(&self) -> bool {
+        true
     }
 }
 
@@ -266,6 +384,14 @@ impl SessionStore for FileStore {
                 true,
             )
         })
+    }
+
+    /// A session file is shared by every process that opens it (several
+    /// CLI invocations, a daemon and a CLI): the commit guard applies, at
+    /// the cost of one extra file read per refresh. Opt out with
+    /// `AuthClientOptions::cross_tab(false)`.
+    fn is_shared(&self) -> bool {
+        true
     }
 }
 

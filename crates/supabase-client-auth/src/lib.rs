@@ -73,6 +73,11 @@ pub mod store;
 pub mod types;
 
 // Used by the native-only test modules (client, admin).
+/// The browser side of cross-tab mode (wasm32): the `BroadcastChannel` the
+/// tabs tell each other about session events on, and the
+/// `visibilitychange` listener.
+#[cfg(target_arch = "wasm32")]
+mod cross_tab;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod test_support;
 /// The driver that runs the token machine for an [`AuthClient`]: one task
@@ -96,6 +101,9 @@ pub use params::*;
 #[cfg(all(feature = "file-store", not(target_arch = "wasm32")))]
 #[cfg_attr(docsrs, doc(cfg(feature = "file-store")))]
 pub use store::FileStore;
+#[cfg(target_arch = "wasm32")]
+#[cfg_attr(docsrs, doc(cfg(target_arch = "wasm32")))]
+pub use store::LocalStorageStore;
 pub use store::{MaybeSendSync, MemoryStore, SessionStore, StoreFuture};
 pub use types::*;
 

@@ -20,6 +20,20 @@
 //! security applies to that user. Sign-out clears it. `setAccessToken` sets
 //! the same slot by hand.
 //!
+//! ## Session persistence
+//!
+//! In a browser the session is persisted in `window.localStorage` under
+//! `sb-<project-ref>-auth-token` and kept in sync across the tabs of the
+//! origin (a `BroadcastChannel` of the same name, the same key and message
+//! shape as `supabase-js`), so a page reload resumes the signed-in user and
+//! a sign-in or sign-out in one tab reaches the others. Where there is no
+//! `localStorage` (Node.js, workers) the session lives in memory.
+//! The session is refreshed in the background before it expires
+//! (`autoRefreshToken`, on by default as in supabase-js).
+//! `WasmSupabaseClient.withOptions(url, key, { auth: { ... } })` chooses:
+//! `persistSession`, `storageKey`, `crossTab`, `autoRefreshToken`,
+//! `flowType`.
+//!
 //! ## Errors
 //!
 //! Failed calls throw (or reject with) a JS `Error` whose `name` names the
@@ -44,7 +58,7 @@ pub(crate) use error::{js_err, type_error};
 #[cfg(feature = "auth")]
 mod auth;
 #[cfg(feature = "auth")]
-pub use auth::WasmAuthClient;
+pub use auth::{WasmAuthClient, WasmAuthSubscription};
 
 #[cfg(feature = "functions")]
 mod functions;
@@ -141,29 +155,162 @@ pub(crate) fn get_or_init<T: Clone, E>(
     Ok(created)
 }
 
+#[wasm_bindgen(typescript_custom_section)]
+const TS_CLIENT_OPTIONS: &'static str = r#"
+/** Auth options of `WasmSupabaseClient.withOptions` (the `auth` key of supabase-js `createClient` options). */
+export interface AuthOptions {
+  /**
+   * Persist the session in `window.localStorage` (and share it between the
+   * tabs of the origin). Default: `true` in a browser with `localStorage`,
+   * `false` elsewhere (Node.js, workers), where the session lives in memory.
+   * `true` where there is no `localStorage` throws.
+   */
+  persistSession?: boolean;
+  /** Key the session is stored under. Default: `sb-<project-ref>-auth-token`. */
+  storageKey?: string;
+  /**
+   * Keep the session consistent with other tabs: a `BroadcastChannel` named
+   * after the storage key carries sign-in / sign-out / refresh events, a tab
+   * that becomes visible re-reads storage, and a refresh is committed only if
+   * storage still holds the token it was obtained for. Default: on when the
+   * session is persisted in `localStorage`, off otherwise.
+   */
+  crossTab?: boolean;
+  /**
+   * Refresh the session in the background before it expires (the same loop
+   * `startAutoRefresh()` starts; every 30 s check, 90 s margin). Default:
+   * `true`, as in supabase-js; the loop pauses while the tab is hidden and
+   * stops with `stopAutoRefresh()` or when the client is freed. Its timer is
+   * unref'd in Node.js / Deno (also as in supabase-js), so it never keeps a
+   * process alive on its own.
+   * `getSession()` refreshes an expiring session on demand either way.
+   */
+  autoRefreshToken?: boolean;
+  /** OAuth flow for `getOAuthUrl`: `"implicit"` (default) or `"pkce"`. */
+  flowType?: "implicit" | "pkce";
+}
+
+/** Options of `WasmSupabaseClient.withOptions`. */
+export interface ClientOptions {
+  auth?: AuthOptions;
+}
+"#;
+
+/// `ClientOptions`, as JS passes it.
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClientOptions {
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    #[serde(default)]
+    auth: AuthOptions,
+}
+
+/// `AuthOptions`, as JS passes it.
+#[cfg_attr(not(feature = "auth"), allow(dead_code))]
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthOptions {
+    persist_session: Option<bool>,
+    storage_key: Option<String>,
+    cross_tab: Option<bool>,
+    auto_refresh_token: Option<bool>,
+    flow_type: Option<String>,
+}
+
+/// The browser's `localStorage` as a session store, if this environment
+/// has one.
+#[cfg(all(feature = "auth", target_arch = "wasm32"))]
+fn local_storage() -> Result<std::sync::Arc<dyn SessionStore>, AuthError> {
+    use supabase_client_sdk::auth::LocalStorageStore;
+    LocalStorageStore::new().map(|store| std::sync::Arc::new(store) as _)
+}
+
+/// No `localStorage` outside wasm32 (this crate is only built natively for
+/// lints and tests).
+#[cfg(all(feature = "auth", not(target_arch = "wasm32")))]
+fn local_storage() -> Result<std::sync::Arc<dyn SessionStore>, AuthError> {
+    Err(AuthError::Storage(
+        "window.localStorage is not available: not a browser".to_string(),
+    ))
+}
+
+/// What `auth()` builds the shared auth client with.
+#[cfg(feature = "auth")]
+#[derive(Clone)]
+pub(crate) struct AuthSetup {
+    pub options: AuthClientOptions,
+    /// `autoRefreshToken`: start the background refresh when the client is
+    /// first created.
+    pub auto_refresh: bool,
+}
+
+#[cfg(feature = "auth")]
+impl AuthSetup {
+    /// Resolve the JS options: `persistSession` defaults to whether
+    /// `localStorage` exists; `crossTab` follows the store unless given.
+    fn resolve(auth: AuthOptions) -> Result<Self, JsValue> {
+        let mut options = AuthClientOptions::new();
+        match auth.persist_session {
+            Some(true) => options.storage = Some(local_storage().map_err(js_err)?),
+            Some(false) => {}
+            None => options.storage = local_storage().ok(),
+        }
+        if let Some(key) = auth.storage_key {
+            options = options.storage_key(key);
+        }
+        if let Some(cross_tab) = auth.cross_tab {
+            options = options.cross_tab(cross_tab);
+        }
+        match auth.flow_type.as_deref() {
+            None | Some("implicit") => {}
+            Some("pkce") => options = options.flow_type(FlowType::Pkce),
+            Some(other) => {
+                return Err(type_error(&format!(
+                    "auth.flowType must be \"implicit\" or \"pkce\", got {other:?}"
+                )))
+            }
+        }
+        Ok(Self {
+            options,
+            auto_refresh: auth.auto_refresh_token.unwrap_or(true),
+        })
+    }
+}
+
 /// Main Supabase client for WASM/JavaScript usage.
 #[wasm_bindgen]
 pub struct WasmSupabaseClient {
     inner: SupabaseClient,
     #[allow(dead_code)] // empty when every service feature is disabled
     services: Services,
+    #[cfg(feature = "auth")]
+    auth_setup: AuthSetup,
 }
 
 #[wasm_bindgen]
 impl WasmSupabaseClient {
-    /// Create a new Supabase client.
+    /// Create a new Supabase client with the default options: in a browser
+    /// the session is persisted in `localStorage` and synced across tabs,
+    /// elsewhere it is kept in memory (see `withOptions`).
     ///
     /// @param url - The Supabase project URL (e.g., `https://your-project.supabase.co`)
     /// @param key - The Supabase anon key
     #[wasm_bindgen(constructor)]
     pub fn new(url: &str, key: &str) -> Result<WasmSupabaseClient, JsValue> {
-        init_panic_hook();
-        let config = SupabaseConfig::new(url, key);
-        let inner = SupabaseClient::new(config).map_err(js_err)?;
-        Ok(WasmSupabaseClient {
-            inner,
-            services: Services::default(),
-        })
+        Self::build(url, key, ClientOptions::default())
+    }
+
+    /// Create a new Supabase client with options (`ClientOptions`): session
+    /// persistence, storage key, cross-tab sync, background refresh, OAuth
+    /// flow type. `null` / `undefined` and `{}` give the defaults of `new`.
+    #[wasm_bindgen(js_name = withOptions)]
+    pub fn with_options(
+        url: &str,
+        key: &str,
+        #[wasm_bindgen(unchecked_param_type = "ClientOptions | null | undefined")] options: JsValue,
+    ) -> Result<WasmSupabaseClient, JsValue> {
+        let options: ClientOptions = from_js_or_default(options)?;
+        Self::build(url, key, options)
     }
 
     /// Act as a signed-in user: pass the session's access token (JWT), or
@@ -183,5 +330,22 @@ impl WasmSupabaseClient {
     #[wasm_bindgen(js_name = getAccessToken)]
     pub fn get_access_token(&self) -> Option<String> {
         self.inner.access_token()
+    }
+}
+
+impl WasmSupabaseClient {
+    #[cfg_attr(not(feature = "auth"), allow(unused_variables))]
+    fn build(url: &str, key: &str, options: ClientOptions) -> Result<WasmSupabaseClient, JsValue> {
+        init_panic_hook();
+        #[cfg(feature = "auth")]
+        let auth_setup = AuthSetup::resolve(options.auth)?;
+        let config = SupabaseConfig::new(url, key);
+        let inner = SupabaseClient::new(config).map_err(js_err)?;
+        Ok(WasmSupabaseClient {
+            inner,
+            services: Services::default(),
+            #[cfg(feature = "auth")]
+            auth_setup,
+        })
     }
 }

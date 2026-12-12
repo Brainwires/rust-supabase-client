@@ -88,6 +88,14 @@ pub(crate) struct AuthClientInner {
     storage: Arc<dyn SessionStore>,
     storage_key: String,
     flow_type: FlowType,
+    /// Cross-tab mode is on: the machine checks storage before committing
+    /// a refresh result (`MachineConfig::cross_tab`), and on wasm32
+    /// `cross_tab` posts and receives the tabs' session events.
+    cross_tab_mode: bool,
+    /// The browser side of cross-tab mode (`None` when the mode is off or
+    /// the environment has no `BroadcastChannel` / document).
+    #[cfg(target_arch = "wasm32")]
+    cross_tab: Option<crate::cross_tab::CrossTab>,
     /// OAuth refresh tokens `oauth_token_refresh` (and the grants built
     /// from this client) rotated: re-sending one fails locally.
     oauth_spent: Arc<OAuthSpentGuard>,
@@ -172,6 +180,15 @@ impl TokenIo for AuthClientInner {
     fn emit(&self, change: Change) {
         match change {
             Change::Session(change) => {
+                #[cfg(target_arch = "wasm32")]
+                if let Some(cross_tab) = &self.cross_tab {
+                    cross_tab.post(&change);
+                }
+                let _ = self.event_tx.send(*change);
+            }
+            // State another tab wrote: the subscribers are told, the other
+            // tabs already have it.
+            Change::Adopted(change) => {
                 let _ = self.event_tx.send(*change);
             }
             // A session machine never produces these (`ManagedOAuthGrant`
@@ -222,6 +239,11 @@ pub struct AuthClientOptions {
     /// Slot that mirrors the session's access token, see
     /// [`AuthClient::with_token_sink`].
     pub token_sink: Option<AccessToken>,
+    /// Cross-tab mode, see [`AuthClientOptions::cross_tab`]. `None` (the
+    /// default) follows the store: on when
+    /// [`SessionStore::is_shared`] says other clients write it (the
+    /// browser's `LocalStorageStore`, a `FileStore`), off otherwise.
+    pub cross_tab: Option<bool>,
 }
 
 impl AuthClientOptions {
@@ -233,6 +255,38 @@ impl AuthClientOptions {
     /// Persist the session in `store`.
     pub fn storage(mut self, store: impl SessionStore) -> Self {
         self.storage = Some(Arc::new(store));
+        self
+    }
+
+    /// Turn cross-tab mode on or off, instead of following the store
+    /// ([`SessionStore::is_shared`]: on for `LocalStorageStore` in a
+    /// browser and for `FileStore`, off for `MemoryStore`).
+    ///
+    /// Cross-tab mode is how `supabase-js` (lockless since auth-js 2.107)
+    /// keeps several clients of one storage consistent without a lock:
+    ///
+    /// - **Commit guard.** A refresh result is committed only if storage
+    ///   still holds the refresh token the request spent; a terminal
+    ///   rejection (`refresh_token_already_used`, ...) clears the session
+    ///   only if storage still holds the rejected chain. Otherwise the
+    ///   result is discarded and the session in storage is adopted
+    ///   (`SignedIn` / `SignedOut` to this client's subscribers), so a
+    ///   client that fell behind another one's rotation never deletes the
+    ///   session that client stored.
+    /// - **Browser (wasm32).** Session events are posted to the other tabs
+    ///   on a `BroadcastChannel` named after the storage key (the same
+    ///   channel and message shape as `supabase-js`), received events are
+    ///   adopted and reported to the subscribers, and `visibilitychange`
+    ///   pauses auto-refresh in a hidden tab and makes a tab that becomes
+    ///   visible re-read storage (and refresh if due). Without
+    ///   `BroadcastChannel` or a document this part is skipped with a
+    ///   warning; the commit guard still applies.
+    ///
+    /// Every commit then costs one extra storage read. No Web Locks are
+    /// used, as in auth-js. On native targets there is no broadcast: the
+    /// guard and [`AuthClient::reload_session`] are the sync.
+    pub fn cross_tab(mut self, on: bool) -> Self {
+        self.cross_tab = Some(on);
         self
     }
 
@@ -265,6 +319,7 @@ impl std::fmt::Debug for AuthClientOptions {
             .field("storage_key", &self.storage_key)
             .field("flow_type", &self.flow_type)
             .field("token_sink", &self.token_sink)
+            .field("cross_tab", &self.cross_tab)
             .finish()
     }
 }
@@ -398,30 +453,53 @@ impl AuthClient {
             ));
         }
 
+        let storage: Arc<dyn SessionStore> = options
+            .storage
+            .unwrap_or_else(|| Arc::new(MemoryStore::new()));
+        // Cross-tab mode follows the store unless the options say.
+        let cross_tab_mode = options.cross_tab.unwrap_or_else(|| storage.is_shared());
+        // A tab created in the background starts with auto-refresh paused
+        // (auth-js samples the visibility state in `initialize()`).
+        #[cfg(target_arch = "wasm32")]
+        let hidden = cross_tab_mode && crate::cross_tab::document_hidden();
+        #[cfg(not(target_arch = "wasm32"))]
+        let hidden = false;
+        let machine = MachineConfig::user_session()
+            .cross_tab(cross_tab_mode)
+            .hidden(hidden);
+
         // wasm32 is single-threaded and some fields are deliberately not Send/Sync
         // there (the `SessionStore` and the driver task handle);
         // on native targets the inner struct is Send + Sync.
         #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
-        Ok(Self {
-            inner: Arc::new(AuthClientInner {
+        // The browser side of cross-tab mode calls back into the client:
+        // it holds a weak handle, so the client is built around it.
+        let inner = Arc::new_cyclic(|weak: &std::sync::Weak<AuthClientInner>| {
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = weak;
+            AuthClientInner {
                 http,
                 base_url,
                 api_key: api_key.to_string(),
                 event_tx,
-                tokens: TokenDriver::new(&MachineConfig::user_session()),
+                tokens: TokenDriver::new(&machine),
                 token_sink: options.token_sink,
-                storage: options
-                    .storage
-                    .unwrap_or_else(|| Arc::new(MemoryStore::new())),
+                storage,
+                #[cfg(target_arch = "wasm32")]
+                cross_tab: cross_tab_mode
+                    .then(|| crate::cross_tab::CrossTab::setup(weak.clone(), &storage_key))
+                    .flatten(),
                 storage_key,
                 flow_type: options.flow_type,
+                cross_tab_mode,
                 oauth_spent: Arc::new(OAuthSpentGuard::default()),
                 #[cfg(feature = "jwt-verify")]
                 jwks: std::sync::Mutex::new(JwksState::default()),
                 #[cfg(feature = "jwt-verify")]
                 jwks_fetch: tokio::sync::Mutex::new(()),
-            }),
-        })
+            }
+        });
+        Ok(Self { inner })
     }
 
     /// The shared auth client of `client`, creating it on first use.
@@ -490,6 +568,11 @@ impl AuthClient {
         &self.inner.storage
     }
 
+    /// Whether cross-tab mode is on (see [`AuthClientOptions::cross_tab`]).
+    pub fn cross_tab(&self) -> bool {
+        self.inner.cross_tab_mode
+    }
+
     // ─── Session State Management ─────────────────────────────
 
     /// Load the session from the [`SessionStore`], refreshing it if it has
@@ -507,6 +590,22 @@ impl AuthClient {
     /// `get_session()` can retry.
     pub async fn initialize(&self) -> Result<Option<Session>, AuthError> {
         self.current(|op| Command::Initialize { op }).await
+    }
+
+    /// Read the session from the [`SessionStore`] again and adopt what
+    /// another client of the same store (a browser tab, another process)
+    /// wrote there, then refresh it if it has expired or is about to;
+    /// returns the current session.
+    ///
+    /// Unlike [`initialize`](Self::initialize), which reads storage once,
+    /// this reads it every time. A stored session that differs from the
+    /// one held is adopted without being written back and reported to the
+    /// subscribers as `SignedIn` (or `SignedOut` if storage was cleared); a
+    /// matching one changes nothing. Before the first load it *is* the
+    /// first load. In cross-tab mode on the web this happens by itself when
+    /// the tab becomes visible, as `supabase-js` does.
+    pub async fn reload_session(&self) -> Result<Option<Session>, AuthError> {
+        self.current(|op| Command::Reload { op }).await
     }
 
     /// The stored session as is (after `initialize()`), without refreshing.

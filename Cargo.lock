@@ -2557,6 +2557,7 @@ version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
+ "js-sys",
  "p256",
  "proptest",
  "rand",
@@ -2574,7 +2575,9 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "wasm-bindgen",
  "wasm-bindgen-test",
+ "web-sys",
  "wiremock",
 ]
 
