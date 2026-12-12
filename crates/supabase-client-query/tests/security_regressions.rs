@@ -1,21 +1,18 @@
 //! Regression tests for the security audit findings. They use a local
 //! wiremock server (no Supabase instance needed).
 
-use std::sync::Arc;
-
 use serde_json::json;
 use supabase_client_query::*;
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn rest(base: &str, schema: &str) -> QueryBackend {
-    QueryBackend::Rest {
-        http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
-        base_url: Arc::from(base),
-        api_key: Arc::from("anon"),
-        access_token: None,
-        schema: schema.to_string(),
-    }
+    QueryBackend::rest(
+        supabase_client_core::HttpClient::new(reqwest::Client::new()),
+        base,
+        "anon",
+        schema,
+    )
 }
 
 async fn catch_all(server: &MockServer, status: u16) {
@@ -390,11 +387,7 @@ async fn explain_sends_plan_media_type_with_options() {
         .await;
     let resp = qb(&server, "t")
         .select("*")
-        .explain_with(ExplainOptions {
-            analyze: true,
-            wal: true,
-            ..Default::default()
-        })
+        .explain_with(ExplainOptions::default().analyze(true).wal(true))
         .execute()
         .await;
     assert!(resp.error.is_none(), "{:?}", resp.error);

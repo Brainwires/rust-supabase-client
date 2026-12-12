@@ -106,6 +106,7 @@ impl fmt::Debug for ResumableUpload {
 
 /// Outcome of a completed [`ResumableUpload`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ResumableUploadResult {
     /// The TUS upload URL (can be used with `resume_from` while the server
     /// keeps the upload).

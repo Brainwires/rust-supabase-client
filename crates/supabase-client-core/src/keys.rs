@@ -8,7 +8,11 @@ use base64::Engine;
 
 /// What kind of key a string looks like. Nothing here verifies a signature;
 /// this only reads the unverified claims to catch configuration mistakes.
+///
+/// The enum is `#[non_exhaustive]`: match with a wildcard arm, as Supabase
+/// may introduce further key formats.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum KeyKind {
     /// A legacy JWT key whose `role` claim is `service_role`, or a new-style
     /// `sb_secret_...` key. Bypasses row-level security.

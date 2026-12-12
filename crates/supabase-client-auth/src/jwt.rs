@@ -18,6 +18,7 @@ use crate::error::AuthError;
 pub const JWT_LEEWAY_SECS: i64 = 5;
 
 /// The JOSE header of a JWT.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JwtHeader {
     /// Signing algorithm (`HS256`, `RS256`, `ES256`, `EdDSA`, ...).
@@ -32,6 +33,7 @@ pub struct JwtHeader {
 }
 
 /// Claims returned by [`AuthClient::get_claims`](crate::AuthClient::get_claims).
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct VerifiedClaims {
     /// The payload (`sub`, `exp`, `role`, `email`, `aal`, `amr`, custom claims...).

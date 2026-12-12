@@ -43,8 +43,12 @@ use crate::platform;
 ///   is the analogue of an aborted signal, which supabase-js does not retry
 ///   either, and retrying it would multiply the caller's wait.
 ///
-/// Build a config with `..RetryConfig::default()` or the setters.
+/// Build a config with [`RetryConfig::new`] / [`Default`] and the setters
+/// ([`max_retries`](Self::max_retries), [`base_delay`](Self::base_delay),
+/// [`max_delay`](Self::max_delay), [`enabled`](Self::enabled)); the fields
+/// stay readable. The struct is `#[non_exhaustive]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RetryConfig {
     /// Retries after the first attempt (default 3). `0` disables retrying.
     pub max_retries: u32,

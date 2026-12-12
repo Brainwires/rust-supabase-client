@@ -63,7 +63,7 @@ pub(crate) mod test_support;
 // Re-exports for convenient access
 pub use admin::AdminClient;
 pub use client::{AuthClient, AuthClientOptions};
-pub use error::{AuthError, AuthErrorCode, GoTrueErrorResponse};
+pub use error::{AuthError, AuthErrorCode, GoTrueErrorResponse, WeakPassword};
 pub use jwt::{JwtHeader, VerifiedClaims, JWT_LEEWAY_SECS};
 pub use params::*;
 #[cfg(all(feature = "file-store", not(target_arch = "wasm32")))]

@@ -71,12 +71,12 @@ fn test_email(suffix: &str) -> String {
 /// Helper: create a user via admin and return their ID, cleaning up after test.
 async fn create_test_user(admin: &AdminClient<'_>, email: &str, password: &str) -> User {
     admin
-        .create_user(AdminCreateUserParams {
-            email: Some(email.to_string()),
-            password: Some(password.to_string()),
-            email_confirm: Some(true),
-            ..Default::default()
-        })
+        .create_user(
+            AdminCreateUserParams::new()
+                .email(email)
+                .password(password)
+                .email_confirm(true),
+        )
         .await
         .expect("Admin create_user failed")
 }
@@ -334,10 +334,7 @@ mod integration {
         let updated = auth
             .update_user(
                 &session.access_token,
-                UpdateUserParams {
-                    data: Some(json!({"favorite_color": "blue"})),
-                    ..Default::default()
-                },
+                UpdateUserParams::new().data(json!({"favorite_color": "blue"})),
             )
             .await;
         assert!(updated.is_ok(), "update_user failed: {:?}", updated.err());
@@ -490,13 +487,13 @@ mod integration {
 
         // Create
         let user = admin
-            .create_user(AdminCreateUserParams {
-                email: Some(email.clone()),
-                password: Some("admin-test-pass123".to_string()),
-                email_confirm: Some(true),
-                user_metadata: Some(json!({"role": "admin-test"})),
-                ..Default::default()
-            })
+            .create_user(
+                AdminCreateUserParams::new()
+                    .email(email.clone())
+                    .password("admin-test-pass123")
+                    .email_confirm(true)
+                    .user_metadata(json!({"role": "admin-test"})),
+            )
             .await;
         assert!(user.is_ok(), "admin create_user failed: {:?}", user.err());
         let user = user.unwrap();
@@ -516,10 +513,7 @@ mod integration {
         let updated = admin
             .update_user_by_id(
                 &user.id,
-                AdminUpdateUserParams {
-                    user_metadata: Some(json!({"role": "updated"})),
-                    ..Default::default()
-                },
+                AdminUpdateUserParams::new().user_metadata(json!({"role": "updated"})),
             )
             .await;
         assert!(
@@ -609,10 +603,7 @@ mod integration {
         let updated = auth
             .update_user(
                 &session.access_token,
-                UpdateUserParams {
-                    data: Some(json!({"test_key": "test_value"})),
-                    ..Default::default()
-                },
+                UpdateUserParams::new().data(json!({"test_key": "test_value"})),
             )
             .await;
         assert!(updated.is_ok(), "update_user failed: {:?}", updated.err());
@@ -2118,10 +2109,7 @@ mod options_0_4_1 {
         let result = auth
             .update_user_with_options(
                 &session.access_token,
-                UpdateUserParams {
-                    email: Some(new_email.clone()),
-                    ..Default::default()
-                },
+                UpdateUserParams::new().email(new_email.clone()),
                 UpdateUserOptions::new().email_redirect_to("http://127.0.0.1:3000/email-changed"),
             )
             .await;

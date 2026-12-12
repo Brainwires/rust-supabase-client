@@ -68,14 +68,14 @@ pub mod generate;
 
 pub use backend::QueryBackend;
 pub use builder::{QueryBuilder, TypedQueryBuilder};
-pub use csv_select::CsvSelectBuilder;
+pub use csv_select::{CsvFormat, CsvSelectBuilder};
 pub use delete::DeleteBuilder;
 pub use filter::{FilterCollector, Filterable};
-pub use geojson_select::GeoJsonSelectBuilder;
+pub use geojson_select::{GeoJsonFormat, GeoJsonSelectBuilder};
 pub use insert::InsertBuilder;
 pub use modifier::Modifiable;
 pub use rpc::{RpcBuilder, RpcMethod, TypedRpcBuilder};
-pub use select::SelectBuilder;
+pub use select::{CsvResponse, FormattedResponse, GeoJsonResponse, SelectBuilder};
 pub use table::Table;
 pub use update::UpdateBuilder;
 pub use upsert::UpsertBuilder;
@@ -195,7 +195,7 @@ fn make_backend(client: &SupabaseClient) -> QueryBackend {
     #[cfg(feature = "direct-sql")]
     {
         if let Some(pool) = client.pool_arc() {
-            return QueryBackend::DirectSql { pool };
+            return QueryBackend::direct_sql(pool);
         }
     }
 

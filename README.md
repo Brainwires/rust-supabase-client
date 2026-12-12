@@ -17,7 +17,7 @@ A Rust client for [Supabase](https://supabase.com/) with a fluent, Supabase JS-l
 - postgrest-js style `filter(column, operator, value)`, `not(column, operator, value)` and `or_raw("a.eq.1,b.gt.2")`; raw SQL conditions (direct-sql) via `raw_sql_filter`
 - Modifiers: `order`, `limit`, `range`, `single`, `count`, `head`, `explain` (plan only by default; `analyze` is opt-in via `ExplainOptions`)
 - Count options: `exact`, `planned`, `estimated` via `count_option()`
-- Response format overrides: `.csv()` (returns `String`) and `.geojson()` (returns `Value`)
+- Response format overrides: `.csv()` and `.geojson()` (select modifiers; `execute()` returns a `CsvResponse` / `GeoJsonResponse` with the `String` / `Value` payload, HTTP status and count)
 - Per-query `.schema()` override for multi-schema databases
 - Upsert with `ignore_duplicates()` for `ON CONFLICT DO NOTHING`
 - RPC/stored procedure calls with `rpc()` / `rpc_typed()`, `.rollback()` for dry-run
@@ -80,16 +80,16 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-supabase-client-sdk = "0.4"
+supabase-client-sdk = "0.5"
 # Or with specific features:
-supabase-client-sdk = { version = "0.4", features = ["auth", "realtime"] }
+supabase-client-sdk = { version = "0.5", features = ["auth", "realtime"] }
 ```
 
 TLS uses rustls by default (aws-lc-rs crypto, certificates from the OS trust
 store), so no OpenSSL is needed. To use the platform TLS library instead:
 
 ```toml
-supabase-client-sdk = { version = "0.4", default-features = false, features = ["query", "derive", "native-tls"] }
+supabase-client-sdk = { version = "0.5", default-features = false, features = ["query", "derive", "native-tls"] }
 ```
 
 Building the default `rustls` backend compiles AWS-LC (`aws-lc-sys`), which
@@ -249,19 +249,26 @@ let response = client.rpc("mutating_function", json!({"arg": 1}))?
     .execute()
     .await;
 
-// CSV response format
-let csv_string: String = client.from("cities")
+// CSV response format: a modifier on the select builder, so filters, order,
+// range, count, schema, no_retry etc. all still apply. The response carries
+// `data`, `error`, `status` (HTTP) and `count`, like a normal select.
+let csv = client.from("cities")
     .select("id, name")
+    .eq("country", "NZ")
     .csv()
+    .count()
     .execute()
-    .await?;
+    .await;
+println!("HTTP {}, {:?} rows", csv.status, csv.count);
+let csv_string: String = csv.into_result()?;
 
 // GeoJSON response format
 let geojson: serde_json::Value = client.from("locations")
     .select("id, name, geom")
     .geojson()
     .execute()
-    .await?;
+    .await
+    .into_result()?;
 
 // Count options (exact, planned, estimated)
 let response = client.from("cities")
@@ -902,7 +909,7 @@ You can also use the SDK directly in Rust code compiled to WASM (without the JS 
 
 ```toml
 [dependencies]
-supabase-client-sdk = { version = "0.4", features = ["full"] }
+supabase-client-sdk = { version = "0.5", features = ["full"] }
 ```
 
 On wasm32, `SupabaseClient::new` (and `ClientBuilder::build`) refuses a `service_role` / `sb_secret_` key,
@@ -928,7 +935,7 @@ let client = SupabaseClient::builder("https://your-project.supabase.co", "your-a
 // With direct SQL (requires `direct-sql` feature)
 let client = SupabaseClient::builder("https://your-project.supabase.co", "your-anon-key")
     .database_url("postgres://user:pass@host/db")
-    .pool_config(PoolConfig { max_connections: 10, ..PoolConfig::default() })
+    .pool_config(PoolConfig::new().max_connections(10))
     .connect()
     .await?;
 ```
@@ -1087,10 +1094,10 @@ make coverage-lcov
 
 ## Requirements
 
-- Rust 1.89+
+- Rust 1.94+
 - A C compiler for the default `rustls` TLS backend (see [Installation](#installation))
 - Local Supabase CLI (for integration tests)
-- PostgreSQL via sqlx 0.8 (only when using the `direct-sql` feature)
+- PostgreSQL via sqlx 0.9 (only when using the `direct-sql` feature)
 
 ## License
 

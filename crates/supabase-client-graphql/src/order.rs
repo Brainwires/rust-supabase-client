@@ -29,6 +29,7 @@ impl OrderByDirection {
 
 /// An order-by clause entry.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct OrderByEntry {
     /// Column to order by.
     pub column: String,
@@ -37,6 +38,14 @@ pub struct OrderByEntry {
 }
 
 impl OrderByEntry {
+    /// An order-by entry for `column` in `direction`.
+    pub fn new(column: impl Into<String>, direction: OrderByDirection) -> Self {
+        Self {
+            column: column.into(),
+            direction,
+        }
+    }
+
     /// Convert to a `serde_json::Value` for rendering.
     ///
     /// Produces `{ "column": "AscNullsLast" }` where the value is a GraphQL enum literal

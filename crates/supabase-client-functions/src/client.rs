@@ -189,7 +189,9 @@ impl FunctionsClient {
     /// A region set per call with [`InvokeOptions::region`] takes precedence
     /// over this default. [`FunctionRegion::Any`] (whether set here or per
     /// call) sends neither the `x-region` header nor the
-    /// `forceFunctionRegion` query parameter.
+    /// `forceFunctionRegion` query parameter. A global `x-region` header of
+    /// the shared transport replaces the computed `x-region` header (not the
+    /// query parameter), as in functions-js.
     pub fn with_region(mut self, region: FunctionRegion) -> Self {
         self.region = Some(region);
         self
@@ -338,16 +340,22 @@ impl FunctionsClient {
         let mut headers = HeaderMap::new();
 
         // Region: per-call first, then the client default. `any` sends
-        // neither the header nor the query parameter (functions-js).
+        // neither the header nor the query parameter (functions-js). As in
+        // functions-js (`{ ...computed, ...client headers, ...invoke headers }`)
+        // a global `x-region` header of the shared transport wins over the
+        // computed header (the query parameter is still sent), and a per-call
+        // `x-region` header (applied below) wins over both.
         if let Some(region) = options.region.as_ref().or(self.region.as_ref()) {
             let region = region.to_string();
             if region != "any" {
-                headers.insert(
-                    "x-region",
-                    HeaderValue::from_str(&region).map_err(|e| {
-                        FunctionsError::InvalidConfig(format!("Invalid region header: {}", e))
-                    })?,
-                );
+                if !self.http.default_headers().contains_key("x-region") {
+                    headers.insert(
+                        "x-region",
+                        HeaderValue::from_str(&region).map_err(|e| {
+                            FunctionsError::InvalidConfig(format!("Invalid region header: {}", e))
+                        })?,
+                    );
+                }
                 url.query_pairs_mut()
                     .append_pair("forceFunctionRegion", &region);
             }
@@ -395,53 +403,49 @@ impl FunctionsClient {
             );
         }
 
-        // Content-Type and body. A multipart body sets its own Content-Type
-        // (with the boundary) on the request; an explicit override below
-        // still replaces it.
+        // Content-Type and body. Precedence matches functions-js
+        // (`{ ...computed, ...client headers, ...invoke headers }`): a
+        // per-call Content-Type (`InvokeOptions::content_type` or a custom
+        // header) wins, then a global `Content-Type` of the shared transport,
+        // then the type computed from the body. A multipart body sets its own
+        // Content-Type (with the boundary) on the request; only a per-call
+        // override replaces it.
+        let global_content_type = self
+            .http
+            .default_headers()
+            .contains_key(reqwest::header::CONTENT_TYPE);
+        let explicit_content_type = options.content_type;
+        let computed = |default: &str| -> Option<String> {
+            explicit_content_type.clone().or_else(|| {
+                if global_content_type {
+                    None
+                } else {
+                    Some(default.to_string())
+                }
+            })
+        };
         let (content_type, body): (Option<String>, Option<reqwest::Body>) = match options.body {
             InvokeBody::Json(value) => (
-                Some(
-                    options
-                        .content_type
-                        .unwrap_or_else(|| "application/json".to_string()),
-                ),
+                computed("application/json"),
                 Some(serde_json::to_vec(&value)?.into()),
             ),
-            InvokeBody::Bytes(bytes) => (
-                Some(
-                    options
-                        .content_type
-                        .unwrap_or_else(|| "application/octet-stream".to_string()),
-                ),
-                Some(bytes.into()),
-            ),
-            InvokeBody::Text(text) => (
-                Some(
-                    options
-                        .content_type
-                        .unwrap_or_else(|| "text/plain".to_string()),
-                ),
-                Some(text.into()),
-            ),
+            InvokeBody::Bytes(bytes) => (computed("application/octet-stream"), Some(bytes.into())),
+            InvokeBody::Text(text) => (computed("text/plain"), Some(text.into())),
             InvokeBody::Multipart(form) => {
                 let form = form.into_reqwest()?;
                 request = request.map(|r| r.multipart(form));
-                (options.content_type, None)
+                (explicit_content_type, None)
             }
             #[cfg(not(target_arch = "wasm32"))]
             InvokeBody::Stream(stream) => (
-                Some(
-                    options
-                        .content_type
-                        .unwrap_or_else(|| "application/octet-stream".to_string()),
-                ),
+                computed("application/octet-stream"),
                 Some(stream.take().ok_or_else(|| {
                     FunctionsError::InvalidConfig(
                         "Streaming request body was already sent".to_string(),
                     )
                 })?),
             ),
-            InvokeBody::None => (options.content_type, None),
+            InvokeBody::None => (explicit_content_type, None),
         };
         if let Some(ct) = content_type {
             headers.insert(
@@ -1043,6 +1047,135 @@ mod tests {
         for r in &reqs {
             assert_eq!(all(r, "apikey"), ["global-key"]);
         }
+    }
+
+    /// functions-js parity: `{ ...computed, ...client headers, ...invoke
+    /// headers }`. A global `Content-Type` beats the type computed from the
+    /// body; a per-call Content-Type (option or header) beats both.
+    #[tokio::test]
+    async fn content_type_precedence_matches_functions_js() {
+        let s = catch_all().await;
+        let shared = supabase_client_core::SupabaseClient::builder(s.uri(), "anon")
+            .header("Content-Type", "application/vnd.global+json")
+            .build()
+            .unwrap();
+        let f = FunctionsClient::with_http_client(&s.uri(), "anon", shared.http().clone()).unwrap();
+        let body = || serde_json::json!({"a": 1});
+        // 1. Computed type loses to the global header.
+        f.invoke("a", InvokeOptions::new().body(body()))
+            .await
+            .unwrap();
+        f.invoke("a", InvokeOptions::new().body_text("hi"))
+            .await
+            .unwrap();
+        // 2. Per-call content_type / header win over the global header.
+        f.invoke(
+            "a",
+            InvokeOptions::new()
+                .body(body())
+                .content_type("text/x-call"),
+        )
+        .await
+        .unwrap();
+        f.invoke(
+            "a",
+            InvokeOptions::new()
+                .body(body())
+                .header("content-type", "text/x-header"),
+        )
+        .await
+        .unwrap();
+        // 3. Without a global header the computed type is sent.
+        let plain = FunctionsClient::new(&s.uri(), "anon").unwrap();
+        plain
+            .invoke("a", InvokeOptions::new().body(body()))
+            .await
+            .unwrap();
+        let reqs = s.received_requests().await.unwrap();
+        let ct: Vec<Vec<String>> = reqs
+            .iter()
+            .map(|r| {
+                r.headers
+                    .get_all("content-type")
+                    .iter()
+                    .map(|v| v.to_str().unwrap().to_owned())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            ct,
+            vec![
+                vec!["application/vnd.global+json"],
+                vec!["application/vnd.global+json"],
+                vec!["text/x-call"],
+                vec!["text/x-header"],
+                vec!["application/json"],
+            ]
+        );
+    }
+
+    /// functions-js parity for `x-region`: a global `x-region` header beats
+    /// the region computed from `InvokeOptions::region` / `with_region` (the
+    /// `forceFunctionRegion` query parameter still follows the computed
+    /// region); a per-call `x-region` header beats both.
+    #[tokio::test]
+    async fn x_region_precedence_matches_functions_js() {
+        let s = catch_all().await;
+        let shared = supabase_client_core::SupabaseClient::builder(s.uri(), "anon")
+            .header("x-region", "global-region")
+            .build()
+            .unwrap();
+        let f = FunctionsClient::with_http_client(&s.uri(), "anon", shared.http().clone())
+            .unwrap()
+            .with_region(FunctionRegion::UsEast1);
+        // 1. Client default region: global header wins, query param computed.
+        f.invoke("a", InvokeOptions::new()).await.unwrap();
+        // 2. Per-call region option: same.
+        f.invoke("a", InvokeOptions::new().region(FunctionRegion::EuWest2))
+            .await
+            .unwrap();
+        // 3. Per-call header wins over the global header.
+        f.invoke(
+            "a",
+            InvokeOptions::new()
+                .region(FunctionRegion::EuWest2)
+                .header("x-region", "call-region"),
+        )
+        .await
+        .unwrap();
+        // 4. No region: only the global header, no query param.
+        let no_default =
+            FunctionsClient::with_http_client(&s.uri(), "anon", shared.http().clone()).unwrap();
+        no_default.invoke("a", InvokeOptions::new()).await.unwrap();
+
+        let reqs = s.received_requests().await.unwrap();
+        let rows: Vec<(Vec<String>, Option<String>)> = reqs
+            .iter()
+            .map(|r| {
+                let hdr = r
+                    .headers
+                    .get_all("x-region")
+                    .iter()
+                    .map(|v| v.to_str().unwrap().to_owned())
+                    .collect();
+                let q = r
+                    .url
+                    .query_pairs()
+                    .find(|(k, _)| k == "forceFunctionRegion")
+                    .map(|(_, v)| v.into_owned());
+                (hdr, q)
+            })
+            .collect();
+        let row = |h: &str, q: Option<&str>| (vec![h.to_owned()], q.map(str::to_owned));
+        assert_eq!(
+            rows,
+            vec![
+                row("global-region", Some("us-east-1")),
+                row("global-region", Some("eu-west-2")),
+                row("call-region", Some("eu-west-2")),
+                row("global-region", None),
+            ]
+        );
     }
 
     #[tokio::test]

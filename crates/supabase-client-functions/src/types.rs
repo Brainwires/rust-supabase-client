@@ -46,7 +46,11 @@ impl fmt::Display for HttpMethod {
 /// A region other than [`Any`](Self::Any) is sent as the `x-region` header
 /// and the `forceFunctionRegion` query parameter; `Any` sends neither
 /// (functions-js behaviour).
+///
+/// `#[non_exhaustive]`: Supabase adds regions over time; use
+/// [`Custom`](Self::Custom) for one this version does not name yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FunctionRegion {
     /// `us-east-1`.
     UsEast1,
@@ -115,7 +119,10 @@ impl fmt::Display for FunctionRegion {
 }
 
 /// Body types for Edge Function invocation.
+///
+/// `#[non_exhaustive]`: new body kinds may be added.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum InvokeBody {
     /// A JSON body, sent as `application/json`.
     Json(Value),
@@ -412,7 +419,8 @@ impl InvokeOptions {
     /// Add a custom header.
     ///
     /// Custom headers replace the client's defaults with the same name
-    /// (`Content-Type`, `Authorization`, `apikey`, `x-region`).
+    /// (`Content-Type`, `Authorization`, `apikey`, `x-region`), including the
+    /// global headers of a shared `SupabaseClient` transport.
     pub fn header(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.insert(key.into(), value.into());
         self
@@ -424,13 +432,26 @@ impl InvokeOptions {
         self
     }
 
-    /// Set the deployment region.
+    /// Set the deployment region, sent as the `x-region` header and the
+    /// `forceFunctionRegion` query parameter.
+    ///
+    /// Header precedence (functions-js parity): a per-call `x-region`
+    /// [`header`](Self::header) wins, then a global `x-region` header of the
+    /// `SupabaseClient` transport, then this region. The query parameter
+    /// always follows this region.
     pub fn region(mut self, region: FunctionRegion) -> Self {
         self.region = Some(region);
         self
     }
 
     /// Override the Content-Type header explicitly.
+    ///
+    /// Precedence (functions-js parity): a per-call Content-Type (this, or a
+    /// [`header`](Self::header) named `Content-Type`) wins, then a global
+    /// `Content-Type` header of the `SupabaseClient` transport, then the type
+    /// computed from the body (`application/json`, `text/plain`,
+    /// `application/octet-stream`). A multipart body keeps its own
+    /// `multipart/form-data; boundary=...` unless overridden per call.
     pub fn content_type(mut self, ct: impl Into<String>) -> Self {
         self.content_type = Some(ct.into());
         self

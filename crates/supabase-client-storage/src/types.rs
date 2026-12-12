@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 /// A storage bucket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Bucket {
     /// Unique bucket id.
     pub id: String,
@@ -47,6 +48,7 @@ pub const BUCKET_TYPE_ANALYTICS: &str = "ANALYTICS";
 /// [`update_bucket`](crate::StorageClient::update_bucket), not disabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
+#[non_exhaustive]
 pub enum VersioningStatus {
     /// Versioning is off (the default for new buckets).
     Disabled,
@@ -72,6 +74,7 @@ impl VersioningStatus {
 /// `bucket_type` is only sent by
 /// [`create_bucket`](crate::StorageClient::create_bucket).
 #[derive(Debug, Clone, Default, Serialize)]
+#[non_exhaustive]
 pub struct BucketOptions {
     /// Whether the bucket is public.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -130,6 +133,7 @@ impl BucketOptions {
 
 /// A file object returned from list/remove operations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct FileObject {
     /// Object name (file or folder name within the listed prefix).
     pub name: String,
@@ -159,7 +163,18 @@ pub struct FileObject {
 ///
 /// `content_encoding` is sent as the `content-encoding` header (e.g.
 /// `"gzip"` for pre-compressed data; needs Storage v1.80.0+).
+///
+/// `headers` are extra request headers, applied after everything else.
+/// Unlike storage-js (where they override every header), they never replace
+/// a header this crate sets: `content-type`, `content-length`, `apikey` and
+/// `authorization` are always kept, and `cache-control`, `x-upsert`, `x-metadata` and
+/// `content-encoding` are kept when the matching option above is set (a
+/// custom header of that name is ignored). Any other header, or one of
+/// those four whose option is unset, is sent as given. An invalid header
+/// name or value fails the upload with
+/// [`StorageError::InvalidConfig`](crate::StorageError::InvalidConfig).
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct FileOptions {
     /// `Cache-Control` for the object; digits-only values mean seconds and become `max-age=<n>`. The server default is `max-age=3600`.
     pub cache_control: Option<String>,
@@ -171,6 +186,11 @@ pub struct FileOptions {
     pub metadata: Option<serde_json::Value>,
     /// `Content-Encoding` of the uploaded bytes (e.g. `"gzip"`).
     pub content_encoding: Option<String>,
+    /// Extra request headers sent with the upload (storage-js
+    /// `FileOptions.headers`), as `(name, value)` pairs. Names are
+    /// case-insensitive; a later pair with the same name replaces an earlier
+    /// one. See the type docs for which headers they cannot override.
+    pub headers: Vec<(String, String)>,
 }
 
 impl FileOptions {
@@ -208,12 +228,31 @@ impl FileOptions {
         self.content_encoding = Some(value.to_string());
         self
     }
+
+    /// Add an extra request header (see the [type docs](Self) for precedence).
+    pub fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    /// Add several extra request headers (see the [type docs](Self) for precedence).
+    pub fn headers<I, K, V>(mut self, headers: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.headers
+            .extend(headers.into_iter().map(|(k, v)| (k.into(), v.into())));
+        self
+    }
 }
 
 /// Options for [`move_with_options`](crate::StorageBucketApi::move_with_options).
 ///
 /// Mirrors storage-js `DestinationOptions`.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct MoveOptions {
     /// Move into this bucket instead of the source bucket (`destinationBucket`).
     pub destination_bucket: Option<String>,
@@ -245,6 +284,7 @@ impl MoveOptions {
 /// Mirrors the `metadata` of storage-js `CopyOptions`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct CopyObjectMetadata {
     /// Full `Cache-Control` header value, e.g. `"max-age=3600"`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -286,6 +326,7 @@ impl CopyObjectMetadata {
 ///
 /// Mirrors storage-js `CopyOptions`.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct CopyOptions {
     /// Copy into this bucket instead of the source bucket (`destinationBucket`).
     pub destination_bucket: Option<String>,
@@ -335,6 +376,7 @@ impl CopyOptions {
 /// ([`purge_cache`](crate::StorageBucketApi::purge_cache),
 /// [`purge_bucket_cache`](crate::StorageClient::purge_bucket_cache)).
 #[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
 pub struct PurgeCacheOptions {
     /// Also purge cached image transformations (`?transformations=true`).
     pub transformations: bool,
@@ -365,6 +407,7 @@ pub(crate) fn cache_control_header(value: &str) -> String {
 
 /// Options for listing files in a bucket.
 #[derive(Debug, Clone, Default, Serialize)]
+#[non_exhaustive]
 pub struct SearchOptions {
     /// Maximum number of entries to return.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -400,10 +443,7 @@ impl SearchOptions {
 
     /// Sort by `column` (e.g. `"name"`, `"updated_at"`, `"created_at"`) in the given order.
     pub fn sort_by(mut self, column: &str, order: SortOrder) -> Self {
-        self.sort_by = Some(SortBy {
-            column: column.to_string(),
-            order: order.as_str().to_string(),
-        });
+        self.sort_by = Some(SortBy::new(column, order));
         self
     }
 
@@ -416,11 +456,22 @@ impl SearchOptions {
 
 /// Sort configuration for file listing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SortBy {
     /// Column to sort by (e.g. `"name"`, `"updated_at"`, `"created_at"`).
     pub column: String,
     /// Sort direction, `"asc"` or `"desc"`.
     pub order: String,
+}
+
+impl SortBy {
+    /// Sort by `column` (e.g. `"name"`, `"updated_at"`, `"created_at"`) in the given order.
+    pub fn new(column: impl Into<String>, order: SortOrder) -> Self {
+        Self {
+            column: column.into(),
+            order: order.as_str().to_string(),
+        }
+    }
 }
 
 /// Sort direction.
@@ -450,6 +501,7 @@ impl std::fmt::Display for SortOrder {
 
 /// Response from upload/update operations.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct UploadResponse {
     /// Id of the stored object, when returned by the server.
     #[serde(default, rename = "Id")]
@@ -461,6 +513,7 @@ pub struct UploadResponse {
 
 /// Response from create_signed_url.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct SignedUrlResponse {
     /// Signed URL for the object, as returned by the server.
     #[serde(rename = "signedURL")]
@@ -469,6 +522,7 @@ pub struct SignedUrlResponse {
 
 /// Entry in a batch signed URL response.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct SignedUrlBatchEntry {
     /// Error message if signing this path failed.
     #[serde(default)]
@@ -489,6 +543,7 @@ pub struct SignedUrlBatchEntry {
 /// has one.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(from = "RawSignedUploadUrlResponse")]
+#[non_exhaustive]
 pub struct SignedUploadUrlResponse {
     /// Server-relative upload URL carrying the `token` query parameter.
     pub url: Option<String>,
@@ -536,6 +591,7 @@ fn token_from_url(url: &str) -> Option<String> {
 
 /// Options for [`create_signed_upload_url_with_options`](crate::StorageBucketApi::create_signed_upload_url_with_options).
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct SignedUploadUrlOptions {
     /// Let the signed upload overwrite an existing object (`x-upsert: true`).
     pub upsert: bool,
@@ -556,6 +612,7 @@ impl SignedUploadUrlOptions {
 
 /// Result of [`upload_to_signed_url`](crate::StorageBucketApi::upload_to_signed_url).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SignedUploadResponse {
     /// The object path within the bucket (normalized).
     pub path: String,
@@ -570,6 +627,7 @@ pub struct SignedUploadResponse {
 /// Mirrors the `{ transform, download, cacheNonce, versionId }` options of
 /// storage-js `getPublicUrl()` / `createSignedUrl()` / `download()`.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct DownloadOptions {
     /// Server-side image transformation. An empty transform is ignored.
     pub transform: Option<TransformOptions>,
@@ -624,6 +682,7 @@ impl DownloadOptions {
 
 /// Sort configuration for [`list_v2`](crate::StorageBucketApi::list_v2).
 #[derive(Debug, Clone, Serialize)]
+#[non_exhaustive]
 pub struct SortByV2 {
     /// `"name"`, `"updated_at"` or `"created_at"`.
     pub column: String,
@@ -632,9 +691,27 @@ pub struct SortByV2 {
     pub order: Option<String>,
 }
 
+impl SortByV2 {
+    /// Sort by `column` (`"name"`, `"updated_at"` or `"created_at"`) in the
+    /// server's default direction.
+    pub fn new(column: impl Into<String>) -> Self {
+        Self {
+            column: column.into(),
+            order: None,
+        }
+    }
+
+    /// Set the sort direction.
+    pub fn order(mut self, order: SortOrder) -> Self {
+        self.order = Some(order.as_str().to_string());
+        self
+    }
+}
+
 /// Options for [`list_v2`](crate::StorageBucketApi::list_v2)
 /// (storage-js `listV2`). Unset fields use the server defaults.
 #[derive(Debug, Clone, Default, Serialize)]
+#[non_exhaustive]
 pub struct SearchV2Options {
     /// Maximum number of entries (server default 1000).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -685,16 +762,14 @@ impl SearchV2Options {
 
     /// Sort by `column` (`"name"`, `"updated_at"` or `"created_at"`).
     pub fn sort_by(mut self, column: &str, order: SortOrder) -> Self {
-        self.sort_by = Some(SortByV2 {
-            column: column.to_string(),
-            order: Some(order.as_str().to_string()),
-        });
+        self.sort_by = Some(SortByV2::new(column).order(order));
         self
     }
 }
 
 /// An object entry in a [`SearchV2Result`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SearchV2Object {
     /// Object name (last path segment).
     pub name: String,
@@ -723,6 +798,7 @@ pub struct SearchV2Object {
 
 /// A folder (common prefix) entry in a [`SearchV2Result`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SearchV2Folder {
     /// Folder name (last path segment).
     pub name: String,
@@ -733,6 +809,7 @@ pub struct SearchV2Folder {
 
 /// One page of [`list_v2`](crate::StorageBucketApi::list_v2) results.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SearchV2Result {
     /// Whether more results are available after this page.
     #[serde(default, rename = "hasNext")]
@@ -750,6 +827,7 @@ pub struct SearchV2Result {
 
 /// Response from bucket creation.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct CreateBucketResponse {
     /// Name of the created bucket.
     pub name: String,
@@ -757,6 +835,7 @@ pub struct CreateBucketResponse {
 
 /// Image resize mode for transforms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ResizeMode {
     /// Crop to fit exact dimensions (default).
     Cover,
@@ -785,6 +864,7 @@ impl std::fmt::Display for ResizeMode {
 
 /// Image output format for transforms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ImageFormat {
     /// Keep original format.
     Origin,
@@ -810,6 +890,7 @@ impl std::fmt::Display for ImageFormat {
 /// Matches the `transform` option in Supabase JS `download()`, `getPublicUrl()`,
 /// `createSignedUrl()`, and `createSignedUrls()`.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct TransformOptions {
     /// Target width in pixels.
     pub width: Option<u32>,
@@ -917,6 +998,7 @@ impl TransformOptions {
 ///
 /// Matches the response from Supabase Storage `info` endpoint.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct FileInfo {
     /// Object id.
     #[serde(default)]
@@ -939,18 +1021,38 @@ pub struct FileInfo {
     /// Entity tag of the object.
     #[serde(default)]
     pub etag: Option<String>,
-    /// Last-modified timestamp.
+    /// `Content-Encoding` of the stored bytes (e.g. `"gzip"`), or `None`
+    /// when no encoding is set.
+    #[serde(default)]
+    pub content_encoding: Option<String>,
+    /// Last-modified timestamp (ISO 8601); the server's `updated_at` of the object.
     #[serde(default)]
     pub last_modified: Option<String>,
     /// Creation timestamp (ISO 8601).
     #[serde(default)]
     pub created_at: Option<String>,
+    /// Last-update timestamp (ISO 8601), if the server sends it. Current
+    /// servers send [`last_modified`](Self::last_modified) instead (storage-js
+    /// marks `updated_at` deprecated), so this is usually `None`; use
+    /// `last_modified`.
+    #[serde(default)]
+    pub updated_at: Option<String>,
     /// Id of the bucket containing the object.
     #[serde(default)]
     pub bucket_id: Option<String>,
     /// Custom object metadata.
     #[serde(default)]
     pub metadata: Option<serde_json::Value>,
+    /// When this version was archived (ISO 8601), for non-current versions
+    /// in versioned buckets.
+    #[serde(default)]
+    pub archived_at: Option<String>,
+    /// Whether this entry is a delete marker rather than a real object version.
+    #[serde(default)]
+    pub is_delete_marker: Option<bool>,
+    /// Whether the object was created while the bucket had versioning enabled.
+    #[serde(default)]
+    pub is_versioned: Option<bool>,
 }
 
 // ─── Bucket lifecycle configuration ──────────────────────────
@@ -1493,6 +1595,55 @@ mod tests {
     }
 
     #[test]
+    fn file_info_deserializes_versioning_and_timestamp_fields() {
+        let json = r#"{
+            "id": "abc-123",
+            "name": "photo.png",
+            "content_encoding": "gzip",
+            "last_modified": "2024-01-02T00:00:00Z",
+            "updated_at": "2024-01-02T00:00:00Z",
+            "archived_at": null,
+            "is_delete_marker": false,
+            "is_versioned": true
+        }"#;
+        let info: FileInfo = serde_json::from_str(json).unwrap();
+        assert_eq!(info.content_encoding.as_deref(), Some("gzip"));
+        assert_eq!(info.updated_at.as_deref(), Some("2024-01-02T00:00:00Z"));
+        assert!(info.archived_at.is_none());
+        assert_eq!(info.is_delete_marker, Some(false));
+        assert_eq!(info.is_versioned, Some(true));
+    }
+
+    #[test]
+    fn file_options_headers_builder_appends_in_order() {
+        let opts = FileOptions::new()
+            .header("x-a", "1")
+            .headers([("x-b", "2"), ("x-a", "3")])
+            .headers(vec![(String::from("x-c"), String::from("4"))]);
+        assert_eq!(
+            opts.headers,
+            vec![
+                ("x-a".to_string(), "1".to_string()),
+                ("x-b".to_string(), "2".to_string()),
+                ("x-a".to_string(), "3".to_string()),
+                ("x-c".to_string(), "4".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn sort_by_constructors() {
+        let s = SortBy::new("name", SortOrder::Desc);
+        assert_eq!((s.column.as_str(), s.order.as_str()), ("name", "desc"));
+        let v2 = SortByV2::new("created_at");
+        assert!(v2.order.is_none());
+        assert_eq!(
+            SortByV2::new("name").order(SortOrder::Asc).order.as_deref(),
+            Some("asc")
+        );
+    }
+
+    #[test]
     fn file_info_deserialization_minimal() {
         let json = r#"{}"#;
         let info: FileInfo = serde_json::from_str(json).unwrap();
@@ -1500,6 +1651,7 @@ mod tests {
         assert!(info.name.is_none());
         assert!(info.size.is_none());
         assert!(info.content_type.is_none());
+        assert!(info.updated_at.is_none());
     }
 
     #[test]

@@ -2,6 +2,7 @@ use serde::Deserialize;
 
 /// A single error entry from the GraphQL `errors` array.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct GraphqlApiError {
     /// Human-readable error message.
     pub message: String,
@@ -18,6 +19,7 @@ pub struct GraphqlApiError {
 
 /// Source location of a GraphQL error.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct GraphqlErrorLocation {
     /// 1-based line number.
     pub line: u64,

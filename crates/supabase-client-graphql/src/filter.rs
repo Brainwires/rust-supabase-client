@@ -1,7 +1,14 @@
 use serde_json::{json, Value};
 
 /// Filter operators supported by pg_graphql.
+///
+/// Not every operator is available on every `<Type>Filter` (for example
+/// `regex` only on `StringFilter`, `contains` only on list filters); the
+/// server rejects an operator the column's filter type lacks.
+///
+/// `#[non_exhaustive]`: pg_graphql adds operators over time.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum FilterOp {
     /// Equal (`eq`).
     Eq,
@@ -25,6 +32,16 @@ pub enum FilterOp {
     Ilike,
     /// Prefix match (`startsWith`).
     StartsWith,
+    /// POSIX regular expression match (`regex`).
+    Regex,
+    /// Case-insensitive POSIX regular expression match (`iregex`).
+    Iregex,
+    /// Array column contains every given element (`contains`).
+    Contains,
+    /// Every element of the array column is in the given list (`containedBy`).
+    ContainedBy,
+    /// Array column and the given list have an element in common (`overlaps`).
+    Overlaps,
 }
 
 impl FilterOp {
@@ -42,6 +59,11 @@ impl FilterOp {
             FilterOp::Like => "like",
             FilterOp::Ilike => "ilike",
             FilterOp::StartsWith => "startsWith",
+            FilterOp::Regex => "regex",
+            FilterOp::Iregex => "iregex",
+            FilterOp::Contains => "contains",
+            FilterOp::ContainedBy => "containedBy",
+            FilterOp::Overlaps => "overlaps",
         }
     }
 }
@@ -222,6 +244,60 @@ impl GqlFilter {
         }
     }
 
+    /// Create a `regex` (POSIX regular expression) filter:
+    /// `{ column: { regex: pattern } }`.
+    pub fn regex(column: impl Into<String>, pattern: impl Into<String>) -> Self {
+        GqlFilter::Field {
+            column: column.into(),
+            op: FilterOp::Regex,
+            value: Value::String(pattern.into()),
+        }
+    }
+
+    /// Create an `iregex` (case-insensitive POSIX regular expression) filter:
+    /// `{ column: { iregex: pattern } }`.
+    pub fn iregex(column: impl Into<String>, pattern: impl Into<String>) -> Self {
+        GqlFilter::Field {
+            column: column.into(),
+            op: FilterOp::Iregex,
+            value: Value::String(pattern.into()),
+        }
+    }
+
+    /// Create a `contains` filter for an array column:
+    /// `{ column: { contains: values } }`. Matches rows whose array holds
+    /// every given element. `values` is a list (`vec!["a", "b"]`) or a
+    /// single scalar.
+    pub fn contains(column: impl Into<String>, values: impl Into<Value>) -> Self {
+        GqlFilter::Field {
+            column: column.into(),
+            op: FilterOp::Contains,
+            value: values.into(),
+        }
+    }
+
+    /// Create a `containedBy` filter for an array column:
+    /// `{ column: { containedBy: values } }`. Matches rows whose every array
+    /// element is in `values` (a list or a single scalar).
+    pub fn contained_by(column: impl Into<String>, values: impl Into<Value>) -> Self {
+        GqlFilter::Field {
+            column: column.into(),
+            op: FilterOp::ContainedBy,
+            value: values.into(),
+        }
+    }
+
+    /// Create an `overlaps` filter for an array column:
+    /// `{ column: { overlaps: values } }`. Matches rows whose array shares at
+    /// least one element with `values`.
+    pub fn overlaps(column: impl Into<String>, values: impl Into<Value>) -> Self {
+        GqlFilter::Field {
+            column: column.into(),
+            op: FilterOp::Overlaps,
+            value: values.into(),
+        }
+    }
+
     /// Logical AND of multiple filters.
     pub fn and(filters: Vec<GqlFilter>) -> Self {
         GqlFilter::And(filters)
@@ -354,6 +430,35 @@ mod tests {
         let f = GqlFilter::starts_with("name", "foo");
         let v = f.to_value();
         assert_eq!(v, json!({"name": {"startsWith": "foo"}}));
+    }
+
+    #[test]
+    fn filter_regex_and_array_ops() {
+        assert_eq!(
+            GqlFilter::regex("name", "^a.*z$").to_value(),
+            json!({"name": {"regex": "^a.*z$"}})
+        );
+        assert_eq!(
+            GqlFilter::iregex("name", "^A").to_value(),
+            json!({"name": {"iregex": "^A"}})
+        );
+        assert_eq!(
+            GqlFilter::contains("tags", vec!["tech", "innovation"]).to_value(),
+            json!({"tags": {"contains": ["tech", "innovation"]}})
+        );
+        assert_eq!(
+            GqlFilter::contains("tags", "tech").to_value(),
+            json!({"tags": {"contains": "tech"}})
+        );
+        assert_eq!(
+            GqlFilter::contained_by("tags", vec!["a", "b"]).to_value(),
+            json!({"tags": {"containedBy": ["a", "b"]}})
+        );
+        assert_eq!(
+            GqlFilter::overlaps("tags", vec!["tech", "travel"]).to_value(),
+            json!({"tags": {"overlaps": ["tech", "travel"]}})
+        );
+        assert_eq!(FilterOp::ContainedBy.as_str(), "containedBy");
     }
 
     #[test]

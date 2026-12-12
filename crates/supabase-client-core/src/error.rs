@@ -182,7 +182,11 @@ impl From<sqlx::Error> for SupabaseError {
 pub type SupabaseResult<T> = Result<T, SupabaseError>;
 
 /// HTTP-like status codes for response metadata.
+///
+/// The enum is `#[non_exhaustive]`: match with a wildcard arm, as further
+/// codes may be added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StatusCode {
     /// 200 OK.
     Ok = 200,

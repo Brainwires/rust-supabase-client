@@ -152,6 +152,7 @@ fn api_err(e: AuthError) -> (u16, String, Option<AuthErrorCode>) {
             status,
             message,
             error_code,
+            ..
         } => (status, message, error_code),
         other => panic!("expected AuthError::Api, got {other:?}"),
     }
@@ -245,9 +246,136 @@ async fn weak_password_error_maps_code_message_and_status() {
         err.to_string(),
         "Auth API error (422): Password should be at least 8 characters."
     );
+    assert_eq!(
+        err.weak_password_reasons(),
+        Some(&["length".to_string()][..])
+    );
     // The code is the error's source.
     let source = std::error::Error::source(&err).expect("error code as source");
     assert_eq!(source.to_string(), "weak_password");
+}
+
+fn weak_password_body() -> Value {
+    json!({
+        "code": 422, "error_code": "weak_password",
+        "msg": "Password is known to be weak and easy to guess",
+        "weak_password": {"reasons": ["length", "characters", "pwned"]}
+    })
+}
+
+fn assert_weak_password(err: &AuthError) {
+    assert_eq!(err.status(), Some(422));
+    assert_eq!(err.error_code(), Some(&AuthErrorCode::WeakPassword));
+    assert_eq!(
+        err.weak_password_reasons(),
+        Some(&["length".to_string(), "characters".into(), "pwned".into()][..])
+    );
+    match err {
+        AuthError::Api {
+            weak_password: Some(wp),
+            ..
+        } => assert_eq!(wp.reasons, ["length", "characters", "pwned"]),
+        other => panic!("expected AuthError::Api with weak_password, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn weak_password_reasons_on_sign_up_update_user_and_admin() {
+    let s = MockServer::start().await;
+    respond_all(&s, 422, weak_password_body()).await;
+    let a = client(&s);
+    let err = a
+        .sign_up(SignUpParams::phone("+15550001", "123"))
+        .await
+        .unwrap_err();
+    assert_weak_password(&err);
+    let err = a
+        .update_user("jwt", UpdateUserParams::new().password("123"))
+        .await
+        .unwrap_err();
+    assert_weak_password(&err);
+    let admin = a.admin_with_key(SERVICE);
+    let err = admin
+        .create_user(AdminCreateUserParams::new().email("a@b.c").password("123"))
+        .await
+        .unwrap_err();
+    assert_weak_password(&err);
+    let err = admin
+        .update_user_by_id("u1", AdminUpdateUserParams::new().password("123"))
+        .await
+        .unwrap_err();
+    assert_weak_password(&err);
+}
+
+#[tokio::test]
+async fn weak_password_reasons_edge_shapes() {
+    // `weak_password` code without the object: empty reasons (supabase-js `|| []`).
+    let s = MockServer::start().await;
+    respond_all(
+        &s,
+        422,
+        json!({"error_code": "weak_password", "msg": "weak"}),
+    )
+    .await;
+    let err = client(&s)
+        .sign_up(SignUpParams::email("a@b.c", "x"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.error_code(), Some(&AuthErrorCode::WeakPassword));
+    assert_eq!(err.weak_password_reasons(), Some(&[][..]));
+
+    // Older GoTrue: the object but no error code still means weak_password.
+    let s = MockServer::start().await;
+    respond_all(
+        &s,
+        422,
+        json!({"code": 422, "msg": "weak", "weak_password": {"reasons": ["length"]}}),
+    )
+    .await;
+    let err = client(&s)
+        .sign_up(SignUpParams::email("a@b.c", "x"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.error_code(), Some(&AuthErrorCode::WeakPassword));
+    assert_eq!(
+        err.weak_password_reasons(),
+        Some(&["length".to_string()][..])
+    );
+
+    // A malformed object is ignored; the rest of the body still decodes.
+    let s = MockServer::start().await;
+    respond_all(
+        &s,
+        422,
+        json!({"msg": "bad", "weak_password": {"reasons": [1, 2]}}),
+    )
+    .await;
+    let err = client(&s)
+        .sign_up(SignUpParams::email("a@b.c", "x"))
+        .await
+        .unwrap_err();
+    assert_eq!(api_err(err), (422, "bad".to_string(), None));
+
+    // Any other error has no reasons.
+    let s = MockServer::start().await;
+    respond_all(
+        &s,
+        422,
+        json!({"error_code": "same_password", "msg": "same", "weak_password": {"reasons": ["length"]}}),
+    )
+    .await;
+    let err = client(&s)
+        .update_user("jwt", UpdateUserParams::new().password("x"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.error_code(), Some(&AuthErrorCode::SamePassword));
+    assert_eq!(err.weak_password_reasons(), None);
+    assert_eq!(AuthError::NoSession.weak_password_reasons(), None);
+    assert_eq!(
+        AuthError::api(422, "m", Some(AuthErrorCode::WeakPassword)).weak_password_reasons(),
+        Some(&[][..])
+    );
+    assert_eq!(AuthError::api(400, "m", None).weak_password_reasons(), None);
 }
 
 #[tokio::test]
@@ -502,11 +630,7 @@ fn non_api_errors_have_no_status_or_code() {
         AuthError::Storage("disk full".into()).to_string(),
         "Session storage error: disk full"
     );
-    let api = AuthError::Api {
-        status: 400,
-        message: "m".into(),
-        error_code: None,
-    };
+    let api = AuthError::api(400, "m", None);
     assert!(std::error::Error::source(&api).is_none());
 }
 
@@ -810,12 +934,12 @@ async fn admin_create_and_update_user_errors() {
     let a = client(&s);
     let admin = a.admin_with_key(SERVICE);
     let err = admin
-        .create_user(AdminCreateUserParams {
-            email: Some("dup@b.c".into()),
-            phone_confirm: Some(false),
-            ban_duration: Some("none".into()),
-            ..Default::default()
-        })
+        .create_user(
+            AdminCreateUserParams::new()
+                .email("dup@b.c")
+                .phone_confirm(false)
+                .ban_duration("none"),
+        )
         .await
         .unwrap_err();
     assert_eq!(
@@ -836,11 +960,9 @@ async fn admin_create_and_update_user_errors() {
     let err = admin
         .update_user_by_id(
             "u1",
-            AdminUpdateUserParams {
-                phone: Some("+15550001".into()),
-                password: Some("new-pass".into()),
-                ..Default::default()
-            },
+            AdminUpdateUserParams::new()
+                .phone("+15550001")
+                .password("new-pass"),
         )
         .await
         .unwrap_err();
@@ -1435,9 +1557,7 @@ async fn mfa_challenge_default_and_with_channel() {
     a.mfa_challenge_with_params(
         "jwt",
         "f 1",
-        MfaChallengeParams {
-            channel: Some(OtpChannel::Whatsapp),
-        },
+        MfaChallengeParams::new().channel(OtpChannel::Whatsapp),
     )
     .await
     .unwrap();
@@ -1627,7 +1747,7 @@ async fn mfa_unenroll_error() {
 }
 
 #[tokio::test]
-async fn mfa_list_factors_categorises_verified_totp_and_phone_only() {
+async fn mfa_list_factors_categorises_verified_factors_by_type() {
     let s = MockServer::start().await;
     let mut user = user_json("u1");
     user["factors"] = json!([
@@ -1635,16 +1755,19 @@ async fn mfa_list_factors_categorises_verified_totp_and_phone_only() {
         {"id": "t2", "factor_type": "totp", "status": "unverified"},
         {"id": "p1", "factor_type": "phone", "status": "verified", "phone": "+1"},
         {"id": "p2", "factor_type": "phone", "status": "unverified"},
-        {"id": "w1", "factor_type": "webauthn", "status": "verified"}
+        {"id": "w1", "factor_type": "webauthn", "status": "verified"},
+        {"id": "w2", "factor_type": "webauthn", "status": "unverified"}
     ]);
     respond_all(&s, 200, user).await;
     let a = client(&s);
     let list = a.mfa_list_factors("jwt").await.unwrap();
     assert_req(&single(&s).await, "GET", "/auth/v1/user", &[], Some("jwt"));
     let ids = |v: &[Factor]| v.iter().map(|f| f.id.clone()).collect::<Vec<_>>();
-    assert_eq!(ids(&list.all), ["t1", "t2", "p1", "p2", "w1"]);
+    assert_eq!(ids(&list.all), ["t1", "t2", "p1", "p2", "w1", "w2"]);
     assert_eq!(ids(&list.totp), ["t1"]);
     assert_eq!(ids(&list.phone), ["p1"]);
+    // Like supabase-js: only verified WebAuthn factors are in `webauthn`.
+    assert_eq!(ids(&list.webauthn), ["w1"]);
 }
 
 #[tokio::test]
@@ -1652,7 +1775,12 @@ async fn mfa_list_factors_without_factors_is_empty_and_errors_propagate() {
     let s = MockServer::start().await;
     respond_all(&s, 200, user_json("u1")).await;
     let list = client(&s).mfa_list_factors("jwt").await.unwrap();
-    assert!(list.all.is_empty() && list.totp.is_empty() && list.phone.is_empty());
+    assert!(
+        list.all.is_empty()
+            && list.totp.is_empty()
+            && list.phone.is_empty()
+            && list.webauthn.is_empty()
+    );
 
     let s = MockServer::start().await;
     respond_all(&s, 401, json!({"msg": "JWT expired"})).await;
@@ -2766,12 +2894,10 @@ async fn update_user_with_redirect_nonce_and_data() {
     let user = a
         .update_user_with_options(
             "jwt",
-            UpdateUserParams {
-                password: Some("new-pass".into()),
-                nonce: Some("123456".into()),
-                data: Some(json!({"theme": "dark"})),
-                ..Default::default()
-            },
+            UpdateUserParams::new()
+                .password("new-pass")
+                .nonce("123456")
+                .data(json!({"theme": "dark"})),
             UpdateUserOptions::new().email_redirect_to("https://app/changed"),
         )
         .await
@@ -2804,13 +2930,7 @@ async fn update_user_same_password_error() {
     let session: Session = serde_json::from_value(session_json("jwt")).unwrap();
     a.set_session_unchecked(session).await;
     let err = a
-        .update_user(
-            "jwt",
-            UpdateUserParams {
-                password: Some("same".into()),
-                ..Default::default()
-            },
-        )
+        .update_user("jwt", UpdateUserParams::new().password("same"))
         .await
         .unwrap_err();
     assert_eq!(err.error_code(), Some(&AuthErrorCode::SamePassword));
@@ -3449,7 +3569,7 @@ async fn pinned_keys_never_fetch_and_reject_unknown_kids() {
     let s = MockServer::start().await;
     respond_all(&s, 200, user_json("u")).await;
     let a = client(&s);
-    let pinned = JwksResponse { keys: vec![] };
+    let pinned = JwksResponse::new(vec![]);
     let token = jwt(
         json!({"alg": "ES256", "kid": "k1"}),
         json!({"exp": now() + 600}),
@@ -3507,7 +3627,7 @@ async fn pinned_keys_send_shared_secret_and_kidless_tokens_to_gotrue() {
     let s = MockServer::start().await;
     respond_all(&s, 200, user_json("u")).await;
     let a = client(&s);
-    let pinned = JwksResponse { keys: vec![] };
+    let pinned = JwksResponse::new(vec![]);
     let with_kid = jwt(
         json!({"alg": "HS256", "kid": "legacy"}),
         json!({"exp": now() + 600}),

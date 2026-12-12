@@ -7,7 +7,7 @@ use serde_json::json;
 use supabase_client_core::http::{CLIENT_INFO, X_CLIENT_INFO};
 use supabase_client_core::{RetryConfig, SupabaseClient};
 use supabase_client_query::*;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// A client whose retries are fast enough for tests.
@@ -161,16 +161,97 @@ async fn no_retry_opts_a_query_out() {
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 
     // CSV and GeoJSON selects honour the opt-out too.
-    let err = c
+    let resp = c
         .from("cities")
         .select("*")
         .csv()
         .no_retry()
         .execute()
-        .await
-        .unwrap_err();
+        .await;
+    assert_eq!(resp.status, 503);
+    let err = resp.into_result().unwrap_err();
     assert_eq!(err.status(), Some(503));
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
+
+    let resp = c
+        .from("cities")
+        .select("*")
+        .geojson()
+        .no_retry()
+        .execute()
+        .await;
+    assert_eq!(resp.status, 503);
+    assert_eq!(resp.error.as_ref().and_then(|e| e.status()), Some(503));
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+}
+
+/// `.csv()` / `.geojson()` keep every select modifier: filters, order,
+/// range, count option and schema all reach the request, and the response
+/// carries the HTTP status and the count.
+#[tokio::test]
+async fn csv_and_geojson_accept_select_modifiers() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/cities"))
+        .and(query_param("country", "eq.NZ"))
+        .and(query_param("order", "name.asc"))
+        .and(header("accept", "text/csv"))
+        .and(header("accept-profile", "geo"))
+        .and(header("prefer", "count=planned"))
+        .and(header("range", "0-4"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-range", "0-4/12")
+                .set_body_string("name\nAuckland\n"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/cities"))
+        .and(query_param("country", "eq.NZ"))
+        .and(header("accept", "application/geo+json"))
+        .and(header("accept-profile", "geo"))
+        .and(header("prefer", "count=exact"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-range", "0-0/1")
+                .set_body_json(json!({"type": "FeatureCollection", "features": []})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let c = client(&server, RetryConfig::disabled());
+    let resp = c
+        .from("cities")
+        .select("name")
+        .csv()
+        .eq("country", "NZ")
+        .order("name", OrderDirection::Ascending)
+        .range(0, 4)
+        .count_option(CountOption::Planned)
+        .schema("geo")
+        .execute()
+        .await;
+    assert!(resp.is_ok(), "{:?}", resp.error);
+    assert_eq!(resp.status, 206);
+    assert_eq!(resp.count, Some(12));
+    assert_eq!(resp.into_data(), "name\nAuckland\n");
+
+    let resp = c
+        .from("cities")
+        .select("*")
+        .eq("country", "NZ")
+        .geojson()
+        .count()
+        .schema("geo")
+        .execute()
+        .await;
+    assert!(resp.is_ok(), "{:?}", resp.error);
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.count, Some(1));
+    assert_eq!(resp.data["type"], "FeatureCollection");
 }
 
 #[tokio::test]

@@ -4,7 +4,10 @@ use std::fmt;
 /// Error response format from the GoTrue API.
 ///
 /// GoTrue may return errors in different shapes; this covers the common fields.
+///
+/// `#[non_exhaustive]`: decode it from JSON; fields may be added.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct GoTrueErrorResponse {
     /// OAuth-style error identifier (e.g. `invalid_grant`).
     #[serde(default)]
@@ -25,6 +28,36 @@ pub struct GoTrueErrorResponse {
     /// Machine-readable GoTrue error code (e.g. `invalid_credentials`).
     #[serde(default)]
     pub error_code: Option<String>,
+    /// Why a password was rejected (`weak_password` object), sent with
+    /// `weak_password` errors. A malformed object is ignored.
+    #[serde(default, deserialize_with = "lenient_weak_password")]
+    pub weak_password: Option<WeakPassword>,
+}
+
+/// The reasons GoTrue gives for rejecting a password as too weak.
+///
+/// GoTrue sends `{"code": "weak_password", "weak_password": {"reasons": [...]}}`;
+/// reasons are e.g. `length`, `characters` and `pwned`. Mirrors the `reasons`
+/// of `supabase-js` `AuthWeakPasswordError`; read it through
+/// [`AuthError::weak_password_reasons`].
+///
+/// `#[non_exhaustive]`: fields may be added.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct WeakPassword {
+    /// Why the password was rejected (`length`, `characters`, `pwned`, ...).
+    #[serde(default)]
+    pub reasons: Vec<String>,
+}
+
+/// Decode `weak_password`, treating a malformed value as absent rather than
+/// failing the whole error body.
+fn lenient_weak_password<'de, D>(deserializer: D) -> Result<Option<WeakPassword>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|v| serde_json::from_value(v).ok()))
 }
 
 impl GoTrueErrorResponse {
@@ -67,7 +100,11 @@ pub enum AuthError {
     Http(#[from] reqwest::Error),
 
     /// GoTrue API returned an error response.
+    ///
+    /// `#[non_exhaustive]`: match it with `AuthError::Api { status, .. }`;
+    /// build one with [`AuthError::api`].
     #[error("Auth API error ({status}): {message}")]
+    #[non_exhaustive]
     Api {
         /// HTTP status code of the response.
         status: u16,
@@ -76,6 +113,12 @@ pub enum AuthError {
         /// Machine-readable GoTrue error code, when the response carried one.
         #[source]
         error_code: Option<AuthErrorCode>,
+        /// Set when GoTrue rejected a password as too weak (sign-up,
+        /// `update_user`, admin user create/update): the error code is then
+        /// [`AuthErrorCode::WeakPassword`] and this carries the reasons
+        /// (empty when GoTrue sent none), like `supabase-js`
+        /// `AuthWeakPasswordError`. See [`AuthError::weak_password_reasons`].
+        weak_password: Option<WeakPassword>,
     },
 
     /// Invalid configuration (missing URL or key).
@@ -119,6 +162,49 @@ pub enum AuthError {
 }
 
 impl AuthError {
+    /// Build an [`Api`](Self::Api) error, e.g. for tests or mocks. With
+    /// [`AuthErrorCode::WeakPassword`] it carries empty weak-password
+    /// reasons, otherwise none.
+    pub fn api(status: u16, message: impl Into<String>, error_code: Option<AuthErrorCode>) -> Self {
+        let weak_password =
+            (error_code == Some(AuthErrorCode::WeakPassword)).then(WeakPassword::default);
+        Self::Api {
+            status,
+            message: message.into(),
+            error_code,
+            weak_password,
+        }
+    }
+
+    /// Build an [`Api`](Self::Api) error from a decoded GoTrue error body.
+    ///
+    /// Like `supabase-js`: a body with a non-empty `weak_password.reasons`
+    /// but no error code (GoTrue before error codes) gets
+    /// [`AuthErrorCode::WeakPassword`], and a `weak_password` code without
+    /// the object gets empty reasons.
+    pub(crate) fn from_gotrue_response(status: u16, body: GoTrueErrorResponse) -> Self {
+        let mut error_code = body.code_str().as_deref().map(AuthErrorCode::from);
+        let mut weak_password = body.weak_password.clone();
+        if error_code.is_none()
+            && weak_password
+                .as_ref()
+                .is_some_and(|wp| !wp.reasons.is_empty())
+        {
+            error_code = Some(AuthErrorCode::WeakPassword);
+        }
+        if error_code == Some(AuthErrorCode::WeakPassword) {
+            weak_password.get_or_insert_with(WeakPassword::default);
+        } else {
+            weak_password = None;
+        }
+        Self::Api {
+            status,
+            message: body.error_message(),
+            error_code,
+            weak_password,
+        }
+    }
+
     /// The HTTP status of an [`Api`](Self::Api) error.
     pub fn status(&self) -> Option<u16> {
         match self {
@@ -131,6 +217,22 @@ impl AuthError {
     pub fn error_code(&self) -> Option<&AuthErrorCode> {
         match self {
             Self::Api { error_code, .. } => error_code.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Why GoTrue rejected a password as too weak (`length`, `characters`,
+    /// `pwned`, ...), for an [`Api`](Self::Api) error with code
+    /// [`AuthErrorCode::WeakPassword`]. `Some(&[])` when GoTrue gave no
+    /// reasons, `None` for every other error.
+    ///
+    /// Mirrors `AuthWeakPasswordError.reasons` in `supabase-js`.
+    pub fn weak_password_reasons(&self) -> Option<&[String]> {
+        match self {
+            Self::Api {
+                weak_password: Some(wp),
+                ..
+            } => Some(&wp.reasons),
             _ => None,
         }
     }
@@ -379,6 +481,25 @@ mod tests {
             assert_eq!(parsed, *expected);
             assert_eq!(parsed.to_string(), *s);
         }
+    }
+
+    #[test]
+    fn weak_password_body_decodes_reasons() {
+        let r: GoTrueErrorResponse = serde_json::from_str(
+            r#"{"code":"weak_password","message":"weak","weak_password":{"reasons":["length","pwned"]}}"#,
+        )
+        .unwrap();
+        let err = AuthError::from_gotrue_response(422, r);
+        assert_eq!(err.error_code(), Some(&AuthErrorCode::WeakPassword));
+        assert_eq!(
+            err.weak_password_reasons(),
+            Some(&["length".to_string(), "pwned".to_string()][..])
+        );
+        // Malformed `weak_password` does not fail the whole body.
+        let r: GoTrueErrorResponse =
+            serde_json::from_str(r#"{"msg":"x","weak_password":"nope"}"#).unwrap();
+        assert_eq!(r.weak_password, None);
+        assert_eq!(r.error_message(), "x");
     }
 
     #[test]

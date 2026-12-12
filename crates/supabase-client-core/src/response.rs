@@ -1,7 +1,13 @@
 use crate::error::{StatusCode, SupabaseError};
 
 /// Response type matching Supabase's `{ data, error, count, status }` pattern.
+///
+/// The struct is `#[non_exhaustive]`: build one with the constructors
+/// ([`ok`](Self::ok), [`ok_with_count`](Self::ok_with_count),
+/// [`created`](Self::created), [`no_content`](Self::no_content),
+/// [`error`](Self::error)) and adjust the public fields in place.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct SupabaseResponse<T> {
     /// The returned data (empty Vec on error).
     pub data: Vec<T>,
@@ -121,10 +127,7 @@ impl<T> SupabaseResponse<T> {
     }
 }
 
-impl<T> SupabaseResponse<T>
-where
-    T: Clone,
-{
+impl<T> SupabaseResponse<T> {
     /// Set the status code.
     pub fn with_status(mut self, status: StatusCode) -> Self {
         self.status = status;

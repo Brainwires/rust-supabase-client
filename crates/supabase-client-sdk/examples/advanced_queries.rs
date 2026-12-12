@@ -34,7 +34,8 @@ async fn main() -> Result<(), supabase_client_sdk::Error> {
         .order("name", OrderDirection::Ascending)
         .csv()
         .execute()
-        .await?;
+        .await
+        .into_result()?;
     println!("{}", csv);
 
     // ── Count options ──
@@ -100,12 +101,10 @@ async fn main() -> Result<(), supabase_client_sdk::Error> {
 
     // ── EXPLAIN with custom options ──
     println!("\n=== EXPLAIN with custom options ===");
-    let opts = ExplainOptions {
-        analyze: false,
-        verbose: true,
-        format: ExplainFormat::Text,
-        ..Default::default()
-    };
+    let opts = ExplainOptions::default()
+        .analyze(false)
+        .verbose(true)
+        .format(ExplainFormat::Text);
     let resp = client
         .from("cities")
         .select("*")

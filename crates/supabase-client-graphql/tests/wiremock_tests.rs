@@ -1071,6 +1071,52 @@ async fn filter_without_derivable_type_name_is_rejected() {
     assert!(q.starts_with("query($filter: ItemFilter)"), "{q}");
 }
 
+/// pg_graphql's `regex`, `iregex`, `contains`, `containedBy` and `overlaps`
+/// operators are sent in the `$filter` variable, never inlined.
+#[tokio::test]
+async fn regex_and_array_filters_sent_as_variables() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/graphql/v1"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(connection_payload("blogCollection")),
+        )
+        .mount(&server)
+        .await;
+    let client = mock_client(&server);
+    let filter = GqlFilter::and(vec![
+        GqlFilter::regex("title", "^Hello"),
+        GqlFilter::iregex("body", "world$"),
+        GqlFilter::contains("tags", vec!["tech", "innovation"]),
+        GqlFilter::contained_by("tags", vec!["tech", "innovation", "travel"]),
+        GqlFilter::overlaps("tags", vec!["tech", "travel"]),
+    ]);
+    let _: Connection<TestRow> = client
+        .collection("blogCollection")
+        .select(&["id", "name"])
+        .filter(filter)
+        .execute()
+        .await
+        .unwrap();
+
+    let reqs = server.received_requests().await.unwrap();
+    let body: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    let q = body["query"].as_str().unwrap();
+    assert!(q.starts_with("query($filter: blogFilter)"), "{q}");
+    assert!(q.contains("filter: $filter"), "{q}");
+    assert!(!q.contains("regex") && !q.contains("tech"), "{q}");
+    assert_eq!(
+        body["variables"]["filter"],
+        json!({"and": [
+            {"title": {"regex": "^Hello"}},
+            {"body": {"iregex": "world$"}},
+            {"tags": {"contains": ["tech", "innovation"]}},
+            {"tags": {"containedBy": ["tech", "innovation", "travel"]}},
+            {"tags": {"overlaps": ["tech", "travel"]}}
+        ]})
+    );
+}
+
 /// Item 2: errors are reported even when `data` does not fit `T`.
 #[tokio::test]
 async fn typed_execute_reports_errors_before_deserializing() {

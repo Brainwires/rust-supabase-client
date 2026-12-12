@@ -26,6 +26,7 @@ pub(crate) fn redact_opt<T>(value: &Option<T>) -> &'static str {
 /// Matches the Supabase GoTrue session object.
 ///
 /// The `Debug` output redacts `access_token` and `refresh_token`.
+#[non_exhaustive]
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
     /// JWT access token.
@@ -59,6 +60,7 @@ impl fmt::Debug for Session {
 /// A GoTrue user object.
 ///
 /// Matches the Supabase `User` type from the JS/C# client libraries.
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
     /// User ID (UUID).
@@ -114,6 +116,7 @@ pub struct User {
 }
 
 /// A linked auth provider identity.
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Identity {
     /// Identity ID.
@@ -140,6 +143,7 @@ pub struct Identity {
 }
 
 /// An MFA factor.
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Factor {
     /// Factor ID.
@@ -166,6 +170,7 @@ pub struct Factor {
 }
 
 /// MFA factor type.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FactorType {
@@ -185,6 +190,7 @@ impl fmt::Display for FactorType {
 }
 
 /// MFA factor status.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FactorStatus {
@@ -204,6 +210,7 @@ impl fmt::Display for FactorStatus {
 }
 
 /// Authenticator Assurance Level.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthenticatorAssuranceLevel {
     /// Single-factor authentication (password, OTP, etc.).
@@ -222,6 +229,7 @@ impl fmt::Display for AuthenticatorAssuranceLevel {
 }
 
 /// Response from MFA enroll.
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MfaEnrollResponse {
     /// ID of the new factor.
@@ -244,6 +252,7 @@ pub struct MfaEnrollResponse {
 ///
 /// The `Debug` output redacts all three fields: the QR code and URI encode
 /// the shared secret.
+#[non_exhaustive]
 #[derive(Clone, Serialize, Deserialize)]
 pub struct MfaTotpInfo {
     /// QR code as an SVG data URI.
@@ -265,6 +274,7 @@ impl fmt::Debug for MfaTotpInfo {
 }
 
 /// Response from MFA challenge.
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MfaChallengeResponse {
     /// Challenge ID, passed to verify.
@@ -278,6 +288,7 @@ pub struct MfaChallengeResponse {
 }
 
 /// Response from MFA unenroll.
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MfaUnenrollResponse {
     /// ID of the removed factor.
@@ -285,17 +296,22 @@ pub struct MfaUnenrollResponse {
 }
 
 /// Categorized list of enrolled MFA factors.
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct MfaListFactorsResponse {
     /// Verified TOTP factors.
     pub totp: Vec<Factor>,
     /// Verified phone factors.
     pub phone: Vec<Factor>,
+    /// Verified WebAuthn factors (passkeys, security keys). Enrol them with
+    /// `supabase-js` or another WebAuthn-capable client; this crate lists them.
+    pub webauthn: Vec<Factor>,
     /// All factors, verified or not.
     pub all: Vec<Factor>,
 }
 
 /// Authenticator assurance level info.
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct AuthenticatorAssuranceLevelInfo {
     /// Assurance level of the current session.
@@ -307,6 +323,7 @@ pub struct AuthenticatorAssuranceLevelInfo {
 }
 
 /// Authentication Method Reference entry from the JWT.
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AmrEntry {
     /// Authentication method (e.g. `password`, `totp`, `oauth`).
@@ -317,6 +334,7 @@ pub struct AmrEntry {
 }
 
 /// Response from SSO sign-in.
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SsoSignInResponse {
     /// Identity provider URL to redirect the user to.
@@ -324,6 +342,7 @@ pub struct SsoSignInResponse {
 }
 
 /// Response from identity link (returns redirect URL).
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct LinkIdentityResponse {
     /// Provider URL to redirect the user to in order to link the identity.
@@ -340,6 +359,7 @@ pub struct LinkIdentityResponse {
 /// - when confirmation is required, a bare user object, which fills `user`.
 ///
 /// The explicit `{ "session": ..., "user": ... }` shape is accepted too.
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize)]
 pub struct AuthResponse {
     /// The session; `None` when email confirmation is still pending.
@@ -400,6 +420,7 @@ impl<'de> Deserialize<'de> for AuthResponse {
 }
 
 /// Paginated list of users returned by admin endpoints.
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize)]
 pub struct AdminUserListResponse {
     /// Users on this page.
@@ -421,6 +442,7 @@ pub struct AdminUserListResponse {
 /// Supported OAuth providers.
 ///
 /// Matches the provider strings accepted by Supabase GoTrue.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OAuthProvider {
     /// Apple.
@@ -504,6 +526,7 @@ impl fmt::Display for OAuthProvider {
 // ─── OAuth Server Types ──────────────────────────────────────
 
 /// OAuth client grant type.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OAuthClientGrantType {
     /// `authorization_code` grant.
@@ -515,6 +538,7 @@ pub enum OAuthClientGrantType {
 }
 
 /// OAuth client response type.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OAuthClientResponseType {
     /// `code` response type.
@@ -523,6 +547,7 @@ pub enum OAuthClientResponseType {
 }
 
 /// OAuth client type (public or confidential).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OAuthClientType {
@@ -533,6 +558,7 @@ pub enum OAuthClientType {
 }
 
 /// OAuth client registration type.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OAuthClientRegistrationType {
@@ -545,6 +571,7 @@ pub enum OAuthClientRegistrationType {
 /// A registered OAuth client.
 ///
 /// The `Debug` output redacts `client_secret`.
+#[non_exhaustive]
 #[derive(Clone, Serialize, Deserialize)]
 pub struct OAuthClient {
     /// OAuth client identifier.
@@ -606,6 +633,7 @@ impl fmt::Debug for OAuthClient {
 }
 
 /// Paginated list of OAuth clients.
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize)]
 pub struct OAuthClientListResponse {
     /// The OAuth clients.
@@ -616,6 +644,7 @@ pub struct OAuthClientListResponse {
 }
 
 /// OAuth authorization client info (subset shown during consent).
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthAuthorizationClient {
     /// Client ID.
@@ -631,6 +660,7 @@ pub struct OAuthAuthorizationClient {
 }
 
 /// User info in authorization details.
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthAuthorizationUser {
     /// User ID.
@@ -641,6 +671,7 @@ pub struct OAuthAuthorizationUser {
 }
 
 /// OAuth authorization details (consent screen data).
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthAuthorizationDetails {
     /// ID of the pending authorization request.
@@ -657,6 +688,7 @@ pub struct OAuthAuthorizationDetails {
 }
 
 /// Redirect response from authorization consent.
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthRedirect {
     /// URL to redirect the user to.
@@ -664,6 +696,7 @@ pub struct OAuthRedirect {
 }
 
 /// Response from getAuthorizationDetails — either details or a redirect.
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum OAuthAuthorizationDetailsResponse {
@@ -674,6 +707,7 @@ pub enum OAuthAuthorizationDetailsResponse {
 }
 
 /// A granted OAuth permission.
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthGrant {
     /// Client that was granted access.
@@ -733,6 +767,7 @@ impl fmt::Display for PkceCodeChallenge {
 /// A PKCE verifier/challenge pair for OAuth 2.1 authorization code flow.
 ///
 /// `Debug` redacts the verifier.
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct PkcePair {
     /// Code verifier; keep secret and send at token exchange.
@@ -744,6 +779,7 @@ pub struct PkcePair {
 /// OAuth token response from the `/oauth/token` endpoint.
 ///
 /// `Debug` redacts `access_token`, `refresh_token` and `id_token`.
+#[non_exhaustive]
 #[derive(Clone, Serialize, Deserialize)]
 pub struct OAuthTokenResponse {
     /// Access token (JWT).
@@ -780,6 +816,7 @@ impl fmt::Debug for OAuthTokenResponse {
 /// OpenID Connect discovery document.
 ///
 /// Fetched from `/.well-known/openid-configuration`.
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenIdConfiguration {
     /// Issuer identifier.
@@ -825,13 +862,23 @@ pub struct OpenIdConfiguration {
 /// JSON Web Key Set response.
 ///
 /// Fetched from the `jwks_uri` in the OIDC discovery document.
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JwksResponse {
     /// The signing keys.
     pub keys: Vec<Jwk>,
 }
 
+impl JwksResponse {
+    /// A key set of `keys`, e.g. to pin for
+    /// [`AuthClient::get_claims_with_keys`](crate::AuthClient::get_claims_with_keys).
+    pub fn new(keys: Vec<Jwk>) -> Self {
+        Self { keys }
+    }
+}
+
 /// Individual JSON Web Key.
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Jwk {
     /// Key type (e.g., "RSA", "EC").
@@ -871,6 +918,7 @@ pub struct Jwk {
 }
 
 /// OTP delivery channel for phone-based OTP.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OtpChannel {
@@ -890,6 +938,7 @@ impl fmt::Display for OtpChannel {
 }
 
 /// Blockchain type for Web3 wallet authentication.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Web3Chain {
@@ -909,6 +958,7 @@ impl fmt::Display for Web3Chain {
 }
 
 /// Parameters for signing in with a Web3 wallet.
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize)]
 pub struct Web3SignInParams {
     /// Blockchain the wallet belongs to.
@@ -973,6 +1023,7 @@ impl fmt::Display for FlowType {
 /// GoTrue answers with the user object plus the link fields at the top
 /// level; like `supabase-js` this splits them into `properties` and `user`.
 /// `Debug` redacts the link, the OTP and the hashed token.
+#[non_exhaustive]
 #[derive(Clone, Serialize)]
 pub struct GenerateLinkResponse {
     /// The generated link and its tokens.
@@ -982,6 +1033,7 @@ pub struct GenerateLinkResponse {
 }
 
 /// The link-specific part of a [`GenerateLinkResponse`].
+#[non_exhaustive]
 #[derive(Clone, Serialize, Deserialize)]
 pub struct GenerateLinkProperties {
     /// The full link to send to the user (carries the token).
@@ -1081,6 +1133,7 @@ impl fmt::Display for SignOutScope {
 }
 
 /// OTP verification type.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OtpType {
@@ -1125,6 +1178,7 @@ impl fmt::Display for OtpType {
 /// Auth state change event types.
 ///
 /// Emitted when the stored session state changes (sign-in, sign-out, refresh, etc.).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthChangeEvent {
     /// The first event every subscription receives: the session the client
@@ -1161,6 +1215,7 @@ impl fmt::Display for AuthChangeEvent {
 }
 
 /// An auth state change notification, containing the event type and optional session.
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct AuthStateChange {
     /// The event that occurred.
@@ -1227,6 +1282,7 @@ impl fmt::Debug for AuthSubscription {
 pub const DEFAULT_REFRESH_MARGIN: Duration = Duration::from_secs(90);
 
 /// Configuration for automatic token refresh.
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct AutoRefreshConfig {
     /// How often to check if the session needs refreshing (default: 30s).
@@ -1251,6 +1307,32 @@ impl Default for AutoRefreshConfig {
             refresh_margin: DEFAULT_REFRESH_MARGIN,
             max_retries: 3,
         }
+    }
+}
+
+impl AutoRefreshConfig {
+    /// The defaults: check every 30 s, refresh 90 s before expiry, back off
+    /// after 3 transient failures.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set how often the session is checked.
+    pub fn check_interval(mut self, interval: Duration) -> Self {
+        self.check_interval = interval;
+        self
+    }
+
+    /// Set how far before expiry the session is refreshed.
+    pub fn refresh_margin(mut self, margin: Duration) -> Self {
+        self.refresh_margin = margin;
+        self
+    }
+
+    /// Set after how many consecutive transient failures the loop backs off.
+    pub fn max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = max_retries;
+        self
     }
 }
 

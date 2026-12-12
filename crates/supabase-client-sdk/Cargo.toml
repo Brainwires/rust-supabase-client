@@ -63,7 +63,7 @@ supabase-client-graphql = { workspace = true, optional = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }
 reqwest.workspace = true
-sqlx = { workspace = true }
+sqlx = { workspace = true, features = ["derive"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 time = { workspace = true }

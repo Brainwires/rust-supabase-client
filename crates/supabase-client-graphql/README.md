@@ -12,7 +12,7 @@ GraphQL client for supabase-client, powered by the `pg_graphql` PostgreSQL exten
 - Nested selections with **`Field`**, and `json_scalar` to encode a value for a `JSON` column
 - Fluent **`QueryBuilder`** for Relay-style collection queries with filtering, ordering, pagination, and total count
 - Fluent **`MutationBuilder`** for insert, update, and delete mutations
-- Rich filter support: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `is`, `like`, `ilike`, `startsWith`, and composable `and`/`or`/`not`
+- Rich filter support: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `is`, `like`, `ilike`, `startsWith`, `regex`, `iregex`, array `contains` / `containedBy` / `overlaps`, and composable `and`/`or`/`not`
 - Cursor-based (`first`/`after`, `last`/`before`) and offset pagination
 - `set_auth()` to override the default token for subsequent requests
 

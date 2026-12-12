@@ -1,103 +1,31 @@
-use reqwest::header::HeaderValue;
+//! CSV output format for SELECT queries (`.csv()`).
 
-use supabase_client_core::SupabaseError;
+use crate::select::{CsvResponse, SelectBuilder};
 
-use crate::backend::QueryBackend;
-use crate::filter::Filterable;
-use crate::modifier::Modifiable;
-use crate::sql::{FilterCondition, ParamStore, SqlParts};
+/// Output-format marker: a [`SelectBuilder`] switched to CSV with
+/// [`SelectBuilder::csv`]. Uninhabited; only used as a type parameter.
+#[derive(Debug, Clone, Copy)]
+pub enum CsvFormat {}
 
-/// Builder for SELECT queries that return CSV text.
+/// A SELECT builder switched to CSV output by [`SelectBuilder::csv`].
 ///
-/// Created by calling `.csv()` on a `SelectBuilder`. Returns raw CSV string
-/// instead of deserialized rows. REST-only (returns error for direct-sql backend).
-pub struct CsvSelectBuilder {
-    pub(crate) backend: QueryBackend,
-    pub(crate) parts: SqlParts,
-    pub(crate) params: ParamStore,
-}
+/// It is the same [`SelectBuilder`], so it accepts every filter and
+/// modifier a normal select does (order, limit/range, count option, schema,
+/// `explain`, `head`, `no_retry`, ...). `execute()` returns a
+/// [`CsvResponse`]. REST-only: the direct-SQL backend reports an error.
+pub type CsvSelectBuilder = SelectBuilder<CsvFormat>;
 
-impl Filterable for CsvSelectBuilder {
-    fn filters_mut(&mut self) -> &mut Vec<FilterCondition> {
-        &mut self.parts.filters
-    }
-    fn params_mut(&mut self) -> &mut ParamStore {
-        &mut self.params
-    }
-}
-
-impl Modifiable for CsvSelectBuilder {
-    fn parts_mut(&mut self) -> &mut SqlParts {
-        &mut self.parts
-    }
-}
-
-impl CsvSelectBuilder {
-    /// Override the schema for this query.
-    pub fn schema(mut self, schema: &str) -> Self {
-        self.parts.schema_override = Some(schema.to_string());
-        self
-    }
-
-    /// Execute the SELECT query and return the response as a CSV string.
-    pub async fn execute(self) -> Result<String, SupabaseError> {
-        match &self.backend {
-            QueryBackend::Rest {
-                http,
-                base_url,
-                api_key,
-                schema,
-                access_token,
-            } => {
-                let (url, mut headers) =
-                    crate::postgrest::build_postgrest_select(base_url, &self.parts, &self.params)
-                        .map_err(SupabaseError::QueryBuilder)?;
-
-                // Override Accept to text/csv
-                headers.insert("Accept", HeaderValue::from_static("text/csv"));
-                // explain(): ask for the plan of the text/csv response instead
-                if let Some(ref opts) = self.parts.explain {
-                    headers.insert(
-                        "Accept",
-                        crate::postgrest::build_explain_accept(opts, "text/csv")
-                            .map_err(SupabaseError::QueryBuilder)?,
-                    );
-                }
-
-                // Standard auth headers
-                use crate::postgrest_execute::{apply_auth_headers, header_value};
-                apply_auth_headers(
-                    &mut headers,
-                    http.default_headers(),
-                    api_key,
-                    access_token.as_deref(),
-                )?;
-
-                // Schema profile
-                if let Some(ref so) = self.parts.schema_override {
-                    headers.insert("Accept-Profile", header_value("Accept-Profile", so)?);
-                } else if schema != "public" {
-                    let profile = header_value("Accept-Profile", schema)?;
-                    headers.entry("Accept-Profile").or_insert(profile);
-                }
-
-                let request = http.get(&url).headers(headers);
-                let response =
-                    crate::postgrest_execute::send_rest(http, request, self.parts.retry).await?;
-
-                let status = response.status().as_u16();
-                let body = response.text().await?;
-
-                if status >= 400 {
-                    return Err(SupabaseError::postgrest(status, body, None));
-                }
-
-                Ok(body)
-            }
-            #[cfg(feature = "direct-sql")]
-            QueryBackend::DirectSql { .. } => Err(SupabaseError::query_builder(
-                "CSV output is only supported with the REST (PostgREST) backend",
-            )),
+impl SelectBuilder<CsvFormat> {
+    /// Execute the SELECT query with `Accept: text/csv`.
+    ///
+    /// The CSV text is in [`data`](crate::FormattedResponse::data) (also
+    /// [`into_data`](crate::FormattedResponse::into_data)), with the HTTP
+    /// status and the count (when requested). Errors are reported in
+    /// [`error`](crate::FormattedResponse::error), as for a normal select.
+    pub async fn execute(self) -> CsvResponse {
+        match self.execute_raw("text/csv", "CSV").await {
+            Ok(raw) => CsvResponse::ok(raw.body, raw.status, raw.count),
+            Err((status, e)) => CsvResponse::err(status, e),
         }
     }
 }
@@ -105,123 +33,126 @@ impl CsvSelectBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sql::{ParamStore, SqlOperation, SqlParts};
+    use crate::backend::QueryBackend;
+    use crate::filter::Filterable;
+    use crate::modifier::Modifiable;
+    use crate::sql::{CountOption, ParamStore, SqlOperation, SqlParts};
+    use std::marker::PhantomData;
+    use supabase_client_core::SupabaseError;
+
+    fn builder(base_url: &str, table: &str, api_key: &str) -> CsvSelectBuilder {
+        SelectBuilder::<supabase_client_core::Row> {
+            backend: QueryBackend::Rest {
+                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
+                base_url: base_url.into(),
+                api_key: api_key.into(),
+                access_token: None,
+                schema: "public".to_string(),
+            },
+            parts: SqlParts::new(SqlOperation::Select, "public", table),
+            params: ParamStore::new(),
+            _marker: PhantomData,
+        }
+        .csv()
+    }
 
     #[test]
     fn test_csv_builder_modifiable() {
-        let mut builder = CsvSelectBuilder {
-            backend: QueryBackend::Rest {
-                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
-                base_url: "http://localhost".into(),
-                api_key: "key".into(),
-                access_token: None,
-                schema: "public".to_string(),
-            },
-            parts: SqlParts::new(SqlOperation::Select, "public", "cities"),
-            params: ParamStore::new(),
-        };
-        builder = builder.limit(10);
+        let builder = builder("http://localhost", "cities", "key").limit(10);
         assert_eq!(builder.parts.limit, Some(10));
-    }
-
-    #[tokio::test]
-    async fn test_csv_execute_invalid_api_key_is_config_error() {
-        let builder = CsvSelectBuilder {
-            backend: QueryBackend::Rest {
-                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
-                base_url: "http://127.0.0.1:1".into(),
-                api_key: "bad\nkey".into(),
-                access_token: None,
-                schema: "public".to_string(),
-            },
-            parts: SqlParts::new(SqlOperation::Select, "public", "cities"),
-            params: ParamStore::new(),
-        };
-        match builder.execute().await {
-            Err(SupabaseError::Config(msg)) => assert!(msg.contains("apikey"), "{}", msg),
-            other => panic!("expected Config error, got {:?}", other),
-        }
     }
 
     #[test]
     fn test_csv_builder_filterable() {
-        let builder = CsvSelectBuilder {
-            backend: QueryBackend::Rest {
-                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
-                base_url: "http://localhost".into(),
-                api_key: "key".into(),
-                access_token: None,
-                schema: "public".to_string(),
-            },
-            parts: SqlParts::new(SqlOperation::Select, "public", "cities"),
-            params: ParamStore::new(),
-        };
-        let builder = builder.eq("name", "Auckland");
+        let builder = builder("http://localhost", "cities", "key").eq("name", "Auckland");
         assert_eq!(builder.parts.filters.len(), 1);
     }
 
     #[test]
-    fn test_csv_accept_header() {
-        let parts = SqlParts::new(SqlOperation::Select, "public", "cities");
-        let params = ParamStore::new();
-        let (_, mut headers) =
-            crate::postgrest::build_postgrest_select("http://localhost:64321", &parts, &params)
-                .unwrap();
-        // Simulate what CsvSelectBuilder does
-        headers.insert("Accept", HeaderValue::from_static("text/csv"));
-        assert_eq!(headers.get("Accept").unwrap(), "text/csv");
+    fn test_csv_schema_sets_override() {
+        let builder = builder("http://localhost", "cities", "key").schema("custom");
+        assert_eq!(builder.parts.schema_override.as_deref(), Some("custom"));
     }
 
     #[test]
-    fn test_csv_schema_sets_override() {
-        let builder = CsvSelectBuilder {
-            backend: QueryBackend::Rest {
-                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
-                base_url: "http://localhost".into(),
-                api_key: "key".into(),
-                access_token: None,
-                schema: "public".to_string(),
-            },
-            parts: SqlParts::new(SqlOperation::Select, "public", "cities"),
-            params: ParamStore::new(),
-        };
-        let builder = builder.schema("custom");
-        assert_eq!(builder.parts.schema_override.as_deref(), Some("custom"));
+    fn test_csv_keeps_select_modifiers() {
+        let builder = builder("http://localhost", "cities", "key")
+            .head()
+            .explain()
+            .no_retry()
+            .count_option(CountOption::Planned);
+        assert!(builder.parts.head);
+        assert!(builder.parts.explain.is_some());
+        assert!(!builder.parts.retry);
+        assert_eq!(builder.parts.count, CountOption::Planned);
+    }
+
+    #[tokio::test]
+    async fn test_csv_execute_invalid_api_key_is_config_error() {
+        let resp = builder("http://127.0.0.1:1", "cities", "bad\nkey")
+            .execute()
+            .await;
+        assert_eq!(resp.status, 0);
+        match resp.error {
+            Some(SupabaseError::Config(msg)) => assert!(msg.contains("apikey"), "{}", msg),
+            other => panic!("expected Config error, got {:?}", other),
+        }
     }
 
     // ---- execute() via wiremock ----
 
     #[tokio::test]
     async fn test_csv_execute_success() {
-        use wiremock::matchers::{method, path};
+        use wiremock::matchers::{header, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let mock_server = MockServer::start().await;
         let csv_body = "id,name\n1,Alice\n2,Bob\n";
         Mock::given(method("GET"))
             .and(path("/rest/v1/users"))
+            .and(header("accept", "text/csv"))
             .respond_with(ResponseTemplate::new(200).set_body_string(csv_body))
             .mount(&mock_server)
             .await;
 
-        let builder = CsvSelectBuilder {
-            backend: QueryBackend::Rest {
-                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
-                base_url: mock_server.uri().into(),
-                api_key: "test-key".into(),
-                access_token: None,
-                schema: "public".to_string(),
-            },
-            parts: SqlParts::new(SqlOperation::Select, "public", "users"),
-            params: ParamStore::new(),
-        };
-
-        let result = builder.execute().await;
-        assert!(result.is_ok());
-        let csv = result.unwrap();
+        let resp = builder(&mock_server.uri(), "users", "test-key")
+            .execute()
+            .await;
+        assert!(resp.is_ok());
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.count, None);
+        let csv = resp.into_data();
         assert!(csv.contains("id,name"));
         assert!(csv.contains("1,Alice"));
         assert!(csv.contains("2,Bob"));
+    }
+
+    #[tokio::test]
+    async fn test_csv_execute_with_count() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/v1/users"))
+            .and(header("prefer", "count=exact"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("content-range", "0-1/42")
+                    .set_body_string("id\n1\n2\n"),
+            )
+            .mount(&mock_server)
+            .await;
+
+        let resp = builder(&mock_server.uri(), "users", "test-key")
+            .count()
+            .range(0, 1)
+            .execute()
+            .await;
+        assert!(resp.is_ok(), "{:?}", resp.error);
+        assert_eq!(resp.status, 206);
+        assert_eq!(resp.count, Some(42));
+        assert_eq!(resp.into_result().unwrap(), "id\n1\n2\n");
     }
 
     #[tokio::test]
@@ -232,27 +163,28 @@ mod tests {
         let mock_server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/rest/v1/nonexistent"))
-            .respond_with(ResponseTemplate::new(404).set_body_string("Relation not found"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "message": "Relation not found",
+                "code": "42P01"
+            })))
             .mount(&mock_server)
             .await;
 
-        let builder = CsvSelectBuilder {
-            backend: QueryBackend::Rest {
-                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
-                base_url: mock_server.uri().into(),
-                api_key: "test-key".into(),
-                access_token: None,
-                schema: "public".to_string(),
-            },
-            parts: SqlParts::new(SqlOperation::Select, "public", "nonexistent"),
-            params: ParamStore::new(),
-        };
-
-        let result = builder.execute().await;
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            SupabaseError::PostgRest { status, .. } => {
+        let resp = builder(&mock_server.uri(), "nonexistent", "test-key")
+            .execute()
+            .await;
+        assert!(resp.is_err());
+        assert_eq!(resp.status, 404);
+        assert!(resp.data.is_empty());
+        match resp.into_result().unwrap_err() {
+            SupabaseError::PostgRest {
+                status,
+                message,
+                code,
+            } => {
                 assert_eq!(status, 404);
+                assert_eq!(message, "Relation not found");
+                assert_eq!(code.as_deref(), Some("42P01"));
             }
             other => panic!("Expected PostgRest error, got {:?}", other),
         }
@@ -270,21 +202,31 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let builder = CsvSelectBuilder {
-            backend: QueryBackend::Rest {
-                http: supabase_client_core::HttpClient::new(reqwest::Client::new()),
-                base_url: mock_server.uri().into(),
-                api_key: "test-key".into(),
-                access_token: None,
-                schema: "public".to_string(),
-            },
-            parts: SqlParts::new(SqlOperation::Select, "public", "users"),
-            params: ParamStore::new(),
-        };
+        let resp = builder(&mock_server.uri(), "users", "test-key")
+            .execute()
+            .await;
+        assert!(resp.is_ok());
+        assert!(resp.data.contains("id,name"));
+    }
 
-        let result = builder.execute().await;
-        assert!(result.is_ok());
-        let csv = result.unwrap();
-        assert!(csv.contains("id,name"));
+    #[tokio::test]
+    async fn test_csv_execute_head_returns_count_only() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("HEAD"))
+            .and(path("/rest/v1/users"))
+            .respond_with(ResponseTemplate::new(200).insert_header("content-range", "*/7"))
+            .mount(&mock_server)
+            .await;
+
+        let resp = builder(&mock_server.uri(), "users", "test-key")
+            .head()
+            .execute()
+            .await;
+        assert!(resp.is_ok(), "{:?}", resp.error);
+        assert_eq!(resp.count, Some(7));
+        assert!(resp.data.is_empty());
     }
 }

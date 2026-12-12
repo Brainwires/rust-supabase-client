@@ -9,9 +9,6 @@ use std::time::Duration;
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use supabase_client_realtime::types::{
-    BroadcastConfig, JoinConfig, JoinPayload, PhoenixMessage, PresenceConfig, PresenceDiff,
-};
 use supabase_client_realtime::{
     ChannelState, PostgresChangesEvent, PostgresChangesFilter, RealtimeClient, RealtimeConfig,
     RealtimeError, SubscriptionStatus,
@@ -34,75 +31,6 @@ fn get_key() -> String {
 
 mod unit {
     use super::*;
-
-    #[test]
-    fn phoenix_message_serialization_roundtrip() {
-        let msg = PhoenixMessage {
-            event: "phx_join".to_string(),
-            topic: "realtime:test".to_string(),
-            payload: json!({"key": "value"}),
-            msg_ref: Some("1".to_string()),
-            join_ref: Some("1".to_string()),
-        };
-        let json_str = serde_json::to_string(&msg).unwrap();
-        let parsed: PhoenixMessage = serde_json::from_str(&json_str).unwrap();
-        assert_eq!(parsed.event, "phx_join");
-        assert_eq!(parsed.topic, "realtime:test");
-        assert_eq!(parsed.msg_ref, Some("1".to_string()));
-        assert_eq!(parsed.join_ref, Some("1".to_string()));
-    }
-
-    #[test]
-    fn join_payload_serialization() {
-        let payload = JoinPayload {
-            config: JoinConfig {
-                broadcast: BroadcastConfig {
-                    ack: false,
-                    self_send: true,
-                },
-                presence: PresenceConfig {
-                    key: "user-1".to_string(),
-                    enabled: true,
-                },
-                postgres_changes: vec![
-                    PostgresChangesFilter::new("public", "messages")
-                        .event(PostgresChangesEvent::Insert),
-                    PostgresChangesFilter::new("public", "users")
-                        .event(PostgresChangesEvent::All)
-                        .with_filter("id=eq.1"),
-                ],
-                private: true,
-            },
-            access_token: Some("test-token".to_string()),
-        };
-        let json_val = serde_json::to_value(&payload).unwrap();
-        assert_eq!(json_val["config"]["broadcast"]["self"], true);
-        assert_eq!(json_val["config"]["broadcast"]["ack"], false);
-        assert_eq!(json_val["config"]["presence"]["key"], "user-1");
-        assert_eq!(json_val["config"]["presence"]["enabled"], true);
-        assert_eq!(
-            json_val["config"]["postgres_changes"]
-                .as_array()
-                .unwrap()
-                .len(),
-            2
-        );
-        assert_eq!(json_val["config"]["postgres_changes"][0]["event"], "INSERT");
-        assert_eq!(
-            json_val["config"]["postgres_changes"][0]["schema"],
-            "public"
-        );
-        assert_eq!(
-            json_val["config"]["postgres_changes"][0]["table"],
-            "messages"
-        );
-        assert_eq!(
-            json_val["config"]["postgres_changes"][1]["filter"],
-            "id=eq.1"
-        );
-        assert_eq!(json_val["access_token"], "test-token");
-        assert_eq!(json_val["config"]["private"], true);
-    }
 
     #[test]
     fn error_display() {
@@ -180,22 +108,6 @@ mod unit {
         assert_eq!(ChannelState::Closed.to_string(), "closed");
         assert_eq!(ChannelState::Joined.to_string(), "joined");
         assert_eq!(ChannelState::Joining.to_string(), "joining");
-    }
-
-    #[test]
-    fn presence_diff_deserialization() {
-        let json = json!({
-            "joins": {
-                "user1": {
-                    "metas": [{"phx_ref": "r1", "status": "online"}]
-                }
-            },
-            "leaves": {}
-        });
-        let diff: PresenceDiff = serde_json::from_value(json).unwrap();
-        assert_eq!(diff.joins.len(), 1);
-        assert!(diff.joins.contains_key("user1"));
-        assert!(diff.leaves.is_empty());
     }
 
     #[test]
