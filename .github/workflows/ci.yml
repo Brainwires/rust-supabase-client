@@ -35,7 +35,7 @@ jobs:
       - id: pick
         uses: Brainwires/.github/actions/pick-runners@8a0cb356b969132668442f9539b75d3173d59b3e # pick-runners (ETA overflow)
         with:
-          jobs: test=linux-x64 clippy=linux-x64 msrv=linux-x64 features_1=linux-x64 features_2=linux-x64 features_3=linux-x64 features_4=linux-x64 features_5=linux-x64 features_6=linux-x64 features_7=linux-x64 wasm=linux-x64 fmt=linux-x64 clippy_wasm=linux-x64 wasm_node=linux-x64 coverage=linux-x64 semver=linux-x64 native_tls_macos=macos-arm64 native_tls_windows=windows-x64
+          jobs: test=linux-x64 clippy=linux-x64 msrv=linux-x64 features_1=linux-x64 features_2=linux-x64 features_3=linux-x64 features_4=linux-x64 features_5=linux-x64 features_6=linux-x64 features_7=linux-x64 wasm=linux-x64 fmt=linux-x64 clippy_wasm=linux-x64 wasm_node=linux-x64 machine_proptest=linux-x64 coverage=linux-x64 semver=linux-x64 native_tls_macos=macos-arm64 native_tls_windows=windows-x64
           vars: ${{ toJSON(vars) }}
 
   fmt:
@@ -114,6 +114,31 @@ jobs:
         run: cargo doc --no-deps --workspace --all-features --locked
         env:
           RUSTDOCFLAGS: -D warnings
+
+  machine_proptest:
+    name: Realtime machine proptests (20k cases)
+    # The machine's model-based property tests at PROPTEST_CASES=20000 (the
+    # `test` job runs them at their small local defaults). Release build with
+    # debug assertions: the run itself takes seconds; the time is the build.
+    needs: runners
+    if: ${{ !cancelled() }}
+    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').machine_proptest || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: machine-proptest
+      - name: Build
+        run: >-
+          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true
+          cargo test --locked --release -p supabase-client-realtime --all-features --lib --no-run
+      - name: Machine proptests (PROPTEST_CASES=20000)
+        timeout-minutes: 5
+        run: make test-machine-proptest
 
   msrv:
     name: MSRV (1.94)
@@ -259,6 +284,18 @@ jobs:
       # node:test runs tests/wasm-node/*.test.js against in-process mock
       # servers (no Supabase stack).
       - run: make wasm-test
+      # The realtime machine's scenario tests on wasm32 (wasm-bindgen-test in
+      # Node). The runner must match the wasm-bindgen version in Cargo.lock.
+      - name: wasm-bindgen version (Cargo.lock)
+        id: wasm_bindgen
+        run: >-
+          echo "version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)"
+          >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: wasm-bindgen@${{ steps.wasm_bindgen.outputs.version }}
+      - name: Machine scenarios on wasm32
+        run: make wasm-test-machine
 
   live_integration:
     name: Live integration (supabase start)

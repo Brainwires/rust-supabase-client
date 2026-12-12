@@ -59,11 +59,17 @@ wasm-bindgen.workspace = true
 js-sys.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["full"] }
-sqlx = { workspace = true }
 supabase-client-core.workspace = true
 
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+# Runs the machine's deterministic scenario tests on wasm32 under Node
+# (`make wasm-test-machine`).
+wasm-bindgen-test = "0.3"
+
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# The integration suites and the native driver tests (a runtime, TCP).
+tokio = { workspace = true, features = ["full"] }
+sqlx = { workspace = true }
 # Test-only: compile both rustls backends (as an application that also pulls
 # in a ring-based rustls user would) to check the realtime TLS config does not
 # depend on rustls picking a process-level provider. Not part of the normal

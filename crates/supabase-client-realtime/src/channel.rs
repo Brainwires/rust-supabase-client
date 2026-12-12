@@ -1,16 +1,16 @@
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::sync::RwLock;
 
-use crate::callback::{Binding, CallbackRegistry};
+use crate::callback::{Binding, StatusCallback};
+use crate::client::{ClientSender, Shared};
+use crate::driver::{guarded, Done, SubscribeExtras};
 use crate::error::RealtimeError;
+use crate::machine::{ChannelId, Command, JoinSpec};
 use crate::types::{
-    BroadcastConfig, ChannelState, JoinConfig, JoinPayload, PostgresChangesEvent,
-    PostgresChangesFilter, PresenceConfig, PresenceDiff, PresenceState, SubscriptionStatus,
+    BroadcastConfig, ChannelState, PostgresChangesEvent, PostgresChangesFilter, PresenceConfig,
+    PresenceState, SubscriptionStatus,
 };
 
 // ── ChannelBuilder ────────────────────────────────────────────────────────────
@@ -30,7 +30,7 @@ pub struct ChannelBuilder {
     pub(crate) subscribe_timeout: Duration,
     pub(crate) access_token: Option<String>,
     /// Back-reference to the client for sending messages.
-    pub(crate) client_sender: crate::client::ClientSender,
+    pub(crate) client_sender: ClientSender,
 }
 
 impl ChannelBuilder {
@@ -183,63 +183,37 @@ impl ChannelBuilder {
     {
         let presence_enabled =
             self.presence_enabled || self.bindings.iter().any(Binding::is_presence);
-        let join_payload = JoinPayload {
-            config: JoinConfig {
-                broadcast: self.broadcast_config.clone(),
-                presence: PresenceConfig {
-                    key: self.presence_key.clone(),
-                    enabled: presence_enabled,
-                },
-                postgres_changes: self.postgres_changes.clone(),
-                private: self.is_private,
+        let join = JoinSpec {
+            broadcast: self.broadcast_config,
+            presence: PresenceConfig {
+                key: self.presence_key,
+                enabled: presence_enabled,
             },
-            access_token: self.access_token.clone(),
+            postgres_changes: self.postgres_changes,
+            private: self.is_private,
+            access_token: self.access_token,
         };
-
-        let registry = CallbackRegistry::new();
-        {
-            let mut bindings = registry.bindings.write().await;
-            for binding in self.bindings {
-                bindings.push(binding);
-            }
-        }
-        {
-            let mut status_cb = registry.status_callback.write().await;
-            *status_cb = Some(Arc::new(status_callback));
-        }
-
-        // wasm32 is single-threaded and some fields are deliberately not Send/Sync
-        // there (callbacks and the WebSocket sender);
-        // on native targets the inner struct is Send + Sync.
-        #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
-        let inner = Arc::new(ChannelInner {
-            name: self.name.clone(),
-            topic: self.topic.clone(),
-            state: RwLock::new(ChannelState::Joining),
-            join_ref: RwLock::new(None),
-            join_payload: RwLock::new(join_payload),
-            registry,
-            presence_state: RwLock::new(PresenceState::new()),
-            presence_join_ref: RwLock::new(None),
-            pending_presence_diffs: RwLock::new(Vec::new()),
-            pg_change_id_map: RwLock::new(HashMap::new()),
-            join_gen: AtomicU64::new(0),
-            rejoin_gen: AtomicU64::new(0),
-            rejoin_attempt: AtomicU32::new(0),
+        let specs = self.bindings.iter().map(Binding::spec).collect();
+        let client = self.client_sender.upgrade()?;
+        let cmd = Command::Subscribe {
+            op: client.next_op(),
+            topic: self.topic,
+            join,
+            bindings: specs,
             timeout: self.subscribe_timeout,
-            client_sender: self.client_sender.clone(),
-        });
-
-        let channel = RealtimeChannel {
-            inner: inner.clone(),
         };
-
-        // Register channel with the client and send phx_join
-        self.client_sender
-            .subscribe_channel(channel.clone(), self.subscribe_timeout)
-            .await?;
-
-        Ok(channel)
+        let extras = SubscribeExtras {
+            name: self.name,
+            private: self.is_private,
+            status: Arc::new(status_callback),
+            bindings: self.bindings,
+        };
+        match client.request(cmd, Some(extras)).await? {
+            Done::Subscribed(channel) => Ok(channel),
+            Done::Unit | Done::UseHttp => Err(RealtimeError::Internal(
+                "subscribe completed without a channel".to_string(),
+            )),
+        }
     }
 }
 
@@ -247,51 +221,82 @@ impl ChannelBuilder {
 
 /// A handle to a subscribed realtime channel.
 ///
-/// Cheaply cloneable. `Send + Sync` on native targets; on wasm32 it is
-/// neither (it refers to a `web_sys::WebSocket`), like every value that
-/// holds a JS object.
+/// Cheaply cloneable, and `Send + Sync`: the WebSocket lives in the
+/// client's driver task, not in the handle.
 #[derive(Clone)]
 pub struct RealtimeChannel {
-    pub(crate) inner: Arc<ChannelInner>,
+    pub(crate) inner: Arc<ChannelShared>,
 }
 
-pub(crate) struct ChannelInner {
-    pub(crate) name: String,
-    pub(crate) topic: String,
-    pub(crate) state: RwLock<ChannelState>,
-    pub(crate) join_ref: RwLock<Option<String>>,
-    pub(crate) join_payload: RwLock<JoinPayload>,
-    pub(crate) registry: CallbackRegistry,
-    pub(crate) presence_state: RwLock<PresenceState>,
-    /// `join_ref` of the join whose `presence_state` was received. While it
-    /// differs from the current `join_ref`, diffs are buffered in
-    /// `pending_presence_diffs` and applied once the state arrives
-    /// (realtime-js `inPendingSyncState`).
-    pub(crate) presence_join_ref: RwLock<Option<String>>,
-    pub(crate) pending_presence_diffs: RwLock<Vec<PresenceDiff>>,
-    /// Maps server-assigned postgres_changes subscription IDs → filter_index
-    pub(crate) pg_change_id_map: RwLock<HashMap<u64, usize>>,
-    /// Connection generation on which the last `phx_join` was sent, so a
-    /// reconnect only rejoins channels joined on an older connection.
-    pub(crate) join_gen: AtomicU64,
-    /// Bumped to cancel a scheduled rejoin (the timer task checks it).
-    pub(crate) rejoin_gen: AtomicU64,
-    /// Consecutive rejoin attempts, indexes the backoff schedule.
-    pub(crate) rejoin_attempt: AtomicU32,
-    /// Subscribe / ack timeout.
-    pub(crate) timeout: Duration,
-    pub(crate) client_sender: crate::client::ClientSender,
+/// The state a channel handle shares with the driver: identity, the
+/// snapshot behind the sync getters (`state()`, `presence_state()`), and
+/// the status callback. Created by the driver when the machine registers
+/// the channel; updated by the driver from the machine's snapshot deltas.
+pub(crate) struct ChannelShared {
+    id: ChannelId,
+    name: String,
+    topic: String,
+    is_private: bool,
+    state: RwLock<ChannelState>,
+    presence: RwLock<PresenceState>,
+    status: StatusCallback,
+    /// The client, weakly: channel handles do not keep it alive.
+    client: ClientSender,
 }
 
-impl ChannelInner {
-    /// Cancel a scheduled rejoin and reset the backoff.
-    pub(crate) fn cancel_rejoin(&self) {
-        self.rejoin_gen.fetch_add(1, Ordering::SeqCst);
-        self.rejoin_attempt.store(0, Ordering::SeqCst);
+impl ChannelShared {
+    pub(crate) fn new(
+        id: ChannelId,
+        name: String,
+        topic: String,
+        is_private: bool,
+        status: StatusCallback,
+        client: Weak<Shared>,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            topic,
+            is_private,
+            state: RwLock::new(ChannelState::Closed),
+            presence: RwLock::new(PresenceState::new()),
+            status,
+            client: ClientSender::new(client),
+        }
+    }
+
+    pub(crate) fn id(&self) -> ChannelId {
+        self.id
+    }
+
+    pub(crate) fn topic(&self) -> &str {
+        &self.topic
+    }
+
+    pub(crate) fn state(&self) -> ChannelState {
+        *self.state.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn set_state(&self, state: ChannelState) {
+        *self.state.write().unwrap_or_else(|e| e.into_inner()) = state;
+    }
+
+    pub(crate) fn set_presence(&self, presence: PresenceState) {
+        *self.presence.write().unwrap_or_else(|e| e.into_inner()) = presence;
+    }
+
+    /// Run the status callback (panics contained).
+    pub(crate) fn notify_status(&self, status: SubscriptionStatus, error: Option<RealtimeError>) {
+        let cb = &self.status;
+        guarded(&self.topic, "status", || cb(status, error));
     }
 }
 
 impl RealtimeChannel {
+    pub(crate) fn from_shared(inner: Arc<ChannelShared>) -> Self {
+        Self { inner }
+    }
+
     /// Get the channel topic (e.g., "realtime:db-changes").
     pub fn topic(&self) -> &str {
         &self.inner.topic
@@ -304,7 +309,7 @@ impl RealtimeChannel {
 
     /// Get the current channel state.
     pub async fn state(&self) -> ChannelState {
-        *self.inner.state.read().await
+        self.inner.state()
     }
 
     /// Send a broadcast message on this channel.
@@ -316,32 +321,20 @@ impl RealtimeChannel {
     /// (disconnected, reconnecting, closed) the message is sent with an
     /// HTTP `POST /realtime/v1/api/broadcast` instead, like realtime-js.
     pub async fn send_broadcast(&self, event: &str, payload: Value) -> Result<(), RealtimeError> {
-        let state = *self.inner.state.read().await;
-        let join_ref = self.inner.join_ref.read().await.clone();
-        let (ack, is_private) = {
-            let jp = self.inner.join_payload.read().await;
-            (jp.config.broadcast.ack, jp.config.private)
+        let client = self.inner.client.upgrade()?;
+        let cmd = Command::Broadcast {
+            op: client.next_op(),
+            channel: self.inner.id,
+            event: event.to_string(),
+            payload: payload.clone(),
         };
-        let can_push = state == ChannelState::Joined && self.inner.client_sender.is_connected();
-        match join_ref {
-            Some(join_ref) if can_push => {
-                self.inner
-                    .client_sender
-                    .send_broadcast(
-                        &self.inner.topic,
-                        event,
-                        payload,
-                        &join_ref,
-                        ack.then_some(self.inner.timeout),
-                    )
+        match client.request(cmd, None).await? {
+            Done::UseHttp => {
+                client
+                    .send_broadcast_http(&self.inner.name, event, payload, self.inner.is_private)
                     .await
             }
-            _ => {
-                self.inner
-                    .client_sender
-                    .send_broadcast_http(&self.inner.name, event, payload, is_private)
-                    .await
-            }
+            Done::Unit | Done::Subscribed(_) => Ok(()),
         }
     }
 
@@ -361,54 +354,43 @@ impl RealtimeChannel {
     /// [`RealtimeError::ServerError`] when the server answers with a
     /// non-success status.
     pub async fn http_send(&self, event: &str, payload: Value) -> Result<(), RealtimeError> {
-        let is_private = self.inner.join_payload.read().await.config.private;
         self.inner
-            .client_sender
-            .send_broadcast_http(&self.inner.name, event, payload, is_private)
+            .client
+            .upgrade()?
+            .send_broadcast_http(&self.inner.name, event, payload, self.inner.is_private)
             .await
     }
 
     /// Track presence state on this channel.
     pub async fn track(&self, payload: Value) -> Result<(), RealtimeError> {
-        let state = *self.inner.state.read().await;
-        if state != ChannelState::Joined {
-            return Err(RealtimeError::InvalidChannelState {
-                expected: ChannelState::Joined,
-                actual: state,
-            });
-        }
-        let join_ref = self.inner.join_ref.read().await;
-        let join_ref = join_ref
-            .as_deref()
-            .ok_or_else(|| RealtimeError::Internal("No join_ref".to_string()))?;
-        self.inner
-            .client_sender
-            .send_presence_track(&self.inner.topic, payload, join_ref)
-            .await
+        self.require_joined()?;
+        let client = self.inner.client.upgrade()?;
+        let cmd = Command::Track {
+            op: client.next_op(),
+            channel: self.inner.id,
+            payload,
+        };
+        client.request(cmd, None).await.map(drop)
     }
 
     /// Stop tracking presence on this channel.
     pub async fn untrack(&self) -> Result<(), RealtimeError> {
-        let state = *self.inner.state.read().await;
-        if state != ChannelState::Joined {
-            return Err(RealtimeError::InvalidChannelState {
-                expected: ChannelState::Joined,
-                actual: state,
-            });
-        }
-        let join_ref = self.inner.join_ref.read().await;
-        let join_ref = join_ref
-            .as_deref()
-            .ok_or_else(|| RealtimeError::Internal("No join_ref".to_string()))?;
-        self.inner
-            .client_sender
-            .send_presence_untrack(&self.inner.topic, join_ref)
-            .await
+        self.require_joined()?;
+        let client = self.inner.client.upgrade()?;
+        let cmd = Command::Untrack {
+            op: client.next_op(),
+            channel: self.inner.id,
+        };
+        client.request(cmd, None).await.map(drop)
     }
 
     /// Get the current presence state for this channel.
     pub async fn presence_state(&self) -> PresenceState {
-        self.inner.presence_state.read().await.clone()
+        self.inner
+            .presence
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Unsubscribe from this channel. Sends `phx_leave`, marks the channel
@@ -418,61 +400,50 @@ impl RealtimeChannel {
     /// If the connection is already gone the channel is still closed and
     /// removed, and `Ok(())` is returned.
     pub async fn unsubscribe(&self) -> Result<(), RealtimeError> {
-        self.inner.cancel_rejoin();
-        {
-            let mut state = self.inner.state.write().await;
-            match *state {
-                ChannelState::Leaving => return Ok(()),
-                ChannelState::Closed => {
-                    // Closed by `disconnect()` (still registered) or already
-                    // unsubscribed: make sure it is forgotten, nothing to send.
-                    drop(state);
-                    self.inner.client_sender.forget_channel(self);
-                    return Ok(());
-                }
-                _ => *state = ChannelState::Leaving,
+        let Ok(client) = self.inner.client.upgrade() else {
+            // The client is gone: close the handle on its own, as before.
+            if !matches!(
+                self.inner.state(),
+                ChannelState::Closed | ChannelState::Leaving
+            ) {
+                self.inner.set_state(ChannelState::Closed);
+                self.inner.notify_status(SubscriptionStatus::Closed, None);
             }
-        }
-        let join_ref = self.inner.join_ref.read().await.clone();
-        let sent = match join_ref {
-            Some(jr) if self.inner.client_sender.is_connected() => {
-                self.inner
-                    .client_sender
-                    .send_leave(&self.inner.topic, &jr)
-                    .await
-            }
-            _ => Ok(()),
+            return Ok(());
         };
-        *self.inner.state.write().await = ChannelState::Closed;
-        self.inner.client_sender.forget_channel(self);
-        crate::client::notify_status(self, SubscriptionStatus::Closed, None).await;
-        match sent {
-            Err(RealtimeError::ConnectionClosed) => Ok(()),
-            other => other,
+        let cmd = Command::Unsubscribe {
+            op: client.next_op(),
+            channel: self.inner.id,
+        };
+        match client.request(cmd, None).await {
+            Ok(_) | Err(RealtimeError::ConnectionClosed) => Ok(()),
+            Err(e) => Err(e),
         }
     }
 
     /// Update the access token for this channel (e.g., after token refresh).
     pub async fn update_access_token(&self, token: &str) -> Result<(), RealtimeError> {
-        let state = *self.inner.state.read().await;
+        self.require_joined()?;
+        let client = self.inner.client.upgrade()?;
+        let cmd = Command::UpdateChannelToken {
+            op: client.next_op(),
+            channel: self.inner.id,
+            token: token.to_string(),
+        };
+        client.request(cmd, None).await.map(drop)
+    }
+
+    /// The old client checked the channel state before anything else, so a
+    /// channel that is not `Joined` is refused with `InvalidChannelState`
+    /// even when the client is gone. The machine checks again.
+    fn require_joined(&self) -> Result<(), RealtimeError> {
+        let state = self.inner.state();
         if state != ChannelState::Joined {
             return Err(RealtimeError::InvalidChannelState {
                 expected: ChannelState::Joined,
                 actual: state,
             });
         }
-        // Update stored join payload
-        {
-            let mut jp = self.inner.join_payload.write().await;
-            jp.access_token = Some(token.to_string());
-        }
-        let join_ref = self.inner.join_ref.read().await;
-        let join_ref = join_ref
-            .as_deref()
-            .ok_or_else(|| RealtimeError::Internal("No join_ref".to_string()))?;
-        self.inner
-            .client_sender
-            .send_access_token(&self.inner.topic, token, join_ref)
-            .await
+        Ok(())
     }
 }

@@ -6,7 +6,10 @@
 //! The socket and its JS event handlers are shared by both halves
 //! ([`WsSink`] and [`WsRead`]); when the last half is dropped the handlers
 //! are cleared *before* the closures are freed, so the browser can never
-//! invoke a dropped closure, and the socket is closed.
+//! invoke a dropped closure, and the socket is closed. The same owner holds
+//! the socket while `connect_ws` waits for it to open, so dropping that
+//! future (a `disconnect()` during the connect) tears the half-open socket
+//! down the same way.
 //!
 //! Incoming messages are queued on an unbounded channel: a JS event handler
 //! cannot block, so a bounded queue could only drop frames. The reader task
@@ -66,6 +69,8 @@ impl Drop for WsShared {
 
 /// Prevents JS closures from being garbage collected.
 struct WsClosures {
+    /// Detached once the socket opened; freed with the others.
+    _on_open: Closure<dyn FnMut()>,
     _on_message: Closure<dyn FnMut(web_sys::MessageEvent)>,
     _on_error: Closure<dyn FnMut(web_sys::ErrorEvent)>,
     _on_close: Closure<dyn FnMut(web_sys::CloseEvent)>,
@@ -136,6 +141,22 @@ pub(crate) async fn connect_ws(
     });
     ws.set_onopen(Some(on_open.as_ref().unchecked_ref()));
 
+    // From here the socket and its closures are owned by `shared`, whose
+    // `Drop` detaches the handlers, frees the closures and closes the socket.
+    // That makes this future cancel-safe: dropping it mid-connect (the
+    // driver abandons an in-flight open on `disconnect()`) tears the
+    // half-open socket down instead of leaving the browser to call freed
+    // closures. A failed or timed-out open is torn down the same way.
+    let shared = Rc::new(WsShared {
+        ws,
+        closures: RefCell::new(Some(WsClosures {
+            _on_open: on_open,
+            _on_message: on_message,
+            _on_error: on_error,
+            _on_close: on_close,
+        })),
+    });
+
     // Await open with timeout
     let open_result = supabase_client_core::platform::timeout(config.connect_timeout, async {
         open_rx
@@ -143,34 +164,18 @@ pub(crate) async fn connect_ws(
             .unwrap_or(Err(RealtimeError::ConnectionClosed))
     })
     .await;
-    ws.set_onopen(None);
+    shared.ws.set_onopen(None);
 
-    let failure = match open_result {
-        Ok(Ok(())) => None,
-        Ok(Err(e)) => Some(e),
-        Err(_) => Some(RealtimeError::WebSocket(
-            "WebSocket connection timed out".to_string(),
-        )),
-    };
-    if let Some(e) = failure {
-        // Do not leave a half-open socket (and its handlers) behind.
-        ws.set_onmessage(None);
-        ws.set_onerror(None);
-        ws.set_onclose(None);
-        let _ = ws.close();
-        return Err(e);
+    match open_result {
+        Ok(Ok(())) => {}
+        // Dropping `shared` does not leave a half-open socket behind.
+        Ok(Err(e)) => return Err(e),
+        Err(_) => {
+            return Err(RealtimeError::WebSocket(
+                "WebSocket connection timed out".to_string(),
+            ))
+        }
     }
-    drop(on_open);
-
-    // Keep closures alive
-    let shared = Rc::new(WsShared {
-        ws,
-        closures: RefCell::new(Some(WsClosures {
-            _on_message: on_message,
-            _on_error: on_error,
-            _on_close: on_close,
-        })),
-    });
 
     Ok((
         WsSink {
@@ -196,11 +201,6 @@ pub(crate) async fn send_text(sink: &mut WsSink, text: String) -> Result<(), Rea
 pub(crate) async fn send_close(sink: &mut WsSink) -> Result<(), RealtimeError> {
     sink.shared.teardown();
     Ok(())
-}
-
-/// Close a sink from a synchronous context (the client's `Drop`).
-pub(crate) fn close_detached(sink: WsSink) {
-    sink.shared.teardown();
 }
 
 /// Receive the next message from the WebSocket.

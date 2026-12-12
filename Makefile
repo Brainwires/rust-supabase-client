@@ -1,5 +1,6 @@
 .PHONY: test coverage coverage-html coverage-lcov coverage-summary clean-coverage \
-       wasm wasm-web wasm-node clean-wasm wasm-test wasm-test-only \
+       wasm wasm-web wasm-node clean-wasm wasm-test wasm-test-only wasm-test-machine \
+       test-machine-proptest \
        ci-offline fmt-check clippy clippy-wasm test-offline test-offline-integration docs \
        coverage-ci deny audit \
        live live-build live-test live-auth live-functions live-realtime live-storage \
@@ -71,6 +72,18 @@ wasm-test: wasm-node
 wasm-test-only:
 	node --test tests/wasm-node/*.test.js
 
+# The realtime machine's deterministic scenario tests on wasm32, under Node
+# (wasm-bindgen-test; the proptests are native-only). Needs node and the
+# wasm-bindgen-test-runner of the wasm-bindgen version in Cargo.lock, e.g.
+# `cargo install wasm-bindgen-cli --version <it>` (CI installs it), or point
+# WASM_BINDGEN_TEST_RUNNER at one. Plain `cargo test` (not wasm-pack), so the
+# native-only integration suites are not built for wasm32.
+WASM_BINDGEN_TEST_RUNNER ?= wasm-bindgen-test-runner
+wasm-test-machine:
+	CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$(WASM_BINDGEN_TEST_RUNNER) \
+		cargo test --locked --target wasm32-unknown-unknown \
+		-p supabase-client-realtime --all-features --lib machine
+
 # Clean WASM output
 clean-wasm:
 	rm -rf pkg/
@@ -109,6 +122,16 @@ test-offline-integration:
 
 docs:
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features --locked
+
+# The realtime machine's property tests at a high case count (CI). Release
+# build with debug assertions and overflow checks: the same checks (the
+# machine's debug_asserts and its cfg(test) invariants) at about 20x the
+# debug speed.
+MACHINE_PROPTEST_CASES ?= 20000
+test-machine-proptest:
+	PROPTEST_CASES=$(MACHINE_PROPTEST_CASES) CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true \
+		CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true \
+		cargo test --locked --release -p supabase-client-realtime --all-features --lib machine
 
 # Advisories, licenses, bans and sources (deny.toml).
 deny:
