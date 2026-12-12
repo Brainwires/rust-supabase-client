@@ -1,0 +1,109 @@
+# Phase 0 brief: auth `TokenMachine` type design
+
+Companion to `auth-sans-io-plan.md`. Everything here is `pub(crate)` unless it says otherwise. The rules
+match `realtime-sans-io-types.md` §0: no async, tokio, locks, clock reads, `cfg(target_arch)` or callbacks
+inside the machine. It is deterministic and `Send`, and never panics on any input.
+
+## 1. Time
+- `type UnixTime = i64`: seconds since the epoch, wall clock, the same unit as `Session::expires_at`.
+- Every entry point takes `now: UnixTime`.
+- `poll_timeout() -> Option<UnixTime>`; `handle_timeout(now)` fires every due deadline in order (as in
+  realtime).
+- Sub-second timing (`check_interval` may be 20 ms in tests) needs a finer unit. Use
+  **`Now = std::time::Duration` since the UNIX epoch**. It converts to seconds for `expires_at` comparisons with
+  exactly the arithmetic the current code uses (`now_secs()` truncates), so `should_refresh` and `is_expired` keep
+  their exact semantics.
+
+## 2. Token kinds
+```rust
+enum TokenKind { UserSession, OAuthGrant }
+struct TokenSet {           // what the machine stores
+    access_token: String,
+    refresh_token: String,
+    expires_at: Option<i64>,
+    expires_in: i64,
+    payload: TokenPayload,  // UserSession: Box<Session> (keeps user/token_type verbatim); OAuthGrant: OAuthTokens
+}
+```
+The machine never inspects the payload beyond the shared fields. Commits replace the whole `TokenSet`.
+
+## 3. Commands (API → machine)
+Each command carries `op: OpId`.
+- **Store** `{ set: TokenSet, event: ChangeEvent, spent: Option<String> }`: covers every sign-in/verify/
+  exchange/mfa/set_session path, plus `refresh_session`'s unknown-token arm (with `spent`).
+- **ReplaceUser** `{ access_token, user }`: the `update_user` path. The commit happens only if
+  `access_token` matches the stored one. It emits `UserUpdated` with `Some(session)` or `None`, exactly as
+  today.
+- **GetSession**: the `get_session` semantics, including refresh-on-margin and the stale fallback.
+- **RefreshCurrent**: `refresh_current_session`.
+- **RefreshWith** `{ token }`: the three arms of `refresh_session` (stored / spent / unknown). Keep the
+  unknown-arm lock-hold semantics: concurrent unknown calls with the same token produce one request.
+- **Clear** `{ reason: ClearReason }`: `clear_session` (unconditional, cancels the auto-refresh task) and
+  `sign_out` success (conditional on `access_token`, also cancels the task). Mirror `emit_signed_out` vs
+  `clear_session_if` precisely: the code verifier is discarded and `SignedOut` is emitted in both.
+- **Initialize**: lazy, once. A storage error fails the op and leaves the machine uninitialized (retried on
+  the next call). A corrupt value is removed, and the result is Ok(empty).
+- **StartAutoRefresh** `{ config }`, **StopAutoRefresh**, and the implicit resume after a store
+  (`resume_auto_refresh`).
+- **Invalidate** (OAuthGrant): force the next `GetSession`/`AccessToken` to refresh.
+- **AccessToken** (OAuthGrant): a fresh access token, refreshing single-flight if it is within the margin or
+  invalidated.
+
+## 4. Inputs from the driver
+- `refresh_done(now, attempt: AttemptId, Result<TokenSet, RefreshError>)`, where
+  `RefreshError = Terminal(AuthError) | Transient(AuthError)`. The driver classifies with today's
+  `is_invalid_refresh_token`, extended for grants with the codes in the plan.
+- `storage_loaded(now, Result<Option<String>, AuthError>)`
+- `persisted(now, PersistId, Result<(), AuthError>)`
+  - Sessions: errors are logged and ignored, exactly as today, so the machine may treat persist as
+    fire-and-forget.
+  - OAuthGrant: the persist **must** complete before the new tokens become visible or are returned. A failed
+    persist leaves the new tokens held but not handed out, and the op fails with the persist error. Document
+    this.
+- `handle_timeout(now)`
+
+## 5. Outputs
+- `Refresh { attempt, refresh_token }`
+- `LoadStored`
+- `Persist { id, value: Option<String> }`
+- `RemoveCodeVerifier`
+- `SyncTokenSink(Option<String>)`
+- `Emit(AuthStateChange)`
+- `Complete { op, result }`
+
+Ordering contract: for any commit the order is `SyncTokenSink` → `Persist` → memory commit (internal) →
+`Emit` → `Complete`, which matches today. Sign-out emits `RemoveCodeVerifier` before `Emit(SignedOut)`.
+
+## 6. Auto-refresh (parity)
+- Today it polls every `check_interval`. With no session or not `should_refresh(margin)`: failures = 0.
+- Skip-based backoff: after N consecutive transient failures, with `backoff = max_retries.max(1)`, only every
+  Nth tick attempts a refresh. Terminal / NoSession / Ok reset `failures`.
+- Model it as a periodic deadline owned by the machine, with the same counters.
+- A cancel only takes effect at the next tick. An in-flight refresh is never aborted; its result still commits
+  under the usual "still current" checks.
+
+## 7. Spent history
+- SHA-256 digests, capped at 16, deduplicated.
+- Cleared on any commit whose refresh token differs from the stored one, **except**
+  `commit_refreshed_session` (records the spent token and keeps the chain).
+- `store_session_spending` records `spent` after the commit.
+- `recover_session` clears.
+- Exact parity with the 0.4.1 rules (see the `client.rs` doc comments and the `spent_refresh_token*` tests).
+
+## 8. Invariants (`check_invariants()`, run after every step in tests)
+1. At most one refresh in flight per machine.
+2. A `Refresh` output's token is never in the spent history and equals the stored chain's current token, or the
+   explicit unknown-arm token.
+3. No `Refresh` while uninitialized or after a terminal outcome for that token.
+4. Every OpId completes exactly once; waiters on a single flight each get one completion.
+5. An `Emit` for a commit is always preceded by that commit's `Persist`, and a `SignedOut` by
+   `RemoveCodeVerifier`.
+6. Deadlines exist only for live things (the auto-refresh tick only while auto-refresh is configured and
+   running).
+7. Replay determinism.
+
+## 9. Layout
+```
+src/token_machine/{mod.rs, refresh.rs, store.rs, auto.rs, tests/{harness.rs, scenarios_*.rs, proptest_*.rs}}
+src/token_driver/  (phase 2)
+```
