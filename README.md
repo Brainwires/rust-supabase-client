@@ -109,6 +109,7 @@ there.
 | `query` | Yes | Query builder (select, insert, update, delete, upsert, rpc) |
 | `derive` | Yes | `#[derive(Table)]` proc macro |
 | `auth` | No | GoTrue authentication client (with local JWT verification for `get_claims`) |
+| `file-store` | No | `FileStore`, a JSON-file auth `SessionStore` for CLIs and desktop apps (native only; enables `auth`) |
 | `realtime` | No | WebSocket realtime subscriptions |
 | `storage` | No | Object storage client |
 | `functions` | No | Edge Functions client |
@@ -374,6 +375,28 @@ let unverified = AuthClient::decode_claims_unverified(&session.access_token)?;
 let admin = auth.admin();
 let users = admin.list_users(None, None).await?;
 ```
+
+### Session persistence and sync across tabs/processes
+
+`AuthClient` keeps the session in memory and mirrors it into a `SessionStore` on every sign-in, refresh and sign-out; `initialize()` (or the first `get_session()`) loads it again, so a restart or page reload resumes the signed-in user. Implementations:
+
+- `MemoryStore`: the default; forgets everything when dropped.
+- `FileStore`: a JSON file, behind the `file-store` feature (native only). Since 0.6.2 writes take an OS advisory lock on a sidecar `.<name>.lock` file next to the session file, so concurrent processes do not interleave writes.
+- `LocalStorageStore`: the browser's `localStorage` (wasm32).
+- Your own: implement `SessionStore` for a keychain or database.
+
+```rust
+use supabase_client_auth::{AuthClientOptions, FileStore, SupabaseClientAuthExt};
+
+let auth = client.auth_with_options(
+    AuthClientOptions::new().storage(FileStore::new("session.json")),
+)?;
+```
+
+A store that other clients write too reports `SessionStore::is_shared() == true` (`FileStore` and `LocalStorageStore` do) and turns on cross-tab mode. In that mode a commit guard protects refresh token rotation: a refresh result is checked against a fresh read of the storage and discarded if another tab or process replaced or cleared the session meanwhile, so a stale client never signs everyone out. Override the default either way with `AuthClientOptions::new().cross_tab(true)` or `.cross_tab(false)`; `auth.cross_tab()` reports the effective mode.
+
+- **Native, several processes:** there is no broadcast, so the commit guard keeps the shared file consistent and `auth.reload_session().await?` re-reads it to adopt what another process wrote (reported to subscribers as `SignedIn`, or `SignedOut` if the file was cleared).
+- **Browsers:** tabs of an origin are kept in sync through a `BroadcastChannel` named after the storage key (the message shape is supabase-js's, so supabase-js tabs interoperate), and a tab that becomes visible re-reads storage (`visibilitychange`); a hidden tab pauses auto-refresh.
 
 ### OAuth Server (Auth Provider)
 
@@ -866,6 +889,10 @@ Every `auth()`, `realtime()`, ... call returns a handle to the same sub-client, 
 |--------|-------------|
 | `execute(query, variables, operationName?)` | Run a query — resolves to `{ data, errors }` |
 | `setAuth(token)` / `clearAuth()` | Override the token for this client |
+
+### Session persistence (browsers)
+
+Since 0.6.0 a browser session persists to `localStorage` by default (like supabase-js `createClient`) and is synced across tabs through a `BroadcastChannel`; without `localStorage` (Node.js, workers) it stays in memory. Tune it with `WasmSupabaseClient.withOptions(url, key, { auth: { persistSession, autoRefreshToken, crossTab } })`: `persistSession: false` keeps the session in memory, `autoRefreshToken: false` turns off background refresh, and `crossTab` defaults to on when the session is persisted in `localStorage`. See [`crates/supabase-client-wasm/README.md`](crates/supabase-client-wasm/README.md#session-persistence-and-cross-tab-sync).
 
 ### Usage from JavaScript/TypeScript
 

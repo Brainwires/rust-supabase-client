@@ -429,6 +429,34 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn client_errors_are_not_retried_but_503_is() {
+            let http = HttpClient::new(reqwest::Client::new());
+            for status in [400u16, 401, 403, 404, 409, 422, 429] {
+                let server = MockServer::start().await;
+                Mock::given(any())
+                    .respond_with(ResponseTemplate::new(status))
+                    .mount(&server)
+                    .await;
+                let resp = send_with_retry(http.get(server.uri()), &fast())
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status().as_u16(), status);
+                assert_eq!(
+                    server.received_requests().await.unwrap().len(),
+                    1,
+                    "GET {status} was retried"
+                );
+            }
+            let server = always_503().await;
+            let resp = send_with_retry(http.get(server.uri()), &fast())
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 503);
+            // 1 attempt + 3 retries.
+            assert_eq!(server.received_requests().await.unwrap().len(), 4);
+        }
+
+        #[tokio::test]
         async fn options_is_retried() {
             let server = always_503().await;
             let http = HttpClient::new(reqwest::Client::new());

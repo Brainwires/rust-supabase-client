@@ -615,6 +615,133 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    mod body_limits {
+        use super::super::*;
+        use std::io::{Read, Write};
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        /// A response with a `Content-Length` header and `len` bytes of body.
+        /// The server is returned too: it must outlive the body read.
+        async fn sized(len: usize) -> (MockServer, reqwest::Response) {
+            let server = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; len]))
+                .mount(&server)
+                .await;
+            let resp = reqwest::get(server.uri()).await.unwrap();
+            assert_eq!(resp.content_length(), Some(len as u64));
+            (server, resp)
+        }
+
+        /// A chunked response (no `Content-Length`) sent from a plain thread,
+        /// so the streaming limit is checked, not the header.
+        async fn chunked(chunks: Vec<usize>) -> reqwest::Response {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let mut req = Vec::new();
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = sock.read(&mut buf).unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let mut out =
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                        .to_vec();
+                for len in chunks {
+                    out.extend_from_slice(format!("{len:x}\r\n").as_bytes());
+                    out.extend(std::iter::repeat_n(b'y', len));
+                    out.extend_from_slice(b"\r\n");
+                    // Separate writes so the client sees separate chunks.
+                    let _ = sock.write_all(&out);
+                    let _ = sock.flush();
+                    out.clear();
+                }
+                let _ = sock.write_all(b"0\r\n\r\n");
+            });
+            let resp = reqwest::get(format!("http://{addr}/")).await.unwrap();
+            assert_eq!(resp.content_length(), None);
+            resp
+        }
+
+        #[tokio::test]
+        async fn content_length_exactly_at_the_limit_is_read() {
+            let body = read_body_limited(sized(100).await.1, Some(100))
+                .await
+                .unwrap();
+            assert_eq!(body.len(), 100);
+        }
+
+        #[tokio::test]
+        async fn content_length_one_over_the_limit_is_rejected() {
+            let err = read_body_limited(sized(101).await.1, Some(100))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, BodyReadError::TooLarge { limit: 100 }),
+                "{err:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn streamed_body_exactly_at_the_limit_is_read() {
+            let body = read_body_limited(chunked(vec![40, 40, 20]).await, Some(100))
+                .await
+                .unwrap();
+            assert_eq!(body, vec![b'y'; 100]);
+        }
+
+        #[tokio::test]
+        async fn streamed_body_one_over_the_limit_is_rejected() {
+            let err = read_body_limited(chunked(vec![40, 40, 21]).await, Some(100))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, BodyReadError::TooLarge { limit: 100 }),
+                "{err:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn no_limit_reads_everything() {
+            let body = read_body_limited(sized(5000).await.1, None).await.unwrap();
+            assert_eq!(body.len(), 5000);
+            let body = read_body_limited(chunked(vec![3000, 3000]).await, None)
+                .await
+                .unwrap();
+            assert_eq!(body.len(), 6000);
+        }
+
+        #[tokio::test]
+        async fn error_body_at_the_cap_is_kept_whole() {
+            let body = read_error_body(sized(MAX_ERROR_BODY_BYTES).await.1).await;
+            assert_eq!(body.len(), MAX_ERROR_BODY_BYTES);
+            let body = read_error_body(sized(10).await.1).await;
+            assert_eq!(body, b"xxxxxxxxxx");
+            assert!(read_error_body(sized(0).await.1).await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn error_body_over_the_cap_is_truncated() {
+            let body = read_error_body(sized(MAX_ERROR_BODY_BYTES + 1).await.1).await;
+            assert_eq!(body.len(), MAX_ERROR_BODY_BYTES);
+            // Across chunk boundaries, cut inside the chunk that crosses it.
+            let half = MAX_ERROR_BODY_BYTES / 2;
+            let body = read_error_body(chunked(vec![half, half - 1, 2, 500]).await).await;
+            assert_eq!(body.len(), MAX_ERROR_BODY_BYTES);
+            assert!(body.iter().all(|&b| b == b'y'));
+            // Chunks that end exactly on the cap.
+            let body = read_error_body(chunked(vec![half, half, 1]).await).await;
+            assert_eq!(body.len(), MAX_ERROR_BODY_BYTES);
+        }
+    }
+
     #[test]
     fn too_large_display() {
         let e = BodyReadError::TooLarge { limit: 10 };

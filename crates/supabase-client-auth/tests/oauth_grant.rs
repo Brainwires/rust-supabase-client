@@ -1167,3 +1167,38 @@ fn refresh_token_already_used_is_documented_and_displayable() {
     assert!(msg.contains("already used"), "{msg}");
     let _: Value = json!(msg);
 }
+
+// ─── A panicking persister ────────────────────────────────────
+
+fn boom(_tokens: OAuthTokens) -> Result<(), String> {
+    panic!("persister panicked (test)")
+}
+
+/// A persister that panics is a failed persist: the refresh fails (the
+/// rotated tokens are never used unpersisted) and the call returns, instead
+/// of waiting forever on a driver task the panic killed.
+#[tokio::test]
+async fn a_panicking_persister_fails_the_refresh_without_hanging() {
+    let (server, calls) = rotating_server(Duration::ZERO).await;
+    let g = ManagedOAuthGrant::builder(server.uri(), "client-1")
+        .client_secret("secret-1")
+        .tokens(tokens_expiring_in(-10))
+        .persist(|tokens: OAuthTokens| async move { boom(tokens) })
+        .build()
+        .unwrap();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), g.access_token())
+        .await
+        .expect("access_token must not hang on a panicking persister");
+    assert!(
+        matches!(&result, Err(AuthError::Storage(m)) if m.contains("panicked")),
+        "{result:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(!g.is_revoked());
+    // The driver is alive.
+    let tokens = tokio::time::timeout(Duration::from_secs(5), g.tokens())
+        .await
+        .expect("tokens must not hang");
+    assert!(tokens.is_some());
+}

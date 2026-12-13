@@ -442,6 +442,27 @@ fn initialize_discards_an_unreadable_stored_session() {
     assert!(h.m.is_initialized());
 }
 
+/// An unreadable value returned by a load that was out while a session
+/// was signed in is not removed: the session's own `Persist` came later
+/// and the value may predate it, so a `Persist(None)` would wipe the
+/// signed-in session from storage. Nothing is emitted (no `SignedOut`) and
+/// the session stays held and stored.
+#[test]
+fn an_unreadable_load_with_a_session_held_removes_nothing() {
+    let mut h = Harness::sessions();
+    let get = h.get_session();
+    h.expect_load();
+    h.sign_in_ok(session("AT1", "RT1", Some(FAR_FUTURE)));
+    h.loaded(Ok(Some("not json".to_string())));
+    h.expect_current_access(get, "AT1");
+    h.expect_nothing();
+    assert_eq!(h.stored_access().as_deref(), Some("AT1"));
+    assert!(h.storage.as_deref().unwrap().contains("RT1"));
+    assert!(h.m.is_initialized());
+    assert!(h.events.iter().all(|e| !e.contains("SignedOut")));
+    h.assert_all_ops_completed_once();
+}
+
 /// `session_set_before_initialize_wins_over_storage`: a session stored
 /// before the first load makes the load unnecessary; one stored while the
 /// load runs wins over what it returns.

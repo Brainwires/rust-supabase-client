@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -2688,16 +2688,29 @@ async fn connect_during_auto_connect_waits_for_it() {
     // Hold the upgrade until `connect()` was issued: accept the TCP
     // connection first, so the auto-connect is in flight.
     let (tcp, _) = l.accept().await.unwrap();
-    let connect = tokio::spawn({
+    // Its first poll queues the `Connect`.
+    let mut connect = Box::pin({
         let client = client.clone();
         async move { client.connect().await }
     });
-    // Give the connect time to reach the driver; it must not return yet.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!((&mut connect).now_or_never().is_none());
+    // A command queued after it (a subscribe of the registered topic, which
+    // fails at once and changes nothing): the driver runs commands in order
+    // and completes them before taking the next, so once this one returned
+    // the connect was handled, and it must still be waiting.
+    let dup = tokio::time::timeout(WAIT, client.channel("room").subscribe(|_, _| {}))
+        .await
+        .expect("the duplicate subscribe returns at once");
     assert!(
-        !connect.is_finished(),
+        matches!(dup, Err(RealtimeError::ChannelAlreadyExists(_))),
+        "{:?}",
+        dup.err()
+    );
+    assert!(
+        (&mut connect).now_or_never().is_none(),
         "connect returned before the socket opened"
     );
+    let connect = tokio::spawn(connect);
     let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
     tokio::time::timeout(WAIT, connect)
         .await
@@ -2752,12 +2765,25 @@ async fn concurrent_connects_both_get_the_handshake_failure() {
     // The first connect's attempt is in flight once the TCP connection
     // arrives; the second connect joins it.
     let (mut tcp, _) = l.accept().await.unwrap();
-    let second = tokio::spawn({
+    // Its first poll queues the second `Connect`.
+    let mut second = Box::pin({
         let client = client.clone();
         async move { client.connect().await }
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!second.is_finished(), "second connect returned at once");
+    assert!((&mut second).now_or_never().is_none());
+    // A command queued after it that completes at once (`set_auth` with no
+    // channels registered changes nothing here): the driver runs commands
+    // in order and completes them before taking the next, so once this one
+    // returned the second connect was handled, and it must still wait.
+    tokio::time::timeout(WAIT, client.set_auth("probe-token"))
+        .await
+        .expect("set_auth returns at once")
+        .unwrap();
+    assert!(
+        (&mut second).now_or_never().is_none(),
+        "second connect returned at once"
+    );
+    let second = tokio::spawn(second);
     // Fail the WebSocket upgrade with a plain HTTP error.
     let mut buf = [0u8; 4096];
     let _ = tcp.read(&mut buf).await;

@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-12
+
+From a production-readiness audit of 0.6.1 (security, robustness, docs, tests).
+
+### Security
+
+- auth, functions: a caller-supplied path segment such as `".\t."` (a factor, identity, user or client id, or a function name) passed the `.`/`..` check but became a `..` segment, because `Url` deletes ASCII tab, LF and CR after that check: `admin().mfa_delete_factor(uid, ".\t.")` would have sent `DELETE /auth/v1/admin/users/<uid>/`. The check now runs on the text `Url` keeps (storage was fixed the same way earlier).
+- query: PostgREST table and RPC names that are empty, `.` or `..` (ignoring tab, LF, CR) are rejected with `SupabaseError::QueryBuilder` before any request; `.from("..")` used to request `/rest/` instead of a table.
+- storage: `Debug` of `LoadTableResult` (vended cloud credentials and secret config values), `SignedUploadUrlResponse`, `SignedUrlResponse` and `SignedUrlBatchEntry` (token-bearing URLs) now prints `[redacted]` for the secrets.
+
+### Fixed
+
+- auth: a `SessionStore`, `TokenPersister`, token sink or event callback that panicked killed the session driver task, and every later `get_session()`, sign-in or `access_token()` waited forever. Panics in user code are now caught and handled as the failure of that call (a storage error; a transient error for a refresh), logged at `error`; should the task end anyway, every waiting and later operation fails with an error instead of hanging. An operation made outside a Tokio runtime fails with an error instead of panicking.
+- auth: `FileStore` shared by several processes could lose an update (each read-modify-write was locked only within one process), restoring a spent refresh token and signing the user out on the next refresh. Writes now hold an OS advisory lock on a sidecar `.<name>.lock` file (0600, never deleted) for the whole read-modify-write, and reads a shared one; the file I/O runs on Tokio's blocking pool.
+- auth: the session refresh (`/token`) and the managed OAuth grant refresh (`/oauth/token`) have a 30 s per-request timeout when the transport has no total timeout, so a server that accepts the connection and never answers cannot stall every `get_session()` / `access_token()`. A timeout is a transient failure (retried, tokens kept).
+- auth: a `ManagedOAuthGrant` refresh result is now committed only if its persist is still the last storage write when it completes. A `store()`, a clear, or a removal of unreadable storage made while the result was being persisted used to be overwritten in memory (not in storage), leaving the grant on tokens storage no longer held. A superseded result is discarded; if the stored chain was kept, its rotated refresh token is remembered as spent and the result is held as its successor, so the dead token is never sent. Found by a strengthened proptest oracle (three seeds recorded; deterministic scenarios added).
+- auth: an unreadable value found by the first storage load no longer removes the session (or grant) that was stored or refreshed while the load was out; it is removed only when nothing is held.
+- auth: a huge `expires_in` from the server no longer overflows when `expires_at` is derived.
+
+### Added
+
+- sdk: `file-store` feature (forwards to `supabase-client-auth/file-store`).
+- `SECURITY.md`: how to report a vulnerability privately.
+
+### Documentation
+
+- Session persistence and cross-tab / cross-process sync (`FileStore`, `LocalStorageStore`, `cross_tab`, `reload_session()`) documented in the root and auth READMEs; WASM session-persistence options in the root README.
+- Crate-level examples of auth, functions, storage and realtime now compile (`no_run`); they called `SupabaseClient::new(..).await` although `new` is synchronous. The realtime example notes that `connect()` is optional since 0.6.0.
+- Design docs marked shipped.
+
+### Tests and CI
+
+- Offline tests: direct-SQL parameter binding, storage wiremock suite (timeouts, malformed JSON, error-body mapping), functions error mapping, core body limits and no-retry on 4xx; offline unit tests moved out of the live-only `integration.rs` files.
+- Realtime over the wasm32 transport is now tested end to end under Node against a mock Phoenix server (subscribe, broadcast with ack, presence, unsubscribe, server close with reconnect and rejoin) in the `wasm_node` CI job.
+- Proptest oracles: realtime joins are checked from the frame stream alone (one in-flight join per topic, no join for an unregistered channel, rejoin timing); the auth persist-before-event invariant compares the persisted value with the reported session.
+- Mutation testing also covers storage, functions and graphql.
+
 ## [0.6.1] - 2026-12-12
 
 ### Fixed

@@ -233,7 +233,10 @@ pub(crate) enum Stage {
     },
     /// Grants: the refresh produced `set`, whose `Persist` is out.
     Persisting {
-        /// The persist.
+        /// The persist. `set` is committed only while it is still the last
+        /// storage write the machine emitted (`on_persisted`): any `Persist`
+        /// allocated after it (a store, a clear, a load's removal of an
+        /// unreadable value) supersedes it.
         id: PersistId,
         /// The new tokens, invisible until it succeeds.
         set: TokenSet,
@@ -638,6 +641,13 @@ impl TokenMachine {
     /// `_sessionRemovalEpoch` catches a removal during the save). Nothing
     /// held at the start and no clear: the result is installed, as auth-js
     /// does with a `null` snapshot. Returns the caller to complete.
+    ///
+    /// The null-snapshot rule covers the request window only. A grant's
+    /// persist window is stricter (`on_persisted`): a result whose `Persist`
+    /// was superseded by a later storage write (a store, a clear, a load's
+    /// removal of an unreadable value) is discarded there even with a
+    /// `None` start, or memory would hold it while storage holds the newer
+    /// write.
     pub(super) fn discarded_unknown(&self, flight: &Flight) -> Option<OpId> {
         let Holder::Unknown { op, start, .. } = &flight.holder else {
             return None;
@@ -685,6 +695,23 @@ impl TokenMachine {
     }
 
     /// The outcome of a grant's refresh-result persist.
+    ///
+    /// The last-write rule: the result is committed only if its `Persist`
+    /// is still the last storage write the machine emitted when
+    /// `persisted(Ok)` arrives. A `Persist` emitted after it (a store, a
+    /// clear, a load's removal of an unreadable value) landed in storage
+    /// after it, so committing would leave memory and storage holding
+    /// different tokens. A superseded result is
+    /// - for the unknown arm, discarded (`complete_discarded`), even when
+    ///   nothing was held when the request was sent (the null-snapshot rule
+    ///   is for the request window only);
+    /// - for the stored chain, not committed (`resolve_superseded`).
+    ///
+    /// A lazy load that reads the result back from storage emits no
+    /// `Persist`, so it does not supersede it: the result is committed.
+    /// Independently of the persist outcome, an unknown-arm result is
+    /// discarded when `discarded_unknown` says so. A failed persist that
+    /// is not discarded holds the result for a retry, as before.
     pub(crate) fn on_persisted(&mut self, now: Now, id: PersistId, result: Result<(), AuthError>) {
         if self.flight.as_ref().and_then(Flight::persist) != Some(id) {
             // A session persist (fire-and-forget), or an unknown id.
@@ -693,9 +720,14 @@ impl TokenMachine {
         let Some(flight) = self.flight.take() else {
             return;
         };
+        // Some `Persist` was allocated after this one.
+        let superseded = self.next_persist != id.0.wrapping_add(1);
         // Cleared or replaced while the persist was out: the result is
         // dropped (not held for a retry either), whatever the persist did.
-        let discarded = self.discarded_unknown(&flight);
+        let discarded = self.discarded_unknown(&flight).or(match &flight.holder {
+            Holder::Unknown { op, .. } if superseded && result.is_ok() => Some(*op),
+            _ => None,
+        });
         let Flight {
             holder,
             stage: Stage::Persisting { set, .. },
@@ -706,6 +738,7 @@ impl TokenMachine {
         };
         match (discarded, result) {
             (Some(op), _) => self.complete_discarded(op),
+            (None, Ok(())) if superseded => self.resolve_superseded(now, holder, set),
             (None, Ok(())) => self.commit_result(now, holder, set),
             (None, Err(err)) => {
                 self.held = Some(Held {
@@ -716,6 +749,42 @@ impl TokenMachine {
             }
         }
         self.drain(now);
+    }
+
+    /// A stored-chain result whose `Persist` was superseded by a later
+    /// storage write: it is not committed, and the caller gets what
+    /// `commit_result` gives when the chain was replaced or cleared under
+    /// the request (the tokens held now, or `NoSession`). If the chain held
+    /// is still `used`, the later write kept its refresh token (a store of
+    /// the same chain): the server has rotated `used`, so it is remembered
+    /// as spent and `set` is held as its successor, exactly as after a
+    /// failed persist, so the next refresh of the chain persists `set`
+    /// again instead of sending the dead `used` (GoTrue's reuse detection
+    /// would revoke the chain). If the result itself is held (read back by
+    /// the lazy load, then written again), the chain goes on from `used` as
+    /// in `commit_result`.
+    fn resolve_superseded(&mut self, now: Now, holder: Holder, set: TokenSet) {
+        let Holder::Stored { used, path } = holder else {
+            // The unknown arm is discarded by the caller.
+            return;
+        };
+        debug!("refresh result superseded by a later storage write while its persist was out; not committed");
+        let outcome = match &self.tokens {
+            Some(s) if s.refresh_token == set.refresh_token => {
+                let held = s.clone();
+                self.remember_spent(&used);
+                Outcome::Tokens(held)
+            }
+            Some(s) if s.refresh_token == used => {
+                let current = s.clone();
+                self.remember_spent(&used);
+                self.held = Some(Held { spent: used, set });
+                Outcome::Tokens(current)
+            }
+            Some(s) => Outcome::Tokens(s.clone()),
+            None => Outcome::NoSession,
+        };
+        self.resolve(now, path, outcome);
     }
 
     /// Commit a refresh result (already persisted for grants) under the

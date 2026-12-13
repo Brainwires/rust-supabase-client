@@ -123,6 +123,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn error_display() {
+        let err = RealtimeError::InvalidConfig("test".into());
+        assert_eq!(err.to_string(), "Invalid configuration: test");
+
+        let err = RealtimeError::ChannelNotFound("my-chan".into());
+        assert_eq!(err.to_string(), "Channel not found: my-chan");
+
+        let err = RealtimeError::SubscribeTimeout(Duration::from_secs(10));
+        assert_eq!(err.to_string(), "Subscribe timed out after 10s");
+
+        let err = RealtimeError::InvalidChannelState {
+            expected: ChannelState::Joined,
+            actual: ChannelState::Closed,
+        };
+        assert!(err.to_string().contains("expected"));
+    }
+
+    #[test]
     fn duplicate_keeps_variant_and_message() {
         let errors = [
             RealtimeError::InvalidConfig("bad".into()),

@@ -1,6 +1,6 @@
 # Phase 0 brief: Sans-IO realtime machine, type design
 
-Companion to `plan-sans-io-realtime.md`. This fixes the types and the rules that phases 1–5 build
+Companion to `realtime-sans-io-plan.md`. This fixes the types and the rules that phases 1–5 build
 on. Everything here is `pub(crate)`, so none of it changes the public API.
 
 ## 0. Ground rules

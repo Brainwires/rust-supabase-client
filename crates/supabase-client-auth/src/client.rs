@@ -42,6 +42,16 @@ const JWKS_REFETCH_INTERVAL_SECS: i64 = 30;
 /// Request timeout for the JWKS fetch.
 const JWKS_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Total time one refresh request (`/token`, a grant's `/oauth/token`) may
+/// take when the transport has no total timeout of its own (the default:
+/// only a connect timeout, since long requests are legitimate elsewhere).
+/// A refresh is single-flight, so a stalled one would hold every
+/// `get_session()` / `access_token()` for as long as the server keeps the
+/// connection open. A timeout is a transient failure: the tokens are kept
+/// and the next call (or the auto-refresh loop) retries. A transport with
+/// its own timeout (`ClientBuilder::timeout`) is left alone.
+pub(crate) const REFRESH_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// `code_challenge_method` sent with PKCE requests (GoTrue accepts `s256`
 /// and `plain`; `supabase-js` sends lowercase).
 const PKCE_CHALLENGE_METHOD: &str = "s256";
@@ -88,6 +98,9 @@ pub(crate) struct AuthClientInner {
     storage: Arc<dyn SessionStore>,
     storage_key: String,
     flow_type: FlowType,
+    /// Total timeout of one refresh request when the transport has none
+    /// ([`REFRESH_REQUEST_TIMEOUT`]; shortened by the unit tests).
+    refresh_timeout: std::time::Duration,
     /// Cross-tab mode is on: the machine checks storage before committing
     /// a refresh result (`MachineConfig::cross_tab`), and on wasm32
     /// `cross_tab` posts and receives the tabs' session events.
@@ -130,8 +143,9 @@ impl TokenIo for AuthClientInner {
     fn refresh(&self, refresh_token: String) -> IoFuture<Result<TokenSet, AuthError>> {
         let http = self.http.clone();
         let base_url = self.base_url.clone();
+        let timeout = self.refresh_timeout;
         Box::pin(async move {
-            refresh_request(&http, &base_url, &refresh_token)
+            refresh_request(&http, &base_url, &refresh_token, timeout)
                 .await
                 .map(TokenSet::from_session)
         })
@@ -244,6 +258,8 @@ pub struct AuthClientOptions {
     /// [`SessionStore::is_shared`] says other clients write it (the
     /// browser's `LocalStorageStore`, a `FileStore`), off otherwise.
     pub cross_tab: Option<bool>,
+    /// The unit tests' override of [`REFRESH_REQUEST_TIMEOUT`].
+    pub(crate) refresh_timeout: Option<std::time::Duration>,
 }
 
 impl AuthClientOptions {
@@ -491,6 +507,7 @@ impl AuthClient {
                     .flatten(),
                 storage_key,
                 flow_type: options.flow_type,
+                refresh_timeout: options.refresh_timeout.unwrap_or(REFRESH_REQUEST_TIMEOUT),
                 cross_tab_mode,
                 oauth_spent: Arc::new(OAuthSpentGuard::default()),
                 #[cfg(feature = "jwt-verify")]
@@ -760,7 +777,11 @@ impl AuthClient {
     /// Calling this while a task is running replaces it; a refresh that task
     /// has in flight is allowed to finish.
     ///
-    /// On native targets this must be called from within a Tokio runtime.
+    /// On native targets the client's driver task is spawned on the Tokio
+    /// runtime of the first operation, so this should be called from within
+    /// one. Outside a runtime it does not panic: the loop is armed and starts
+    /// running with the client's first operation made inside a runtime (a
+    /// warning is logged).
     pub fn start_auto_refresh_with(&self, config: AutoRefreshConfig) {
         token_driver::step_detached(&self.inner, |op| Command::StartAutoRefresh { op, config });
     }
@@ -768,6 +789,7 @@ impl AuthClient {
     /// Stop automatic token refresh.
     ///
     /// A refresh that is in flight is allowed to finish; no new one starts.
+    /// Same runtime note as [`start_auto_refresh_with`](Self::start_auto_refresh_with).
     pub fn stop_auto_refresh(&self) {
         token_driver::step_detached(&self.inner, |op| Command::StopAutoRefresh { op });
     }
@@ -2585,9 +2607,16 @@ impl AuthClient {
     /// Build a URL whose segments may include caller-supplied ids. Each
     /// segment is percent-encoded (`/`, `?`, `#` cannot change the path or
     /// add a query), and empty, `.` and `..` segments are rejected.
+    ///
+    /// The check is made on the text `Url` ends up with: it deletes ASCII
+    /// tab, LF and CR from its input *after* `PathSegmentsMut::push` has
+    /// looked for `.` / `..`, so `".\t."` would otherwise pass the check,
+    /// become a `..` segment and climb out of the prefix (`DELETE
+    /// /admin/users/<id>/factors/.\t.` requesting `/admin/users/<id>/`).
     pub(crate) fn url_for(&self, segments: &[&str]) -> Result<Url, AuthError> {
         for seg in segments {
-            if seg.is_empty() || *seg == "." || *seg == ".." {
+            let final_text = url_segment_text(seg);
+            if final_text.is_empty() || final_text == "." || final_text == ".." {
                 return Err(AuthError::InvalidInput(format!(
                     "invalid path parameter {:?}: must be non-empty and not \".\" or \"..\"",
                     seg
@@ -2684,7 +2713,22 @@ fn add_captcha(body: &mut JsonValue, captcha_token: Option<&str>) {
     }
 }
 
+/// `seg` as `Url` will have it: ASCII tab, LF and CR deleted (its parser
+/// strips them from any input). `url_for` checks this text for `.` / `..`
+/// and `build_url` pushes it, so the two always agree.
+fn url_segment_text(seg: &str) -> std::borrow::Cow<'_, str> {
+    if seg.contains(['\t', '\n', '\r']) {
+        std::borrow::Cow::Owned(seg.replace(['\t', '\n', '\r'], ""))
+    } else {
+        std::borrow::Cow::Borrowed(seg)
+    }
+}
+
 /// Build `base/seg1/seg2/...`, percent-encoding each segment.
+///
+/// Segments must already be validated (`url_for`): `PathSegmentsMut::push`
+/// silently drops `.` and `..`, and would turn `".\t."` into `..` (see
+/// [`url_segment_text`]).
 fn build_url(base: &Url, segments: &[&str]) -> Url {
     let mut url = base.clone();
     {
@@ -2693,7 +2737,7 @@ fn build_url(base: &Url, segments: &[&str]) -> Url {
             .expect("base_url is checked to be a base when the client is built");
         path.pop_if_empty();
         for seg in segments {
-            path.push(seg);
+            path.push(&url_segment_text(seg));
         }
     }
     url
@@ -2706,10 +2750,11 @@ pub(crate) fn now_secs() -> i64 {
 }
 
 /// GoTrue does not always send `expires_at`; derive it from `expires_in` so
-/// auto-refresh knows when the session expires.
+/// auto-refresh knows when the session expires. Saturating: a server could
+/// send an `expires_in` near `i64::MAX`.
 fn fill_expires_at(session: &mut Session) {
     if session.expires_at.is_none() {
-        session.expires_at = Some(now_secs() + session.expires_in.max(0));
+        session.expires_at = Some(now_secs().saturating_add(session.expires_in.max(0)));
     }
 }
 
@@ -2732,11 +2777,14 @@ async fn handle_session_response(resp: reqwest::Response) -> Result<Session, Aut
     Ok(session)
 }
 
-/// POST `/token?grant_type=refresh_token`.
+/// POST `/token?grant_type=refresh_token`, within `timeout` unless the
+/// transport has a total timeout of its own (see
+/// [`REFRESH_REQUEST_TIMEOUT`]).
 async fn refresh_request(
     http: &HttpClient,
     base_url: &Url,
     refresh_token: &str,
+    timeout: std::time::Duration,
 ) -> Result<Session, AuthError> {
     let body = json!({
         "refresh_token": refresh_token,
@@ -2744,7 +2792,11 @@ async fn refresh_request(
     let mut url = build_url(base_url, &["token"]);
     url.query_pairs_mut()
         .append_pair("grant_type", "refresh_token");
-    let resp = http.post(url).json(&body).send().await?;
+    let mut request = http.post(url).json(&body);
+    if http.timeout().is_none() {
+        request = request.timeout(timeout);
+    }
+    let resp = request.send().await?;
     handle_session_response(resp).await
 }
 
@@ -3800,6 +3852,223 @@ mod tests {
             .mount(&s)
             .await;
         s
+    }
+
+    /// `Url` deletes tab / LF / CR from its input *after*
+    /// `PathSegmentsMut::push` has looked for `.` and `..`, so `".\t."`
+    /// used to pass `url_for` and become a `..` segment:
+    /// `admin().mfa_delete_factor(uid, ".\t.")` requested `DELETE
+    /// /auth/v1/admin/users/<uid>/`.
+    #[tokio::test]
+    async fn regression_tab_and_newline_cannot_form_dot_segments() {
+        let s = catch_all().await;
+        let client = mock_auth(&s);
+        for bad in [
+            ".\t.", ".\n.", ".\r\n.", "..\r", "\r..", ".\t", "\t", "\n", "\t\r\n",
+        ] {
+            assert!(
+                matches!(
+                    client.url_for(&["factors", bad]),
+                    Err(AuthError::InvalidInput(_))
+                ),
+                "{bad:?}"
+            );
+            assert!(
+                matches!(
+                    client.admin().mfa_delete_factor("u1", bad).await,
+                    Err(AuthError::InvalidInput(_))
+                ),
+                "{bad:?} as factor id"
+            );
+            assert!(
+                matches!(
+                    client.admin().mfa_delete_factor(bad, "f1").await,
+                    Err(AuthError::InvalidInput(_))
+                ),
+                "{bad:?} as user id"
+            );
+        }
+        assert!(s.received_requests().await.unwrap().is_empty());
+        // The characters are deleted (as `Url` does anyway), the rest of the
+        // id is percent-encoded as before.
+        let url = client.url_for(&["factors", "a\tb/c\n", "verify"]).unwrap();
+        assert_eq!(url.path(), "/auth/v1/factors/ab%2Fc/verify");
+        let url = client.url_for(&["factors", "...\t"]).unwrap();
+        assert_eq!(url.path(), "/auth/v1/factors/...");
+    }
+
+    /// `expires_at` derived from `expires_in` saturates instead of
+    /// overflowing on a huge `expires_in`.
+    #[test]
+    fn fill_expires_at_saturates_on_a_huge_expires_in() {
+        let session_with = |expires_in: i64| -> Session {
+            serde_json::from_value(json!({
+                "access_token": "a", "refresh_token": "r", "expires_in": expires_in,
+                "token_type": "bearer", "user": {"id": "u1"}
+            }))
+            .unwrap()
+        };
+        let mut session = session_with(i64::MAX);
+        fill_expires_at(&mut session);
+        assert_eq!(session.expires_at, Some(i64::MAX));
+
+        let mut session = session_with(-5);
+        let before = now_secs();
+        fill_expires_at(&mut session);
+        let at = session.expires_at.unwrap();
+        assert!(at >= before && at <= now_secs(), "{at}");
+
+        // An `expires_at` the server sent is kept.
+        let mut session = poc_session("a", "r", Some(7));
+        fill_expires_at(&mut session);
+        assert_eq!(session.expires_at, Some(7));
+    }
+
+    /// A `/token` that never answers used to hold the single-flight refresh,
+    /// and with it every `get_session()`, for as long as the server kept the
+    /// connection open: the refresh request now has a total timeout when the
+    /// transport has none, and timing out is transient (the session is kept,
+    /// the next call retries).
+    #[tokio::test]
+    async fn stalled_refresh_times_out_as_a_transient_failure() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(poc_session_json("AT2", "RT2", None))
+                    .set_delay(Duration::from_secs(30)),
+            )
+            .mount(&s)
+            .await;
+        let store = Arc::new(MemoryStore::new());
+        store
+            .set_item(
+                "sb-127-auth-token",
+                &poc_session_json("AT1", "RT1", Some(0)).to_string(),
+            )
+            .await
+            .unwrap();
+        let mut options = AuthClientOptions::new().storage(store.clone());
+        options.refresh_timeout = Some(Duration::from_millis(200));
+        let a = AuthClient::with_options(&s.uri(), "test-anon-key", options).unwrap();
+
+        let err = tokio::time::timeout(Duration::from_secs(10), a.get_session())
+            .await
+            .expect("get_session must not hang on a stalled refresh")
+            .unwrap_err();
+        assert!(
+            matches!(&err, AuthError::Http(e) if e.is_timeout()),
+            "{err:?}"
+        );
+        // Transient: the session is kept (in memory and in the store), no
+        // refresh is left in flight, and the next call retries.
+        assert!(store.get_item("sb-127-auth-token").await.unwrap().is_some());
+        assert!(!a.refresh_in_flight());
+        s.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/token"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(poc_session_json("AT2", "RT2", None)),
+            )
+            .mount(&s)
+            .await;
+        assert_eq!(a.get_session().await.unwrap().unwrap().access_token, "AT2");
+        // The default, when nothing shortens it.
+        assert_eq!(REFRESH_REQUEST_TIMEOUT, Duration::from_secs(30));
+    }
+
+    /// A transport with a total timeout of its own (`ClientBuilder::timeout`)
+    /// keeps it: the refresh timeout is not layered over it.
+    #[tokio::test]
+    async fn a_transport_with_its_own_timeout_is_left_alone() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(poc_session_json("AT2", "RT2", None))
+                    .set_delay(Duration::from_secs(30)),
+            )
+            .mount(&s)
+            .await;
+        let store = Arc::new(MemoryStore::new());
+        store
+            .set_item(
+                "sb-127-auth-token",
+                &poc_session_json("AT1", "RT1", Some(0)).to_string(),
+            )
+            .await
+            .unwrap();
+        let http = HttpClient::standalone(HeaderMap::new())
+            .unwrap()
+            .with_timeout(Some(Duration::from_millis(200)));
+        let mut options = AuthClientOptions::new().storage(store);
+        // Would mask the transport's 200 ms if it were applied.
+        options.refresh_timeout = Some(Duration::from_secs(60));
+        let a = AuthClient::with_http_client(&s.uri(), "test-anon-key", options, http).unwrap();
+        let started = std::time::Instant::now();
+        let err = tokio::time::timeout(Duration::from_secs(10), a.get_session())
+            .await
+            .expect("the transport's timeout must apply")
+            .unwrap_err();
+        assert!(
+            matches!(&err, AuthError::Http(e) if e.is_timeout()),
+            "{err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A client whose driver task is gone fails its operations at once
+    /// instead of queueing them behind a task that will never run them.
+    #[tokio::test]
+    async fn operations_fail_fast_once_the_driver_task_is_stopped() {
+        let s = catch_all().await;
+        let a = mock_auth(&s);
+        assert!(a.get_session().await.unwrap().is_none());
+        a.inner.tokens.abort();
+        let result = tokio::time::timeout(Duration::from_secs(5), a.get_session())
+            .await
+            .expect("a stopped driver must fail the call, not hang it");
+        assert!(
+            matches!(&result, Err(AuthError::InvalidConfig(m)) if m.contains("stopped")),
+            "{result:?}"
+        );
+        // Detached steps do not panic either.
+        a.start_auto_refresh();
+        a.stop_auto_refresh();
+    }
+
+    /// Without a Tokio runtime nothing can be spawned: a detached step must
+    /// not panic (it used to, leaving the task marked stopped), a waiting
+    /// one must fail instead of hanging, and the task starts with the first
+    /// operation made inside a runtime.
+    #[test]
+    fn without_a_runtime_steps_neither_panic_nor_hang() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let a = AuthClient::new("https://example.supabase.co", "test-key").unwrap();
+        a.start_auto_refresh();
+        assert!(a.is_auto_refresh_running());
+        {
+            let mut fut = std::pin::pin!(a.get_session());
+            match fut.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                Poll::Ready(Err(AuthError::InvalidConfig(m))) => {
+                    assert!(m.contains("Tokio runtime"), "{m}")
+                }
+                other => panic!("expected an immediate error, got {other:?}"),
+            }
+        }
+        // Inside a runtime the task starts and runs what was queued.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            assert!(a.get_session().await.unwrap().is_none());
+            assert!(a.is_auto_refresh_running());
+        });
     }
 
     fn poc_session_json(access: &str, refresh: &str, expires_at: Option<i64>) -> serde_json::Value {

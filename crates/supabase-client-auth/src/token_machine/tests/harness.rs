@@ -17,8 +17,13 @@
 //!    (the final exactly-once check is `assert_all_ops_completed_once`);
 //! 5. an `Emit` that reports a commit follows that commit's `Persist` in the
 //!    same step (or, for a grant refresh, the `persisted(Ok)` input that
-//!    completed it), and a `SignedOut` follows `RemoveCodeVerifier`;
-//!    `SyncTokenSink` and `RemoveCodeVerifier` are session-only.
+//!    completed it), and reports exactly what it wrote: the session (the
+//!    grant record) of the event equals the value of the most recent
+//!    `Persist` before it in the step (sessions and grants have one storage
+//!    key each), a `SignedOut` / `GrantRevoked` follows a `Persist(None)` as
+//!    the most recent one, and a `SignedOut` follows `RemoveCodeVerifier`;
+//!    `SyncTokenSink` and `RemoveCodeVerifier` are session-only. The
+//!    documented exceptions are spelled out in [`Harness::check_outputs`].
 //!
 //! `TokenMachine::check_invariants` covers the rest (lock / queue
 //! consistency, spent history bounds, grant-only state, init waiters, the
@@ -176,9 +181,14 @@ pub(super) struct Harness {
     terminal: BTreeSet<String>,
     /// `RefreshWith` operations not yet completed and their tokens.
     pending_with: BTreeMap<OpId, String>,
-    /// The input of this step was a `persisted(Ok)` (a grant's
-    /// `GrantRefreshed` may then follow without a `Persist` in the step).
-    persisted_ok_input: bool,
+    /// The input of this step was a `persisted(Ok)` of this `Persist` (a
+    /// grant's `GrantRefreshed` may then follow without a `Persist` in the
+    /// step: it reports that one).
+    persisted_ok_input: Option<PersistId>,
+    /// The value of every `Persist` ever emitted, by id.
+    persist_values: BTreeMap<PersistId, Option<String>>,
+    /// The most recent `Persist` emitted, in any step.
+    last_persist: Option<PersistId>,
     /// Storage loads that failed so far (each let one caller run
     /// uninitialized, as `ensure_initialized` does after logging).
     pub load_failures: usize,
@@ -205,7 +215,9 @@ impl Harness {
             events: Vec::new(),
             terminal: BTreeSet::new(),
             pending_with: BTreeMap::new(),
-            persisted_ok_input: false,
+            persisted_ok_input: None,
+            persist_values: BTreeMap::new(),
+            last_persist: None,
             load_failures: 0,
             kind: config.kind,
         }
@@ -282,6 +294,7 @@ impl Harness {
                 Output::Persist { id, value } => {
                     self.storage = value.clone();
                     self.pending_persists.push_back((*id, value.clone()));
+                    self.persist_values.insert(*id, value.clone());
                 }
                 Output::RemoveCodeVerifier => {
                     assert_eq!(self.kind, TokenKind::UserSession, "verifier on a grant");
@@ -314,9 +327,13 @@ impl Harness {
 
     /// Invariants 2, 3 and 5 on this step's last `fresh` outputs.
     fn check_outputs(&mut self, fresh: usize, init_before: &str) {
-        let mut persisted_some = false;
-        let mut persisted_none = false;
+        // The most recent `Persist` of this step, before the output at
+        // hand: `None` while there was none, `Some(value)` after one.
+        let mut last_persist: Option<Option<String>> = None;
         let mut verifier_removed = false;
+        // A grant refresh's `persisted(Ok)` reports the `Persist` it
+        // answered, which must still be the last write of the key.
+        let answered = self.persisted_ok_input.take();
         let allowed_unknown: BTreeSet<&String> = self.pending_with.values().collect();
         let start = self.log.len() - fresh;
         for output in self.log.iter().skip(start) {
@@ -356,49 +373,102 @@ impl Harness {
                         "invariant 2: Refresh({refresh_token}) is neither the stored token {stored:?} nor a pending refresh_session token {allowed_unknown:?}"
                     );
                 }
-                Output::Persist { value: Some(_), .. } => persisted_some = true,
-                Output::Persist { value: None, .. } => persisted_none = true,
+                Output::Persist { id, value } => {
+                    last_persist = Some(value.clone());
+                    self.last_persist = Some(*id);
+                }
                 Output::RemoveCodeVerifier => verifier_removed = true,
                 Output::Emit(change) => match change {
                     Change::Session(c) => match c.event {
                         AuthChangeEvent::SignedOut => {
-                            assert!(
-                                persisted_none,
-                                "invariant 5: SignedOut without Persist(None)"
+                            assert_eq!(
+                                last_persist,
+                                Some(None),
+                                "invariant 5: SignedOut, but the last Persist of the step is not Persist(None)"
                             );
                             assert!(
                                 verifier_removed,
                                 "invariant 5: SignedOut without RemoveCodeVerifier"
                             );
                         }
+                        // Exception: a `ReplaceUser` for an access token no
+                        // longer held commits nothing (store.rs
+                        // `cmd_replace_user`) and reports "no session";
+                        // there is nothing it could follow.
                         AuthChangeEvent::UserUpdated if c.session.is_none() => {}
                         AuthChangeEvent::InitialSession => {
                             panic!("the machine never emits InitialSession")
                         }
-                        _ => assert!(
-                            persisted_some,
-                            "invariant 5: {} emitted without a Persist in the same step",
-                            c.event
-                        ),
+                        _ => {
+                            let Some(written) = &last_persist else {
+                                panic!(
+                                    "invariant 5: {} emitted without a Persist in the same step",
+                                    c.event
+                                );
+                            };
+                            let reported = c
+                                .session
+                                .as_ref()
+                                .map(|s| serde_json::to_value(s).expect("a session serializes"));
+                            assert_eq!(
+                                reported,
+                                stored_value(written.as_deref()),
+                                "invariant 5: {} reports another session than the last Persist of the step wrote",
+                                c.event
+                            );
+                        }
                     },
-                    // Mirrors state another client wrote: nothing is
-                    // persisted for it here, by design.
+                    // Exception: mirrors state another client wrote (another
+                    // tab's broadcast, or storage read back on reload /
+                    // visibility, sync.rs `adopt`): storage already holds
+                    // it, so nothing is persisted for it here, by design
+                    // (auth plan, cross-tab: "adopt another tab's state, no
+                    // persist").
                     Change::Adopted(_) => {}
-                    Change::GrantRefreshed(_) => assert!(
-                        persisted_some || self.persisted_ok_input,
-                        "invariant 5: GrantRefreshed without a Persist (or a persisted(Ok) input)"
-                    ),
+                    Change::GrantRefreshed(set) => {
+                        // Exception: a grant refresh persists its result
+                        // before committing it (refresh.rs
+                        // `Stage::Persisting`) and reports it on the
+                        // `persisted(Ok)` input, a later step: it then
+                        // follows that `Persist`, the last write of the key.
+                        let written = match (&last_persist, answered) {
+                            (Some(written), _) => written,
+                            (None, Some(id)) => {
+                                let last = self.last_persist.expect("answered a Persist");
+                                assert_eq!(
+                                    &self.persist_values[&last],
+                                    &self.persist_values[&id],
+                                    "invariant 5: GrantRefreshed on persisted(Ok) of {:?}, but {:?} overwrote it since",
+                                    id,
+                                    last
+                                );
+                                &self.persist_values[&id]
+                            }
+                            (None, None) => panic!(
+                                "invariant 5: GrantRefreshed without a Persist (or a persisted(Ok) input)"
+                            ),
+                        };
+                        let reported: serde_json::Value = serde_json::from_str(
+                            &set.stored_json().expect("a grant record serializes"),
+                        )
+                        .expect("stored_json is JSON");
+                        assert_eq!(
+                            Some(reported),
+                            stored_value(written.as_deref()),
+                            "invariant 5: GrantRefreshed reports another grant than the Persist it follows wrote"
+                        );
+                    }
                     Change::GrantRevoked(_) => {
-                        assert!(
-                            persisted_none,
-                            "invariant 5: GrantRevoked without Persist(None)"
+                        assert_eq!(
+                            last_persist,
+                            Some(None),
+                            "invariant 5: GrantRevoked, but the last Persist of the step is not Persist(None)"
                         )
                     }
                 },
                 _ => {}
             }
         }
-        self.persisted_ok_input = false;
     }
 
     /// Bookkeeping for a `RefreshWith` fed outside [`Self::command`]: the
@@ -421,8 +491,8 @@ impl Harness {
     }
 
     /// Bookkeeping for a `persisted` fed outside [`Self::persisted`].
-    pub fn note_persisted(&mut self, ok: bool) {
-        self.persisted_ok_input = ok;
+    pub fn note_persisted(&mut self, id: PersistId, ok: bool) {
+        self.persisted_ok_input = ok.then_some(id);
     }
 
     /// Bookkeeping for a `storage_loaded` fed outside [`Self::loaded`]: a
@@ -668,13 +738,13 @@ impl Harness {
             .pending_persists
             .remove(position)
             .unwrap_or_else(|| panic!("no Persist outstanding (log = {:#?})", self.log));
-        self.persisted_ok_input = result.is_ok();
+        self.persisted_ok_input = result.is_ok().then_some(id);
         self.step(|m, now| m.persisted(now, id, result));
     }
 
     /// A persist result for `id`, whatever is outstanding.
     pub fn persisted_raw(&mut self, id: PersistId, result: Result<(), AuthError>) {
-        self.persisted_ok_input = result.is_ok();
+        self.persisted_ok_input = result.is_ok().then_some(id);
         self.step(|m, now| m.persisted(now, id, result));
     }
 
@@ -1033,6 +1103,12 @@ impl Harness {
             );
         }
     }
+}
+
+/// A stored value as JSON (`None` for a removal), to compare with what an
+/// event reports.
+fn stored_value(raw: Option<&str>) -> Option<serde_json::Value> {
+    raw.map(|raw| serde_json::from_str(raw).expect("a Persist writes JSON"))
 }
 
 /// A `Change` as text: the event and the access token it carries.

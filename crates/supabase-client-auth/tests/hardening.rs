@@ -7,6 +7,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine;
 use serde_json::{json, Value};
@@ -4083,4 +4084,112 @@ async fn oauth_discovery_jwks_and_userinfo_errors() {
         api_err(a.oauth_get_userinfo("jwt").await.unwrap_err()),
         want
     );
+}
+
+// ─── Panicking stores (the driver must survive user code) ────
+
+/// A session store whose reads and/or writes panic (a bug in user code).
+#[derive(Default)]
+struct PanickingStore {
+    panic_get: AtomicBool,
+    panic_set: AtomicBool,
+    inner: MemoryStore,
+}
+
+impl SessionStore for PanickingStore {
+    fn get_item<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<String>> {
+        Box::pin(async move {
+            if self.panic_get.load(Ordering::SeqCst) {
+                panic!("get_item panicked (test)");
+            }
+            self.inner.get_item(key).await
+        })
+    }
+
+    fn set_item<'a>(&'a self, key: &'a str, value: &'a str) -> StoreFuture<'a, ()> {
+        Box::pin(async move {
+            if self.panic_set.load(Ordering::SeqCst) {
+                panic!("set_item panicked (test)");
+            }
+            self.inner.set_item(key, value).await
+        })
+    }
+
+    fn remove_item<'a>(&'a self, key: &'a str) -> StoreFuture<'a, ()> {
+        self.inner.remove_item(key)
+    }
+}
+
+fn panicking_client(s: &MockServer, store: Arc<PanickingStore>) -> AuthClient {
+    AuthClient::with_options(
+        &s.uri(),
+        ANON,
+        AuthClientOptions::new().storage(store).storage_key("app"),
+    )
+    .unwrap()
+}
+
+/// A `set_item` that panics is a failed write, like one that returns an
+/// error: logged, the session kept in memory, the sign-in completes. It
+/// used to kill the driver task, after which every call waited forever.
+#[tokio::test]
+async fn a_panicking_store_write_does_not_hang_sign_in() {
+    let s = MockServer::start().await;
+    respond(&s, "POST", "/auth/v1/token", 200, session_json("at1")).await;
+    let store = Arc::new(PanickingStore::default());
+    store.panic_set.store(true, Ordering::SeqCst);
+    let a = panicking_client(&s, store.clone());
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        a.sign_in_with_password_email("a@b.c", "pw"),
+    )
+    .await
+    .expect("sign-in must not hang on a panicking store");
+    assert!(result.is_ok(), "{result:?}");
+    assert!(store.inner.get_item("app").await.unwrap().is_none());
+    assert_eq!(a.get_session().await.unwrap().unwrap().access_token, "at1");
+
+    // The driver is alive: once the store behaves, writes go through.
+    store.panic_set.store(false, Ordering::SeqCst);
+    a.sign_in_with_password_email("a@b.c", "pw").await.unwrap();
+    assert!(store.inner.get_item("app").await.unwrap().is_some());
+}
+
+/// A `get_item` that panics is a failed read, like one that returns an
+/// error: `initialize()` reports a storage error, `get_session()` logs it
+/// and reports no session, and the next call retries the load, instead of
+/// hanging.
+#[tokio::test]
+async fn a_panicking_store_read_does_not_hang_get_session() {
+    let s = MockServer::start().await;
+    let store = Arc::new(PanickingStore::default());
+    let mut stored = session_json("at1");
+    stored["expires_at"] = json!(now() + 3600);
+    store
+        .inner
+        .set_item("app", &stored.to_string())
+        .await
+        .unwrap();
+    store.panic_get.store(true, Ordering::SeqCst);
+    let a = panicking_client(&s, store.clone());
+
+    for _ in 0..2 {
+        let result = tokio::time::timeout(Duration::from_secs(5), a.initialize())
+            .await
+            .expect("initialize must not hang on a panicking store");
+        assert!(
+            matches!(&result, Err(AuthError::Storage(m)) if m.contains("panicked")),
+            "{result:?}"
+        );
+        let result = tokio::time::timeout(Duration::from_secs(5), a.get_session())
+            .await
+            .expect("get_session must not hang on a panicking store");
+        assert!(result.unwrap().is_none());
+    }
+    // Once the store behaves, the next call loads the session.
+    store.panic_get.store(false, Ordering::SeqCst);
+    assert_eq!(a.initialize().await.unwrap().unwrap().access_token, "at1");
+    assert_eq!(a.get_session().await.unwrap().unwrap().access_token, "at1");
+    assert!(requests(&s).await.is_empty());
 }

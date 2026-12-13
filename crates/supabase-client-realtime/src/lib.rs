@@ -6,10 +6,19 @@
 //!
 //! # Usage
 //!
-//! ```ignore
-//! use supabase_client_sdk::prelude::*;
+//! ```no_run
+//! use supabase_client_core::{SupabaseClient, SupabaseConfig};
+//! use supabase_client_realtime::{
+//!     PostgresChangesEvent, PostgresChangesFilter, SupabaseClientRealtimeExt,
+//! };
 //!
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! let config = SupabaseConfig::new("https://your-project.supabase.co", "your-anon-key");
+//! let client = SupabaseClient::new(config)?;
 //! let realtime = client.realtime()?;
+//! // Optional since 0.6.0: `RealtimeConfig::auto_connect` is on by default,
+//! // so `subscribe` connects on demand. Connect explicitly to fail fast, or
+//! // when auto-connect is turned off with `with_auto_connect(false)`.
 //! realtime.connect().await?;
 //!
 //! let channel = realtime.channel("db-changes")
@@ -20,6 +29,7 @@
 //!     )
 //!     .subscribe(|status, _err| println!("Status: {}", status))
 //!     .await?;
+//! # Ok(()) }
 //! ```
 
 // `RealtimeError::WebSocket` wraps tungstenite's (large) error by value;

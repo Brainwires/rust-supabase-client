@@ -251,13 +251,43 @@ impl SessionStore for LocalStorageStore {
 /// renamed over the target) and has mode `0600` on Unix, even if an older
 /// file had wider permissions, since it holds the refresh token. Suitable for CLIs and desktop apps; not
 /// available on wasm32.
+///
+/// # Several processes on one file
+///
+/// A session file is [shared](SessionStore::is_shared): several CLI
+/// invocations, or a daemon and a CLI, may hold it at once, and each write
+/// is a read-modify-write of the whole file. Every operation therefore
+/// takes an OS advisory lock (`flock` on Unix, `LockFileEx` on Windows;
+/// exclusive for a write, shared for a read) on a lock file next to the
+/// session file, `.<name>.lock`, created with mode `0600` and never
+/// removed, so two processes cannot interleave their cycles and one restore
+/// a refresh token the other has just spent. The session file itself is
+/// not locked: it is replaced by rename on every write. A write fails with
+/// [`AuthError::Storage`] if the lock file cannot be created or is a
+/// symbolic link; a read then goes ahead without the lock (a rename is
+/// atomic, so it still sees a whole file).
+///
+/// The file I/O (and the wait for the lock) runs on Tokio's blocking pool
+/// when the store is used inside a Tokio runtime, and on the caller's
+/// thread otherwise.
 #[cfg(all(feature = "file-store", not(target_arch = "wasm32")))]
 #[cfg_attr(docsrs, doc(cfg(feature = "file-store")))]
 #[derive(Debug)]
 pub struct FileStore {
     path: std::path::PathBuf,
-    /// Serializes read-modify-write cycles within this process.
-    lock: Mutex<()>,
+    /// Serializes read-modify-write cycles within this process, in front of
+    /// the OS lock: cheaper than contending on the file, and it keeps one
+    /// process's blocking threads from piling up on the lock file.
+    lock: Arc<Mutex<()>>,
+}
+
+/// One read or write of a [`FileStore`], owned so it can run on another
+/// thread. A read answers the value; a write answers `None`.
+#[cfg(all(feature = "file-store", not(target_arch = "wasm32")))]
+enum FileOp {
+    Get(String),
+    Set(String, String),
+    Remove(String),
 }
 
 #[cfg(all(feature = "file-store", not(target_arch = "wasm32")))]
@@ -267,7 +297,7 @@ impl FileStore {
     pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
         Self {
             path: path.into(),
-            lock: Mutex::new(()),
+            lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -276,49 +306,115 @@ impl FileStore {
         &self.path
     }
 
-    fn load(&self) -> Result<HashMap<String, String>, AuthError> {
-        match std::fs::read(&self.path) {
+    /// Run `op` under the in-process mutex and the OS lock, on the blocking
+    /// pool when there is a runtime.
+    async fn run(&self, op: FileOp) -> Result<Option<String>, AuthError> {
+        let path = self.path.clone();
+        let lock = self.lock.clone();
+        let body = move || {
+            let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            file_store::apply(&path, op)
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => handle.spawn_blocking(body).await.unwrap_or_else(|e| {
+                Err(AuthError::Storage(format!(
+                    "session file operation did not complete: {e}"
+                )))
+            }),
+            Err(_) => body(),
+        }
+    }
+}
+
+/// The file side of [`FileStore`]: plain blocking functions on a path.
+#[cfg(all(feature = "file-store", not(target_arch = "wasm32")))]
+mod file_store {
+    use std::collections::HashMap;
+    use std::fs::{File, OpenOptions};
+    use std::path::{Path, PathBuf};
+
+    use super::FileOp;
+    use crate::error::AuthError;
+
+    /// `cannot <what> <path>: <e>`.
+    fn storage_err(path: &Path, what: &str, e: std::io::Error) -> AuthError {
+        AuthError::Storage(format!("cannot {} {}: {}", what, path.display(), e))
+    }
+
+    /// The file name of `path`, or the error of a path without one.
+    fn file_name(path: &Path) -> Result<&std::ffi::OsStr, AuthError> {
+        path.file_name().ok_or_else(|| {
+            AuthError::Storage(format!(
+                "session file path {} has no file name",
+                path.display()
+            ))
+        })
+    }
+
+    /// The directory `path` is in (`.` for a bare file name).
+    fn dir_of(path: &Path) -> &Path {
+        match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => parent,
+            None => Path::new("."),
+        }
+    }
+
+    /// `op` on the session file at `path`, under the OS lock.
+    pub(super) fn apply(path: &Path, op: FileOp) -> Result<Option<String>, AuthError> {
+        match op {
+            FileOp::Get(key) => {
+                let _lock = FileLock::shared(path);
+                Ok(load(path)?.remove(&key))
+            }
+            FileOp::Set(key, value) => {
+                let _lock = FileLock::exclusive(path)?;
+                let mut items = load(path)?;
+                items.insert(key, value);
+                save(path, &items)?;
+                Ok(None)
+            }
+            FileOp::Remove(key) => {
+                let _lock = FileLock::exclusive(path)?;
+                let mut items = load(path)?;
+                items.remove(&key);
+                save(path, &items)?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn load(path: &Path) -> Result<HashMap<String, String>, AuthError> {
+        match std::fs::read(path) {
             Ok(bytes) if bytes.is_empty() => Ok(HashMap::new()),
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
                 AuthError::Storage(format!(
                     "session file {} is not valid JSON: {}",
-                    self.path.display(),
+                    path.display(),
                     e
                 ))
             }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
-            Err(e) => Err(AuthError::Storage(format!(
-                "cannot read session file {}: {}",
-                self.path.display(),
-                e
-            ))),
+            Err(e) => Err(storage_err(path, "read session file", e)),
         }
     }
 
-    fn save(&self, items: &HashMap<String, String>) -> Result<(), AuthError> {
+    /// Create the directory of `path` (a write is about to happen there).
+    fn create_dir(path: &Path) -> Result<(), AuthError> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| storage_err(path, "create directory for", e))?;
+        }
+        Ok(())
+    }
+
+    fn save(path: &Path, items: &HashMap<String, String>) -> Result<(), AuthError> {
         use std::io::Write;
 
-        let storage_err = |what: &str, e: std::io::Error| {
-            AuthError::Storage(format!("cannot {} {}: {}", what, self.path.display(), e))
-        };
-        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|e| storage_err("create directory for", e))?;
-        }
         let json = serde_json::to_vec_pretty(items)?;
-        let dir = match self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            Some(parent) => parent,
-            None => std::path::Path::new("."),
-        };
         // `.<name>.<random>.tmp`: always longer than `<name>`, so it can never
         // be the target itself.
-        let name = self.path.file_name().ok_or_else(|| {
-            AuthError::Storage(format!(
-                "session file path {} has no file name",
-                self.path.display()
-            ))
-        })?;
         let mut prefix = std::ffi::OsString::from(".");
-        prefix.push(name);
+        prefix.push(file_name(path)?);
         prefix.push(".");
         // A fresh, randomly named file created with O_CREAT | O_EXCL (so an
         // existing file or symlink at that name is never opened or followed)
@@ -326,64 +422,105 @@ impl FileStore {
         let mut tmp = tempfile::Builder::new()
             .prefix(&prefix)
             .suffix(".tmp")
-            .tempfile_in(dir)
-            .map_err(|e| storage_err("create temporary file for", e))?;
+            .tempfile_in(dir_of(path))
+            .map_err(|e| storage_err(path, "create temporary file for", e))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             tmp.as_file()
                 .set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| storage_err("set permissions on temporary file for", e))?;
+                .map_err(|e| storage_err(path, "set permissions on temporary file for", e))?;
         }
         tmp.write_all(&json)
             .and_then(|()| tmp.as_file().sync_all())
-            .map_err(|e| storage_err("write session file", e))?;
-        tmp.persist(&self.path)
+            .map_err(|e| storage_err(path, "write session file", e))?;
+        tmp.persist(path)
             .map(drop)
-            .map_err(|e| storage_err("replace session file", e.error))
+            .map_err(|e| storage_err(path, "replace session file", e.error))
     }
 
-    fn with_items<T>(
-        &self,
-        f: impl FnOnce(&mut HashMap<String, String>) -> T,
-        write: bool,
-    ) -> Result<T, AuthError> {
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        let mut items = self.load()?;
-        let out = f(&mut items);
-        if write {
-            self.save(&items)?;
+    /// An OS advisory lock on `.<name>.lock` next to the session file
+    /// (`File::lock` / `lock_shared`: `flock`, `LockFileEx`), released when
+    /// dropped (the descriptor is closed). The lock file is never removed:
+    /// a process that unlinked it would leave the next one locking a
+    /// different inode than the processes still holding the old one.
+    struct FileLock(#[allow(dead_code)] File);
+
+    impl FileLock {
+        /// `<dir>/.<name>.lock`.
+        fn path_for(path: &Path) -> Result<PathBuf, AuthError> {
+            let mut name = std::ffi::OsString::from(".");
+            name.push(file_name(path)?);
+            name.push(".lock");
+            Ok(dir_of(path).join(name))
         }
-        Ok(out)
+
+        /// Open the lock file, creating it (mode 0600) if `create`. Opened
+        /// for reading and writing, as `File::lock` wants on every
+        /// platform. A symbolic link at that name is refused: the lock file
+        /// has a predictable name, and following one would lock, and open
+        /// for writing, whatever it points at.
+        fn open(lock_path: &Path, create: bool) -> std::io::Result<File> {
+            let mut options = OpenOptions::new();
+            options.read(true).write(true).create(create);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let file = options.open(lock_path)?;
+            if std::fs::symlink_metadata(lock_path)?
+                .file_type()
+                .is_symlink()
+            {
+                return Err(std::io::Error::other("it is a symbolic link"));
+            }
+            Ok(file)
+        }
+
+        /// The exclusive lock of a write; the directory is created first.
+        /// Failing to lock fails the write: without the lock a concurrent
+        /// process could lose this update, or this write could restore a
+        /// refresh token it has spent.
+        fn exclusive(path: &Path) -> Result<Self, AuthError> {
+            create_dir(path)?;
+            let lock_path = Self::path_for(path)?;
+            let file = Self::open(&lock_path, true)
+                .map_err(|e| storage_err(&lock_path, "create lock file", e))?;
+            file.lock()
+                .map_err(|e| storage_err(&lock_path, "lock", e))?;
+            Ok(Self(file))
+        }
+
+        /// The shared lock of a read, if the lock file exists and can be
+        /// locked; `None` otherwise, and the read goes ahead without it (it
+        /// never creates anything, and a rename is atomic, so it sees a
+        /// whole file either way).
+        fn shared(path: &Path) -> Option<Self> {
+            let lock_path = Self::path_for(path).ok()?;
+            let file = Self::open(&lock_path, false).ok()?;
+            file.lock_shared().ok()?;
+            Some(Self(file))
+        }
     }
 }
 
 #[cfg(all(feature = "file-store", not(target_arch = "wasm32")))]
 impl SessionStore for FileStore {
     fn get_item<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<String>> {
-        Box::pin(async move { self.with_items(|items| items.get(key).cloned(), false) })
+        Box::pin(async move { self.run(FileOp::Get(key.to_string())).await })
     }
 
     fn set_item<'a>(&'a self, key: &'a str, value: &'a str) -> StoreFuture<'a, ()> {
         Box::pin(async move {
-            self.with_items(
-                |items| {
-                    items.insert(key.to_string(), value.to_string());
-                },
-                true,
-            )
+            self.run(FileOp::Set(key.to_string(), value.to_string()))
+                .await
+                .map(drop)
         })
     }
 
     fn remove_item<'a>(&'a self, key: &'a str) -> StoreFuture<'a, ()> {
-        Box::pin(async move {
-            self.with_items(
-                |items| {
-                    items.remove(key);
-                },
-                true,
-            )
-        })
+        Box::pin(async move { self.run(FileOp::Remove(key.to_string())).await.map(drop) })
     }
 
     /// A session file is shared by every process that opens it (several
@@ -480,7 +617,141 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         names.sort();
-        assert_eq!(names, ["session.json", "session.tmp", "victim.txt"]);
+        assert_eq!(
+            names,
+            [
+                ".session.json.lock",
+                "session.json",
+                "session.tmp",
+                "victim.txt"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The lock file has a predictable name too: a symlink planted there is
+    /// not followed (a write refuses to run unlocked; a read goes ahead
+    /// without the lock).
+    #[cfg(all(feature = "file-store", unix))]
+    #[tokio::test]
+    async fn file_store_does_not_follow_a_symlink_at_the_lock_path() {
+        let dir = scratch_dir("lock-link");
+        let path = dir.join("session.json");
+        std::fs::write(&path, br#"{"k":"old"}"#).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"precious").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join(".session.json.lock")).unwrap();
+
+        let store = FileStore::new(&path);
+        let err = store.set_item("k", "new").await.unwrap_err();
+        assert!(
+            matches!(&err, AuthError::Storage(m) if m.contains("lock file") && m.contains("symbolic link")),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        assert_eq!(store.get_item("k").await.unwrap().as_deref(), Some("old"));
+        assert_eq!(
+            names_in(&dir),
+            [".session.json.lock", "session.json", "victim.txt"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Separate `FileStore`s on one file (separate processes, as far as the
+    /// OS lock is concerned: `flock` is per open file description) writing
+    /// distinct keys at once: every write is kept. Without the OS lock the
+    /// load-modify-save cycles interleave and most writes are lost.
+    #[cfg(all(feature = "file-store", not(target_arch = "wasm32")))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn file_store_concurrent_writers_lose_no_update() {
+        const WRITERS: usize = 6;
+        const WRITES: usize = 20;
+        let dir = std::env::temp_dir().join(format!(
+            "supabase-auth-file-store-race-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let path = dir.join("session.json");
+        let mut tasks = Vec::new();
+        for w in 0..WRITERS {
+            let path = path.clone();
+            tasks.push(tokio::spawn(async move {
+                let store = FileStore::new(&path);
+                for i in 0..WRITES {
+                    store.set_item(&format!("w{w}-{i}"), "v").await.unwrap();
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let store = FileStore::new(&path);
+        let mut missing = Vec::new();
+        for w in 0..WRITERS {
+            for i in 0..WRITES {
+                let key = format!("w{w}-{i}");
+                if store.get_item(&key).await.unwrap().is_none() {
+                    missing.push(key);
+                }
+            }
+        }
+        assert!(missing.is_empty(), "lost writes: {missing:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let lock = std::fs::metadata(dir.join(".session.json.lock")).unwrap();
+            assert_eq!(lock.permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same, from plain threads with no Tokio runtime: the store's
+    /// futures then do their I/O on the first poll.
+    #[cfg(all(feature = "file-store", not(target_arch = "wasm32")))]
+    #[test]
+    fn file_store_concurrent_writers_without_a_runtime_lose_no_update() {
+        use std::task::{Context, Poll, Waker};
+
+        const WRITERS: usize = 6;
+        const WRITES: usize = 20;
+        fn complete<T>(fut: impl Future<Output = T>) -> T {
+            let mut fut = std::pin::pin!(fut);
+            match fut.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                Poll::Ready(value) => value,
+                Poll::Pending => panic!("a FileStore future is synchronous without a runtime"),
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "supabase-auth-file-store-threads-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let path = dir.join("session.json");
+        let threads: Vec<_> = (0..WRITERS)
+            .map(|w| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let store = FileStore::new(&path);
+                    for i in 0..WRITES {
+                        complete(store.set_item(&format!("w{w}-{i}"), "v")).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let store = FileStore::new(&path);
+        for w in 0..WRITERS {
+            for i in 0..WRITES {
+                let key = format!("w{w}-{i}");
+                assert_eq!(
+                    complete(store.get_item(&key)).unwrap().as_deref(),
+                    Some("v"),
+                    "{key} was lost"
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -564,9 +835,10 @@ mod tests {
         }
 
         let store = FileStore::new(&path);
+        // The lock file cannot be created there (nor could the temporary file).
         let err = store.set_item("k", "new").await.unwrap_err();
         assert!(
-            matches!(&err, AuthError::Storage(m) if m.contains("temporary file")),
+            matches!(&err, AuthError::Storage(m) if m.contains("lock file")),
             "{err:?}"
         );
         assert!(matches!(
@@ -600,11 +872,11 @@ mod tests {
             store.get_item("k").await,
             Err(AuthError::Storage(m)) if m.contains("cannot read")
         ));
-        // ...and a write, which reads the current contents first, fails
-        // the same way before trying to create the directory.
+        // ...and a write, which creates the directory for its lock file
+        // first, fails there and touches nothing.
         let err = store.set_item("k", "v").await.unwrap_err();
         assert!(
-            matches!(&err, AuthError::Storage(m) if m.contains("cannot read")),
+            matches!(&err, AuthError::Storage(m) if m.contains("create directory")),
             "{err:?}"
         );
         assert_eq!(names_in(&dir), ["not-a-dir"]);
@@ -621,7 +893,10 @@ mod tests {
         assert_eq!(store.get_item("k").await.unwrap(), None);
         assert!(!dir.join("a").exists());
         store.set_item("k", "v").await.unwrap();
-        assert_eq!(names_in(path.parent().unwrap()), ["session.json"]);
+        assert_eq!(
+            names_in(path.parent().unwrap()),
+            [".session.json.lock", "session.json"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -651,6 +926,8 @@ mod tests {
         let locked = dir.join("locked.json");
         std::fs::write(&locked, br#"{"k":"v"}"#).unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // The refused writes create their lock files and nothing else.
+        let mut expected = vec![".session.json.lock", "locked.json", "session.json"];
         if std::fs::read(&locked).is_err() {
             let store = FileStore::new(&locked);
             assert!(matches!(
@@ -659,10 +936,11 @@ mod tests {
             ));
             // A write needs the current contents first: refused, file untouched.
             assert!(store.set_item("k", "w").await.is_err());
+            expected.insert(0, ".locked.json.lock");
         }
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(std::fs::read(&locked).unwrap(), br#"{"k":"v"}"#);
-        assert_eq!(names_in(&dir), ["locked.json", "session.json"]);
+        assert_eq!(names_in(&dir), expected);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

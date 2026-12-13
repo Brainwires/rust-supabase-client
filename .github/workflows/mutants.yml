@@ -1,8 +1,8 @@
 name: Mutation testing
 
 # Nightly cargo-mutants run over the crates whose logic is most covered by
-# offline tests: PostgREST query building, the auth client, and the realtime
-# wire protocol. Informational only: missed mutants (and timeouts) never fail
+# offline tests: PostgREST query building, the auth client, the realtime
+# wire protocol, and the storage, functions and GraphQL HTTP clients. Informational only: missed mutants (and timeouts) never fail
 # the workflow; read the `mutants-*` artifacts (mutants.out/missed.txt,
 # caught.txt, timeout.txt, unviable.txt, outcomes.json) instead.
 
@@ -69,6 +69,22 @@ jobs:
               -p supabase-client-auth --all-features
               --file 'crates/supabase-client-auth/src/token_machine/**'
               -- --lib token_machine
+          - name: storage
+            # Unit tests plus the offline wiremock suite (integration.rs
+            # needs a live Supabase stack).
+            args: >-
+              -p supabase-client-storage --all-features
+              -- --lib --test wiremock_tests
+          - name: functions
+            # Unit tests only (the crate has no integration test targets).
+            args: >-
+              -p supabase-client-functions --all-features
+              -- --lib
+          - name: graphql
+            # Unit tests plus the offline wiremock suite.
+            args: >-
+              -p supabase-client-graphql --all-features
+              -- --lib --test wiremock_tests
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)

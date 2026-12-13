@@ -41,6 +41,8 @@ native-tls = [
 query = ["dep:supabase-client-query"]
 derive = ["dep:supabase-client-derive"]
 auth = ["dep:supabase-client-auth", "supabase-client-auth?/jwt-verify"]
+## `FileStore`, a JSON-file session store for the auth client (native only).
+file-store = ["auth", "supabase-client-auth?/file-store"]
 realtime = ["dep:supabase-client-realtime"]
 storage = ["dep:supabase-client-storage"]
 functions = ["dep:supabase-client-functions"]

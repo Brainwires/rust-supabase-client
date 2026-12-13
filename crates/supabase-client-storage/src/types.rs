@@ -512,7 +512,9 @@ pub struct UploadResponse {
 }
 
 /// Response from create_signed_url.
-#[derive(Debug, Clone, Deserialize)]
+///
+/// `Debug` output redacts `signed_url`, which carries the token.
+#[derive(Clone, Deserialize)]
 #[non_exhaustive]
 pub struct SignedUrlResponse {
     /// Signed URL for the object, as returned by the server.
@@ -520,8 +522,18 @@ pub struct SignedUrlResponse {
     pub signed_url: String,
 }
 
+impl std::fmt::Debug for SignedUrlResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignedUrlResponse")
+            .field("signed_url", &"[redacted]")
+            .finish()
+    }
+}
+
 /// Entry in a batch signed URL response.
-#[derive(Debug, Clone, Deserialize)]
+///
+/// `Debug` output redacts `signed_url`, which carries the token.
+#[derive(Clone, Deserialize)]
 #[non_exhaustive]
 pub struct SignedUrlBatchEntry {
     /// Error message if signing this path failed.
@@ -535,13 +547,28 @@ pub struct SignedUrlBatchEntry {
     pub signed_url: Option<String>,
 }
 
+impl std::fmt::Debug for SignedUrlBatchEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignedUrlBatchEntry")
+            .field("error", &self.error)
+            .field("path", &self.path)
+            .field(
+                "signed_url",
+                &self.signed_url.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
+}
+
 /// Response from create_signed_upload_url.
 ///
 /// The storage server returns only `url` (a server-relative URL carrying a
 /// `token` query parameter). When the response has no `token` field, the
 /// token is taken from `url`, as storage-js does; it is empty if neither
 /// has one.
-#[derive(Debug, Clone, Deserialize)]
+///
+/// `Debug` output redacts `token` and `url` (which carries the token).
+#[derive(Clone, Deserialize)]
 #[serde(from = "RawSignedUploadUrlResponse")]
 #[non_exhaustive]
 pub struct SignedUploadUrlResponse {
@@ -551,6 +578,23 @@ pub struct SignedUploadUrlResponse {
     pub token: String,
     /// Object path the signed upload targets, when returned by the server.
     pub path: Option<String>,
+}
+
+impl std::fmt::Debug for SignedUploadUrlResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignedUploadUrlResponse")
+            .field("url", &self.url.as_ref().map(|_| "[redacted]"))
+            .field(
+                "token",
+                &if self.token.is_empty() {
+                    ""
+                } else {
+                    "[redacted]"
+                },
+            )
+            .field("path", &self.path)
+            .finish()
+    }
 }
 
 #[derive(Deserialize)]
@@ -1760,5 +1804,47 @@ mod tests {
         let s: LifecycleRuleStatus = serde_json::from_str(r#""enabled""#).unwrap();
         assert_eq!(s, LifecycleRuleStatus::Other("enabled".into()));
         assert!(serde_json::from_str::<LifecycleRuleStatus>("1").is_err());
+    }
+
+    /// The upload token (and the URL that embeds it) must not appear in
+    /// `Debug` output.
+    #[test]
+    fn signed_upload_url_response_debug_redacts_token() {
+        let resp: SignedUploadUrlResponse = serde_json::from_str(
+            r#"{"url":"/object/upload/sign/b/f.png?token=SECRET-UPLOAD-JWT","path":"f.png"}"#,
+        )
+        .unwrap();
+        assert_eq!(resp.token, "SECRET-UPLOAD-JWT");
+        let dbg = format!("{resp:?}");
+        assert!(!dbg.contains("SECRET-UPLOAD-JWT"), "{dbg}");
+        assert!(!dbg.contains("upload/sign"), "{dbg}");
+        assert!(dbg.contains("[redacted]"), "{dbg}");
+        assert!(dbg.contains("f.png"), "{dbg}");
+
+        let resp: SignedUploadUrlResponse =
+            serde_json::from_str(r#"{"token":"EXPLICIT-TOKEN"}"#).unwrap();
+        let dbg = format!("{resp:#?}");
+        assert!(!dbg.contains("EXPLICIT-TOKEN"), "{dbg}");
+        assert!(dbg.contains("[redacted]"), "{dbg}");
+    }
+
+    /// The token-bearing signed URLs must not appear in `Debug` output.
+    #[test]
+    fn signed_url_responses_debug_redact_url() {
+        let resp: SignedUrlResponse =
+            serde_json::from_str(r#"{"signedURL":"/object/sign/b/f.png?token=SECRET-JWT"}"#)
+                .unwrap();
+        let dbg = format!("{resp:?}");
+        assert!(!dbg.contains("SECRET-JWT"), "{dbg}");
+        assert!(dbg.contains("[redacted]"), "{dbg}");
+
+        let entry: SignedUrlBatchEntry = serde_json::from_str(
+            r#"{"path":"f.png","signedURL":"/object/sign/b/f.png?token=SECRET-JWT"}"#,
+        )
+        .unwrap();
+        let dbg = format!("{entry:#?}");
+        assert!(!dbg.contains("SECRET-JWT"), "{dbg}");
+        assert!(dbg.contains("[redacted]"), "{dbg}");
+        assert!(dbg.contains("f.png"), "{dbg}");
     }
 }

@@ -5,17 +5,21 @@
 //!
 //! # Usage
 //!
-//! ```ignore
-//! use supabase_client_sdk::prelude::*;
+//! ```no_run
 //! use serde_json::json;
+//! use supabase_client_core::{SupabaseClient, SupabaseConfig};
+//! use supabase_client_functions::{InvokeOptions, SupabaseClientFunctionsExt};
 //!
-//! let client = SupabaseClient::new(config).await?;
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! let config = SupabaseConfig::new("https://your-project.supabase.co", "your-anon-key");
+//! let client = SupabaseClient::new(config)?;
 //! let functions = client.functions()?;
 //!
 //! let response = functions.invoke("hello", InvokeOptions::new()
 //!     .body(json!({"name": "World"}))
 //! ).await?;
 //! let data: serde_json::Value = response.json()?;
+//! # Ok(()) }
 //! ```
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
@@ -41,13 +45,16 @@ use supabase_client_core::SupabaseClient;
 /// Extension trait to create a [`FunctionsClient`] from a [`SupabaseClient`].
 ///
 /// # Example
-/// ```ignore
-/// use supabase_client_sdk::prelude::*;
-/// use supabase_client_functions::SupabaseClientFunctionsExt;
+/// ```no_run
+/// use supabase_client_core::{SupabaseClient, SupabaseConfig};
+/// use supabase_client_functions::{InvokeOptions, SupabaseClientFunctionsExt};
 ///
-/// let client = SupabaseClient::new(config).await?;
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// let config = SupabaseConfig::new("https://your-project.supabase.co", "your-anon-key");
+/// let client = SupabaseClient::new(config)?;
 /// let functions = client.functions()?;
 /// let response = functions.invoke("hello", InvokeOptions::new()).await?;
+/// # Ok(()) }
 /// ```
 pub trait SupabaseClientFunctionsExt {
     /// Create a [`FunctionsClient`] from the client's configuration.

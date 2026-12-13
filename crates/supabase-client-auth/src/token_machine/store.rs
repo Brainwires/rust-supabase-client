@@ -573,7 +573,13 @@ impl TokenMachine {
             Ok(set) => set,
             Err(err) => {
                 warn!(error = %err, "discarding unreadable stored auth session");
-                self.persist(None);
+                // Tokens stored (or refreshed) while the load was out were
+                // written by their own later `Persist`, and the unreadable
+                // value may predate it: removing it now would wipe that
+                // write. Only with nothing held is the value removed.
+                if self.tokens.is_none() {
+                    self.persist(None);
+                }
                 return self.finish_init(now, waiters);
             }
         };

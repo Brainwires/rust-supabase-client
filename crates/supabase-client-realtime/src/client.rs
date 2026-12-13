@@ -568,6 +568,13 @@ mod tests {
     }
 
     #[test]
+    fn realtime_client_validation() {
+        assert!(RealtimeClient::new("", "key").is_err());
+        assert!(RealtimeClient::new("http://localhost", "").is_err());
+        assert!(RealtimeClient::new("http://localhost", "key").is_ok());
+    }
+
+    #[test]
     fn test_build_ws_url_invalid_scheme() {
         let result = build_ws_url("ftp://localhost", "key");
         assert!(result.is_err());

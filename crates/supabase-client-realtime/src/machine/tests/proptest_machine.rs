@@ -568,6 +568,237 @@ struct Oracle {
     /// pending until that connect ends, then complete once with its
     /// outcome (0.6.0).
     connect_waiters: Vec<OpId>,
+    /// Invariant 1 from the output stream (see [`JoinModel`]).
+    jm: JoinModel,
+}
+
+// ── Join model ────────────────────────────────────────────────────────────────
+
+/// A `phx_join` on the wire that nothing has resolved yet.
+#[derive(Debug, Clone, Copy)]
+struct InFlight {
+    channel: ChannelId,
+    reference: u64,
+    /// When its join timeout fires: sent at + the subscribe's timeout.
+    deadline: Now,
+}
+
+/// Invariant 1 ("at most one in-flight join per channel; never a join for
+/// a Closed / removed channel"), judged from the inputs fed and the outputs
+/// emitted alone, never from the machine's state (the machine's own
+/// `check_invariants` checks its tables; this checks the wire).
+///
+/// The protocol rules modelled (channel.rs):
+///
+/// - a `phx_join` is in flight from its `Send` until: a `phx_reply` whose
+///   `msg_ref` is its ref (any topic but `phoenix`, any status: replies
+///   route by ref alone); a timeout call at or past `sent + timeout`; a
+///   current `phx_error` / `phx_close` of its channel (no `join_ref`, or
+///   the ref of the channel's last join); `Unsubscribe` of its channel; the
+///   connection leaving Open (`Snapshot(Connected(false))`, lost or
+///   `Disconnect`). Frames while not Open change nothing.
+/// - a join has a cause: the `Subscribe` that registered its channel while
+///   Open (from Closed); the connection opening in the same input (every
+///   registered channel rejoins, from any state, Closed included: a channel
+///   `Disconnect` closed stays registered and the next connect rejoins it,
+///   the one documented exception to "never a join for a Closed
+///   channel"); or, in a timeout call, a due rejoin deadline of an Errored
+///   channel. Nothing else joins.
+/// - a rejoin deadline is armed at `now + delay_for(attempt)` (attempt then
+///   counts up) by a join timeout and by a current `phx_error` of a channel
+///   that is not Closed (an error reply is not retried). It is dropped by
+///   a successful join, `Unsubscribe`, `phx_close`, `Disconnect` and the
+///   connection leaving Open. The attempt resets to 0 on a successful join
+///   (`Snapshot(Channel(Joined))`) and on `Disconnect`; a connection loss
+///   keeps it.
+/// - liveness: an opened connection joins every registered channel, a
+///   `Subscribe` while Open joins its channel, and a due rejoin joins,
+///   unless the connection is lost in the same timeout call (then its
+///   timers fire or not depending on their order with the heartbeat
+///   deadline, which the model does not track: the joins become "may",
+///   and the attempt of a join that expired in that call is unknown until
+///   the next reset).
+#[derive(Default)]
+struct JoinModel {
+    /// Topic of every channel ever registered (`ChannelRegistered`).
+    topic_of: BTreeMap<ChannelId, String>,
+    /// Join timeout of every channel, from its `Subscribe`.
+    timeout_of: BTreeMap<ChannelId, Duration>,
+    /// Channels the caller unsubscribed.
+    removed: BTreeSet<ChannelId>,
+    /// The ref of each channel's last join sent.
+    last_join: BTreeMap<ChannelId, u64>,
+    /// Unresolved joins, per topic.
+    in_flight: BTreeMap<String, InFlight>,
+    /// Armed rejoin deadlines (`None`: armed, deadline unknown).
+    rejoin: BTreeMap<ChannelId, Option<Now>>,
+    /// Rejoin attempt counters (`None`: unknown, see above).
+    attempt: BTreeMap<ChannelId, Option<u32>>,
+    /// What the current input did, for the output scan.
+    step: JoinStep,
+}
+
+#[derive(Default)]
+struct JoinStep {
+    /// A `Subscribe` of this topic with this timeout.
+    subscribe: Option<(String, Duration)>,
+    /// A timeout call.
+    timeout: bool,
+    /// Rejoin deadlines due at this timeout call (`true`: the deadline is
+    /// known, so it must join unless the connection is lost).
+    due: BTreeMap<ChannelId, bool>,
+    /// Channels whose join timed out at this call.
+    expired: BTreeSet<ChannelId>,
+    /// The channel the `Subscribe` registered.
+    registered: Option<ChannelId>,
+    /// `Connected(true)` / `Connected(false)` seen.
+    connected: bool,
+    lost: bool,
+    /// The last `Joining` edge seen: (channel, from).
+    joining: Option<(ChannelId, ChannelState)>,
+    /// Channels that sent a join.
+    joined: BTreeSet<ChannelId>,
+}
+
+/// The wire ref rule the machine routes replies by (canonical decimal:
+/// no sign, no leading zero), restated so the model does not trust it.
+fn wire_ref(text: Option<&str>) -> Option<u64> {
+    let text = text?;
+    let canonical = !text.is_empty()
+        && text.bytes().all(|b| b.is_ascii_digit())
+        && (text.len() == 1 || !text.starts_with('0'));
+    canonical.then(|| text.parse().ok()).flatten()
+}
+
+impl JoinModel {
+    /// The registered channel of `topic`, per the snapshots.
+    fn channel_of(
+        &self,
+        registered: &BTreeMap<ChannelId, ChannelState>,
+        topic: &str,
+    ) -> Option<ChannelId> {
+        registered
+            .keys()
+            .copied()
+            .find(|c| self.topic_of.get(c).is_some_and(|t| t == topic))
+    }
+
+    /// A lifecycle frame names the channel's current join: no `join_ref`,
+    /// or exactly the ref of its last join.
+    fn is_current(&self, channel: ChannelId, msg: &PhoenixMessage) -> bool {
+        match &msg.join_ref {
+            None => true,
+            Some(text) => {
+                wire_ref(Some(text)).is_some_and(|r| self.last_join.get(&channel) == Some(&r))
+            }
+        }
+    }
+
+    fn drop_in_flight(&mut self, channel: ChannelId) {
+        self.in_flight.retain(|_, j| j.channel != channel);
+    }
+
+    /// The channel is gone (unsubscribed, closed by the server).
+    fn forget(&mut self, channel: ChannelId) {
+        self.drop_in_flight(channel);
+        self.rejoin.remove(&channel);
+        self.attempt.remove(&channel);
+    }
+
+    /// Arm the rejoin deadline after the backoff for the attempt.
+    fn schedule(&mut self, channel: ChannelId, now: Now, reconnect: &ReconnectConfig) {
+        let attempt = self.attempt.entry(channel).or_insert(Some(0));
+        let at = attempt.map(|a| {
+            now.checked_add(reconnect.delay_for(a as usize))
+                .unwrap_or(Duration::MAX)
+        });
+        *attempt = attempt.map(|a| a.saturating_add(1));
+        self.rejoin.insert(channel, at);
+    }
+
+    /// What the input does to the model, before its outputs are scanned.
+    fn pre(
+        &mut self,
+        rec: &Rec,
+        now: Now,
+        open: bool,
+        registered: &BTreeMap<ChannelId, ChannelState>,
+        reconnect: &ReconnectConfig,
+    ) {
+        self.step = JoinStep::default();
+        match rec {
+            Rec::Command(Command::Subscribe { topic, timeout, .. }) => {
+                self.step.subscribe = Some((topic.clone(), *timeout));
+            }
+            Rec::Command(Command::Unsubscribe { channel, .. }) => {
+                if registered.contains_key(channel) {
+                    self.removed.insert(*channel);
+                    self.forget(*channel);
+                }
+            }
+            Rec::Command(Command::Disconnect { .. }) => {
+                self.in_flight.clear();
+                self.rejoin.clear();
+                for attempt in self.attempt.values_mut() {
+                    *attempt = Some(0);
+                }
+            }
+            Rec::Frame(msg) if open => match msg.event.as_str() {
+                "phx_reply" if msg.topic != "phoenix" => {
+                    if let Some(r) = wire_ref(msg.msg_ref.as_deref()) {
+                        self.in_flight.retain(|_, j| j.reference != r);
+                    }
+                }
+                "phx_close" => {
+                    if let Some(c) = self.channel_of(registered, &msg.topic) {
+                        if self.is_current(c, msg) {
+                            self.forget(c);
+                        }
+                    }
+                }
+                "phx_error" => {
+                    if let Some(c) = self.channel_of(registered, &msg.topic) {
+                        if self.is_current(c, msg) && registered[&c] != ChannelState::Closed {
+                            self.drop_in_flight(c);
+                            self.schedule(c, now, reconnect);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Rec::Timeout => {
+                self.step.timeout = true;
+                for (c, at) in &self.rejoin {
+                    match at {
+                        Some(at) if *at <= now => {
+                            self.step.due.insert(*c, true);
+                        }
+                        Some(_) => {}
+                        None => {
+                            self.step.due.insert(*c, false);
+                        }
+                    }
+                }
+                for (c, known) in &self.step.due {
+                    if *known {
+                        self.rejoin.remove(c);
+                    }
+                }
+                let expired: Vec<ChannelId> = self
+                    .in_flight
+                    .values()
+                    .filter(|j| j.deadline <= now)
+                    .map(|j| j.channel)
+                    .collect();
+                for c in expired {
+                    self.drop_in_flight(c);
+                    self.schedule(c, now, reconnect);
+                    self.step.expired.insert(c);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Oracle {
@@ -755,6 +986,89 @@ fn canon(output: &Output) -> String {
     }
 }
 
+/// One `phx_join` on the wire, against the join model: a registered
+/// channel the caller did not remove, no join of the topic in flight, a
+/// cause (see [`JoinModel`]); it is in flight from here.
+fn check_join(
+    jm: &mut JoinModel,
+    registered: &BTreeMap<ChannelId, ChannelState>,
+    kind: Kind,
+    now: Now,
+    msg: &PhoenixMessage,
+    prev: Option<&Output>,
+) -> Result<(), TestCaseError> {
+    let Some(c) = jm.channel_of(registered, &msg.topic) else {
+        return Err(TestCaseError::fail(format!(
+            "phx_join for {} with no registered channel (never subscribed, or removed)",
+            msg.topic
+        )));
+    };
+    prop_assert!(
+        !jm.removed.contains(&c),
+        "phx_join for unsubscribed {:?}",
+        c
+    );
+    if let Some(j) = jm.in_flight.get(&msg.topic) {
+        return Err(TestCaseError::fail(format!(
+            "second phx_join on {} while join {} of {:?} is unanswered",
+            msg.topic, j.reference, j.channel
+        )));
+    }
+    // The channel enters Joining right before its join goes out.
+    let edge = matches!(
+        prev,
+        Some(Output::Snapshot(SnapshotDelta::Channel {
+            channel,
+            state: ChannelState::Joining,
+        })) if *channel == c
+    );
+    prop_assert!(
+        edge,
+        "phx_join for {:?} not right after its Joining edge",
+        c
+    );
+    let Some((_, from)) = jm.step.joining else {
+        return Err(TestCaseError::fail("Joining edge not recorded"));
+    };
+    let caused = if jm.step.connected {
+        // Rejoin on (re)connect, from any state (a Closed one included).
+        true
+    } else if jm.step.registered == Some(c) {
+        from == ChannelState::Closed
+    } else if kind == Kind::Timeout && jm.step.due.contains_key(&c) {
+        jm.rejoin.remove(&c);
+        from == ChannelState::Errored
+    } else {
+        false
+    };
+    prop_assert!(
+        caused,
+        "phx_join for {:?} (from {:?}) without a cause: {:?}",
+        c,
+        from,
+        msg
+    );
+    let reference = wire_ref(msg.msg_ref.as_deref());
+    prop_assert!(
+        reference.is_some() && msg.join_ref == msg.msg_ref,
+        "join refs: {:?}",
+        msg
+    );
+    let reference = reference.expect("checked");
+    let timeout = jm.timeout_of.get(&c).copied().unwrap_or(Duration::ZERO);
+    jm.in_flight.insert(
+        msg.topic.clone(),
+        InFlight {
+            channel: c,
+            reference,
+            deadline: now.checked_add(timeout).unwrap_or(Duration::MAX),
+        },
+    );
+    jm.last_join.insert(c, reference);
+    jm.step.joined.insert(c);
+    Ok(())
+}
+
 // ── Driving ───────────────────────────────────────────────────────────────────
 
 struct Run {
@@ -767,6 +1081,13 @@ impl Run {
     /// Feed one non-command input, record it, and check the step.
     fn input(&mut self, rec: Rec, kind: Kind) -> Result<(Before, Vec<Output>), TestCaseError> {
         let snapshot = before(&self.h);
+        self.o.jm.pre(
+            &rec,
+            self.h.now,
+            self.o.open,
+            &self.o.registered,
+            &self.config.reconnect,
+        );
         self.o.trace.push((self.h.now, rec.clone()));
         self.h.step(move |m, now| apply(m, now, rec));
         let out = self.check(&snapshot, kind)?;
@@ -785,9 +1106,17 @@ impl Run {
             copy = Some(clone_command(&cmd));
             cmd
         });
-        self.o
-            .trace
-            .push((self.h.now, Rec::Command(copy.expect("built"))));
+        let rec = Rec::Command(copy.expect("built"));
+        // The command already ran: its outputs sit in the log, and the
+        // model's view (`o.open`, `o.registered`) is still the one before.
+        self.o.jm.pre(
+            &rec,
+            self.h.now,
+            self.o.open,
+            &self.o.registered,
+            &self.config.reconnect,
+        );
+        self.o.trace.push((self.h.now, rec));
         self.o.issued.insert(op);
         let out = self.check(&snapshot, Kind::Other)?;
         Ok((op, out))
@@ -804,12 +1133,26 @@ impl Run {
         let outputs: Vec<Output> = h.log.drain(..).collect();
         let mut joins_per_topic: BTreeMap<&str, usize> = BTreeMap::new();
         let mut heartbeats = 0usize;
-        for output in &outputs {
+        for (i, output) in outputs.iter().enumerate() {
             o.log.push(canon(output));
             match output {
                 Output::Snapshot(SnapshotDelta::Connected(open)) => {
                     prop_assert_ne!(*open, o.open, "Snapshot(Connected) without a transition");
                     o.open = *open;
+                    if *open {
+                        prop_assert!(
+                            o.jm.in_flight.is_empty(),
+                            "joins in flight across connections: {:?}",
+                            o.jm.in_flight
+                        );
+                        o.jm.step.connected = true;
+                    } else {
+                        // Leaving Open resolves every join and drops every
+                        // rejoin deadline.
+                        o.jm.in_flight.clear();
+                        o.jm.rejoin.clear();
+                        o.jm.step.lost = true;
+                    }
                 }
                 Output::OpenSocket => prop_assert!(!o.open, "OpenSocket while open"),
                 Output::CloseSocket => prop_assert!(!o.open, "CloseSocket while still open"),
@@ -821,6 +1164,8 @@ impl Run {
                             o.last_heartbeat = msg.msg_ref.clone();
                         }
                         "phx_join" => {
+                            let prev = i.checked_sub(1).map(|p| &outputs[p]);
+                            check_join(&mut o.jm, &o.registered, kind, h.now, msg, prev)?;
                             *joins_per_topic.entry(msg.topic.as_str()).or_default() += 1;
                             o.joins
                                 .entry(msg.topic.clone())
@@ -831,7 +1176,7 @@ impl Run {
                         _ => {}
                     }
                 }
-                Output::Snapshot(SnapshotDelta::ChannelRegistered { channel, .. }) => {
+                Output::Snapshot(SnapshotDelta::ChannelRegistered { channel, topic }) => {
                     prop_assert!(
                         !o.known.contains(channel),
                         "channel id {:?} reused",
@@ -839,6 +1184,17 @@ impl Run {
                     );
                     o.known.push(*channel);
                     o.registered.insert(*channel, ChannelState::Closed);
+                    // Only a `Subscribe` of the topic adds a channel.
+                    let Some((subscribed, timeout)) = o.jm.step.subscribe.clone() else {
+                        return Err(TestCaseError::fail(format!(
+                            "{channel:?} registered outside a Subscribe"
+                        )));
+                    };
+                    prop_assert_eq!(&subscribed, topic, "registered under another topic");
+                    o.jm.topic_of.insert(*channel, topic.clone());
+                    o.jm.timeout_of.insert(*channel, timeout);
+                    o.jm.attempt.insert(*channel, Some(0));
+                    o.jm.step.registered = Some(*channel);
                 }
                 Output::Snapshot(SnapshotDelta::Channel { channel, state }) => {
                     let Some(from) = o.registered.get_mut(channel) else {
@@ -853,6 +1209,16 @@ impl Run {
                         *from,
                         state
                     );
+                    match state {
+                        ChannelState::Joining => o.jm.step.joining = Some((*channel, *from)),
+                        // A successful join cancels the rejoin and resets
+                        // its backoff.
+                        ChannelState::Joined => {
+                            o.jm.attempt.insert(*channel, Some(0));
+                            o.jm.rejoin.remove(channel);
+                        }
+                        _ => {}
+                    }
                     *from = *state;
                 }
                 Output::Snapshot(SnapshotDelta::ChannelUnregistered { channel }) => {
@@ -861,6 +1227,20 @@ impl Run {
                         "unregistered {:?} twice",
                         channel
                     );
+                    // Every way a channel goes resolved its join and its
+                    // rejoin first (see `JoinModel`).
+                    prop_assert!(
+                        !o.jm.in_flight.values().any(|j| j.channel == *channel),
+                        "{:?} unregistered with its join unresolved: {:?}",
+                        channel,
+                        o.jm.in_flight
+                    );
+                    prop_assert!(
+                        !o.jm.rejoin.contains_key(channel),
+                        "{:?} unregistered with a rejoin armed",
+                        channel
+                    );
+                    o.jm.attempt.remove(channel);
                 }
                 Output::Snapshot(SnapshotDelta::Presence { channel, .. }) => {
                     prop_assert_eq!(kind, Kind::Frame, "presence snapshot outside a frame");
@@ -954,6 +1334,41 @@ impl Run {
         // Invariant 1, per input.
         for (topic, n) in &joins_per_topic {
             prop_assert_eq!(*n, 1, "{} joins on {} in one input", n, topic);
+        }
+        // Invariant 1, liveness side of the join model.
+        let step = std::mem::take(&mut o.jm.step);
+        if step.lost {
+            // Whether a join that expired in this call bumped its attempt
+            // depends on its order with the heartbeat deadline.
+            for c in &step.expired {
+                if let Some(attempt) = o.jm.attempt.get_mut(c) {
+                    *attempt = None;
+                }
+            }
+        }
+        if step.connected {
+            for c in o.registered.keys() {
+                prop_assert!(step.joined.contains(c), "{:?} not rejoined on connect", c);
+            }
+        }
+        if let Some(c) = step.registered {
+            if o.open && o.registered.contains_key(&c) {
+                prop_assert!(
+                    step.joined.contains(&c),
+                    "Subscribe while Open sent no join"
+                );
+            }
+        }
+        if !step.lost {
+            for (c, known) in &step.due {
+                if *known && o.registered.contains_key(c) {
+                    prop_assert!(
+                        step.joined.contains(c),
+                        "{:?}: rejoin deadline passed without a join",
+                        c
+                    );
+                }
+            }
         }
 
         // Heartbeat deadline crossed by a timeout call.

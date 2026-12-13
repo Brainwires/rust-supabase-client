@@ -226,8 +226,20 @@ impl FunctionsClient {
     /// The name may contain `/` (nested routes); each piece is pushed as its
     /// own percent-encoded segment so `?` and `#` cannot start a query or
     /// fragment, and empty, `.` and `..` segments are rejected.
+    ///
+    /// `Url` deletes ASCII tab, LF and CR from its input *after* `push` has
+    /// checked for `.`/`..`, so `".\t."` would become a `..` segment and
+    /// climb out of the prefix. They are removed first, so the segment check
+    /// sees the final text.
     fn function_url(&self, function_name: &str) -> Result<Url, FunctionsError> {
-        let segments: Vec<&str> = function_name.split('/').collect();
+        let stripped;
+        let name = if function_name.contains(['\t', '\n', '\r']) {
+            stripped = function_name.replace(['\t', '\n', '\r'], "");
+            stripped.as_str()
+        } else {
+            function_name
+        };
+        let segments: Vec<&str> = name.split('/').collect();
         if segments
             .iter()
             .any(|s| s.is_empty() || *s == "." || *s == "..")
@@ -937,6 +949,40 @@ mod tests {
         assert!(s.received_requests().await.unwrap().is_empty());
     }
 
+    /// `Url` deletes tabs and newlines after `push` has checked for dot
+    /// segments, so `".\t."` used to become `..` and climb out of
+    /// `/functions/v1`.
+    #[tokio::test]
+    async fn regression_tab_and_newline_cannot_form_dot_segments() {
+        let s = catch_all().await;
+        let f = FunctionsClient::new(&s.uri(), "SERVICE_ROLE_KEY").unwrap();
+        for bad in [
+            ".\t.",
+            "a/.\n./b",
+            "\t",
+            ".\t./.\t./rest/v1/profiles",
+            "a/\r\n/b",
+            "a/.\r",
+        ] {
+            let err = f
+                .invoke(bad, InvokeOptions::new().method(HttpMethod::Delete))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, FunctionsError::InvalidFunctionName(n) if n == bad),
+                "{bad:?}: {err:?}"
+            );
+        }
+        assert!(s.received_requests().await.unwrap().is_empty());
+
+        // A tab inside an ordinary segment is dropped, as `Url` would.
+        f.invoke("hel\tlo/wor\nld", InvokeOptions::new())
+            .await
+            .unwrap();
+        let reqs = s.received_requests().await.unwrap();
+        assert_eq!(reqs.last().unwrap().url.path(), "/functions/v1/hello/world");
+    }
+
     #[tokio::test]
     async fn regression_function_name_query_and_fragment_are_encoded() {
         let s = catch_all().await;
@@ -1219,6 +1265,121 @@ mod tests {
             }
             other => panic!("{:?}", other),
         }
+    }
+
+    // ─── Malformed bodies and error-body mapping ─────────────
+
+    #[tokio::test]
+    async fn malformed_json_success_body_is_a_serialization_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/functions/v1/bad-json"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_string("{\"message\": \"ok\""),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/functions/v1/wrong-shape"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([1, 2])))
+            .mount(&server)
+            .await;
+        let f = mock_client(&server);
+
+        // The invoke itself succeeds; decoding the body reports the error.
+        let resp = f.invoke("bad-json", InvokeOptions::new()).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let err = resp.json::<serde_json::Value>().unwrap_err();
+        assert!(matches!(err, FunctionsError::Serialization(_)), "{err:?}");
+        // The raw body is still available.
+        assert_eq!(resp.text().unwrap(), "{\"message\": \"ok\"");
+
+        #[derive(Debug, serde::Deserialize)]
+        #[allow(dead_code)]
+        struct Greeting {
+            message: String,
+        }
+        let resp = f.invoke("wrong-shape", InvokeOptions::new()).await.unwrap();
+        let err = resp.json::<Greeting>().unwrap_err();
+        assert!(matches!(err, FunctionsError::Serialization(_)), "{err:?}");
+        let err = resp.json::<serde_json::Value>();
+        assert_eq!(err.unwrap(), serde_json::json!([1, 2]));
+    }
+
+    #[tokio::test]
+    async fn non_2xx_json_error_body_maps_to_http_error() {
+        let server = MockServer::start().await;
+        // Only `error` set: it is the message.
+        Mock::given(method("POST"))
+            .and(path("/functions/v1/bad-request"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_json(serde_json::json!({"error": "name is required"})),
+            )
+            .mount(&server)
+            .await;
+        // Both set: `message` wins.
+        Mock::given(method("POST"))
+            .and(path("/functions/v1/crash"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(
+                serde_json::json!({"error": "internal", "message": "boom", "trace": "t-1"}),
+            ))
+            .mount(&server)
+            .await;
+        // JSON without either field.
+        Mock::given(method("POST"))
+            .and(path("/functions/v1/odd"))
+            .respond_with(
+                ResponseTemplate::new(418).set_body_json(serde_json::json!({"detail": "x"})),
+            )
+            .mount(&server)
+            .await;
+        // Malformed JSON error body: the raw text is the message.
+        Mock::given(method("POST"))
+            .and(path("/functions/v1/garbled"))
+            .respond_with(
+                ResponseTemplate::new(503)
+                    .insert_header("content-type", "application/json")
+                    .set_body_string("{\"error\": "),
+            )
+            .mount(&server)
+            .await;
+        let f = mock_client(&server);
+
+        let cases = [
+            ("bad-request", 400, "name is required"),
+            ("crash", 500, "boom"),
+            ("odd", 418, "Unknown error"),
+            ("garbled", 503, "{\"error\": "),
+        ];
+        for (name, want_status, want_message) in cases {
+            let err = f.invoke(name, InvokeOptions::new()).await.unwrap_err();
+            assert!(!err.is_fetch_error(), "{name}: {err:?}");
+            assert_eq!(err.status(), Some(want_status), "{name}");
+            match &err {
+                FunctionsError::HttpError {
+                    status, message, ..
+                } => {
+                    assert_eq!(*status, want_status, "{name}");
+                    assert_eq!(message, want_message, "{name}");
+                }
+                other => panic!("{name}: expected HttpError, got {other:?}"),
+            }
+        }
+
+        // The JSON error body is readable from the context.
+        let err = f.invoke("crash", InvokeOptions::new()).await.unwrap_err();
+        let body: serde_json::Value = err.context().unwrap().json().unwrap();
+        assert_eq!(body["trace"], "t-1");
+        // A malformed one is a serialization error there, not a panic.
+        let err = f.invoke("garbled", InvokeOptions::new()).await.unwrap_err();
+        let parsed = err.context().unwrap().json::<serde_json::Value>();
+        assert!(
+            matches!(parsed, Err(FunctionsError::Serialization(_))),
+            "{parsed:?}"
+        );
     }
 
     // ─── Error context, regions, bodies, streaming, timeouts ─

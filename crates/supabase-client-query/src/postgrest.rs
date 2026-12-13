@@ -57,6 +57,23 @@ fn check_valid(parts: &SqlParts) -> Result<(), String> {
     }
 }
 
+/// Percent-encode a table or function name as one URL path segment.
+///
+/// [`encode_value`] leaves `.` unencoded, and the URL parser resolves `.`
+/// and `..` segments, so `.from("..")` would request `/rest/` instead of a
+/// table under `/rest/v1/`. Empty, `.` and `..` names are rejected. Tabs and
+/// newlines are percent-encoded (the parser never sees them raw), but they
+/// are ignored for the check anyway so `".\t."` is refused too.
+fn rest_path_segment(kind: &str, name: &str) -> Result<String, String> {
+    let bare = name.replace(['\t', '\n', '\r'], "");
+    if bare.is_empty() || bare == "." || bare == ".." {
+        return Err(format!(
+            "Invalid {kind} name {name:?}: must not be empty, \".\" or \"..\""
+        ));
+    }
+    Ok(encode_value(name))
+}
+
 /// Compute the `Range` header value for an offset/limit pair.
 ///
 /// Returns `None` when no header should be sent: no offset/limit, or a limit
@@ -282,7 +299,7 @@ pub fn build_postgrest_select(
     let mut url = format!(
         "{}/rest/v1/{}",
         base_url.trim_end_matches('/'),
-        encode_value(table)
+        rest_path_segment("table", table)?
     );
     let mut headers = HeaderMap::new();
     let mut query_params = Vec::new();
@@ -371,7 +388,7 @@ pub fn build_postgrest_insert(
     let mut url = format!(
         "{}/rest/v1/{}",
         base_url.trim_end_matches('/'),
-        encode_value(table)
+        rest_path_segment("table", table)?
     );
     let mut headers = HeaderMap::new();
     let mut query_params = Vec::new();
@@ -412,7 +429,7 @@ pub fn build_postgrest_update(
     let mut url = format!(
         "{}/rest/v1/{}",
         base_url.trim_end_matches('/'),
-        encode_value(table)
+        rest_path_segment("table", table)?
     );
     let mut headers = HeaderMap::new();
     let mut query_params = Vec::new();
@@ -460,7 +477,7 @@ pub fn build_postgrest_delete(
     let mut url = format!(
         "{}/rest/v1/{}",
         base_url.trim_end_matches('/'),
-        encode_value(table)
+        rest_path_segment("table", table)?
     );
     let mut headers = HeaderMap::new();
     let mut query_params = Vec::new();
@@ -503,7 +520,7 @@ pub fn build_postgrest_upsert(
     let mut url = format!(
         "{}/rest/v1/{}",
         base_url.trim_end_matches('/'),
-        encode_value(table)
+        rest_path_segment("table", table)?
     );
     let mut headers = HeaderMap::new();
 
@@ -571,7 +588,7 @@ pub fn build_postgrest_rpc_request(
     let mut url = format!(
         "{}/rest/v1/rpc/{}",
         base_url.trim_end_matches('/'),
-        encode_value(function)
+        rest_path_segment("function", function)?
     );
     let mut headers = HeaderMap::new();
     let mut query_params = Vec::new();

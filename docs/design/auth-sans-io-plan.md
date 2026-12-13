@@ -1,7 +1,7 @@
 # Plan: Sans-IO token core for supabase-client-auth (+ managed `OAuthGrant`)
 
-Status: approved 2026-12-12. It follows the realtime rewrite (`realtime-sans-io-plan.md`, shipped in 0.5.1).
-Target: 0.5.3, an additive release. The `AuthClient` API is unchanged; `OAuthGrant` is new.
+Status: shipped in 0.5.3 (cross-tab session sync followed in 0.6.0). It followed the realtime rewrite (`realtime-sans-io-plan.md`, shipped in 0.5.1).
+Target was 0.5.3, an additive release: the `AuthClient` API is unchanged; `OAuthGrant` is new.
 
 ## Why
 - **The session subsystem is concurrent state spread across locks.** The `AuthClientInner` state is:
