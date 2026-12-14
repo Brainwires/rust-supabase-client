@@ -1101,7 +1101,7 @@ impl Run {
                 } else {
                     let (id, _) = self.h.pending_persists.pop_front().unwrap();
                     let awaited = self.h.m.flight().and_then(|f| f.persist()) == Some(id);
-                    self.h.note_persisted(ok);
+                    self.h.note_persisted(id, ok);
                     persisted_ok = ok && awaited;
                     refresh_commit = persisted_ok;
                     if awaited {
@@ -1155,7 +1155,7 @@ impl Run {
                         self.answer_load(Ok(raw), outputs_before, guarded_ok, guarded_terminal)?;
                 } else if let Some(id) = self.h.m.flight().and_then(|f| f.persist()) {
                     self.h.pending_persists.retain(|(p, _)| *p != id);
-                    self.h.note_persisted(true);
+                    self.h.note_persisted(id, true);
                     persisted_ok = true;
                     refresh_commit = true;
                     let current = self.h.stored_refresh();
@@ -1469,7 +1469,7 @@ fn run(config: MachineConfig, steps: Vec<Step>) -> Result<(), TestCaseError> {
             r.feed(Rec::Loaded(raw))?;
         } else if let Some(id) = r.h.m.flight().and_then(|f| f.persist()) {
             r.h.pending_persists.retain(|(p, _)| *p != id);
-            r.h.note_persisted(true);
+            r.h.note_persisted(id, true);
             let current = r.h.stored_refresh();
             r.decide_unknown(&current);
             r.feed(Rec::Persisted(id, true))?;

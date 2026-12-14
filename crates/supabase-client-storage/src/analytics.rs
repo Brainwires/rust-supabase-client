@@ -17,6 +17,7 @@
 //! `service_role` key or JWT.
 
 use std::collections::HashMap;
+use std::fmt;
 
 use reqwest::Method;
 use serde::de::DeserializeOwned;
@@ -402,7 +403,10 @@ impl CreateTableRequest {
 }
 
 /// A loaded or created table (Iceberg `LoadTableResult`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// `Debug` output lists the `config` keys only (values such as
+/// `s3.secret-access-key` are redacted) and redacts `storage_credentials`.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct LoadTableResult {
     /// Location of the current metadata file (`metadata-location`).
@@ -424,6 +428,34 @@ pub struct LoadTableResult {
         skip_serializing_if = "Option::is_none"
     )]
     pub storage_credentials: Option<Value>,
+}
+
+impl fmt::Debug for LoadTableResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoadTableResult")
+            .field("metadata_location", &self.metadata_location)
+            .field("metadata", &self.metadata)
+            .field("config", &self.config.as_ref().map(RedactedValues))
+            .field(
+                "storage_credentials",
+                &self.storage_credentials.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
+}
+
+/// `Debug` for a string map that shows the keys and hides the values: table
+/// `config` can hold vended credentials (`s3.secret-access-key`, ...).
+struct RedactedValues<'a>(&'a HashMap<String, String>);
+
+impl fmt::Debug for RedactedValues<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut keys: Vec<&String> = self.0.keys().collect();
+        keys.sort();
+        f.debug_map()
+            .entries(keys.into_iter().map(|k| (k, "[redacted]")))
+            .finish()
+    }
 }
 
 /// Response of [`AnalyticsCatalog::commit_table`].
@@ -1285,5 +1317,44 @@ mod tests {
         assert_eq!(err.status(), Some(404));
         assert_eq!(err.code(), Some("NoSuchBucket"));
         assert!(err.to_string().contains("Bucket not found"));
+    }
+
+    /// Vended credentials (`config` values, `storage-credentials`) must not
+    /// appear in `Debug` output.
+    #[test]
+    fn load_table_result_debug_redacts_credentials() {
+        let t: LoadTableResult = serde_json::from_value(json!({
+            "metadata-location": "s3://lake/t/metadata/00001.json",
+            "metadata": {"format-version": 2},
+            "config": {
+                "s3.access-key-id": "AKIA-SECRET-ID",
+                "s3.secret-access-key": "SECRET-ACCESS-KEY",
+                "s3.session-token": "SECRET-SESSION"
+            },
+            "storage-credentials": [{
+                "prefix": "s3://lake",
+                "config": {"s3.secret-access-key": "VENDED-SECRET"}
+            }]
+        }))
+        .unwrap();
+        let dbg = format!("{t:?}");
+        for secret in [
+            "AKIA-SECRET-ID",
+            "SECRET-ACCESS-KEY",
+            "SECRET-SESSION",
+            "VENDED-SECRET",
+        ] {
+            assert!(!dbg.contains(secret), "{secret} leaked: {dbg}");
+        }
+        assert!(dbg.contains("s3.secret-access-key"), "{dbg}");
+        assert!(dbg.contains("[redacted]"), "{dbg}");
+        assert!(dbg.contains("00001.json"), "{dbg}");
+        let dbg = format!("{t:#?}");
+        assert!(!dbg.contains("SECRET-ACCESS-KEY"), "{dbg}");
+
+        let t: LoadTableResult = serde_json::from_value(json!({"metadata": {}})).unwrap();
+        let dbg = format!("{t:?}");
+        assert!(dbg.contains("config: None"), "{dbg}");
+        assert!(dbg.contains("storage_credentials: None"), "{dbg}");
     }
 }

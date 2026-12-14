@@ -546,6 +546,121 @@ async fn unparseable_body_is_truncated_in_error() {
     assert!(msg.contains("bytes total"), "{msg}");
 }
 
+/// 0.6.2: `.`/`..` table and function names were put in the URL path
+/// unencoded, and the URL parser resolved them, so `.from("..")` requested
+/// `/rest/` (and `rpc("..")` `/rest/v1/`) instead of an endpoint under
+/// `/rest/v1/`.
+#[tokio::test]
+async fn dot_table_names_are_rejected_before_any_request() {
+    let server = MockServer::start().await;
+    catch_all(&server, 200).await;
+    let mut row = supabase_client_core::Row::new();
+    row.set("id", json!(1));
+    for name in ["", ".", "..", ".\t.", "\t", ".\n", "\r..\n"] {
+        let errors = [
+            (
+                "select",
+                qb(&server, name).select("*").execute().await.error,
+            ),
+            (
+                "insert",
+                qb(&server, name).insert(row.clone()).execute().await.error,
+            ),
+            (
+                "update",
+                qb(&server, name)
+                    .update(row.clone())
+                    .eq("id", 1)
+                    .execute()
+                    .await
+                    .error,
+            ),
+            (
+                "delete",
+                qb(&server, name).delete().eq("id", 1).execute().await.error,
+            ),
+            (
+                "upsert",
+                qb(&server, name).upsert(row.clone()).execute().await.error,
+            ),
+        ];
+        for (op, err) in errors {
+            assert!(
+                matches!(
+                    err,
+                    Some(supabase_client_core::SupabaseError::QueryBuilder(_))
+                ),
+                "{op} on {name:?}: {err:?}"
+            );
+        }
+        let csv = qb(&server, name).select("*").csv().execute().await;
+        assert!(
+            matches!(
+                csv.error,
+                Some(supabase_client_core::SupabaseError::QueryBuilder(_))
+            ),
+            "csv on {name:?}: {:?}",
+            csv.error
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    // Names that merely contain dots are still ordinary path segments.
+    for name in ["a.b", "...", "..x", ".x"] {
+        let resp = qb(&server, name).select("*").execute().await;
+        assert!(resp.error.is_none(), "{name:?}: {:?}", resp.error);
+    }
+    let paths: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.url.path().to_string())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "/rest/v1/a.b",
+            "/rest/v1/...",
+            "/rest/v1/..x",
+            "/rest/v1/.x"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn dot_rpc_names_are_rejected_before_any_request() {
+    let server = MockServer::start().await;
+    catch_all(&server, 200).await;
+    for name in [".", "..", ".\t.", "\t"] {
+        let Ok(rpc) = RpcBuilder::new(
+            rest(&server.uri(), "public"),
+            "public".into(),
+            name.into(),
+            json!({}),
+        ) else {
+            continue; // rejected even earlier
+        };
+        let err = rpc.execute().await.error;
+        assert!(
+            matches!(
+                err,
+                Some(supabase_client_core::SupabaseError::QueryBuilder(_))
+            ),
+            "rpc {name:?}: {err:?}"
+        );
+    }
+    // The empty name is refused when the builder is made.
+    assert!(RpcBuilder::new(
+        rest(&server.uri(), "public"),
+        "public".into(),
+        String::new(),
+        json!({}),
+    )
+    .is_err());
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
 #[cfg(feature = "direct-sql")]
 mod direct_sql {
     use supabase_client_query::sql::{FilterCondition, SqlOperation, SqlParts};

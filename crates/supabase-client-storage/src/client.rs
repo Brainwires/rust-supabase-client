@@ -616,6 +616,17 @@ mod tests {
     }
 
     #[test]
+    fn public_url_nested_path() {
+        let client = StorageClient::new("https://example.supabase.co", "test-key").unwrap();
+        let api = client.from("docs");
+        let url = api.get_public_url("a/b/c/file.pdf");
+        assert_eq!(
+            url,
+            "https://example.supabase.co/storage/v1/object/public/docs/a/b/c/file.pdf"
+        );
+    }
+
+    #[test]
     fn public_url_with_transform_all_options() {
         use crate::types::{ImageFormat, ResizeMode, TransformOptions};
 

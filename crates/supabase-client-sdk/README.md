@@ -27,6 +27,7 @@ wasm32 the browser provides TLS, so no TLS feature is needed there.
 | `query` | Yes | Query builder (select, insert, update, delete, upsert, rpc) |
 | `derive` | Yes | `#[derive(Table)]` proc macro |
 | `auth` | No | GoTrue authentication client (with local JWT verification for `get_claims`) |
+| `file-store` | No | `FileStore`, a JSON-file auth `SessionStore` for CLIs and desktop apps (native only; enables `auth`) |
 | `realtime` | No | WebSocket realtime subscriptions |
 | `storage` | No | Object storage client |
 | `functions` | No | Edge Functions client |

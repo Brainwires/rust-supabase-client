@@ -10,8 +10,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use supabase_client_realtime::{
-    ChannelState, PostgresChangesEvent, PostgresChangesFilter, RealtimeClient, RealtimeConfig,
-    RealtimeError, SubscriptionStatus,
+    ChannelState, PostgresChangesEvent, PostgresChangesFilter, RealtimeClient, SubscriptionStatus,
 };
 
 // ── Test Configuration ────────────────────────────────────────────────────────
@@ -25,118 +24,6 @@ fn get_url() -> String {
 
 fn get_key() -> String {
     std::env::var("SUPABASE_ANON_KEY").unwrap_or_else(|_| SUPABASE_ANON_KEY.to_string())
-}
-
-// ── Unit Tests (no server) ────────────────────────────────────────────────────
-
-mod unit {
-    use super::*;
-
-    #[test]
-    fn error_display() {
-        let err = RealtimeError::InvalidConfig("test".into());
-        assert_eq!(err.to_string(), "Invalid configuration: test");
-
-        let err = RealtimeError::ChannelNotFound("my-chan".into());
-        assert_eq!(err.to_string(), "Channel not found: my-chan");
-
-        let err = RealtimeError::SubscribeTimeout(Duration::from_secs(10));
-        assert_eq!(err.to_string(), "Subscribe timed out after 10s");
-
-        let err = RealtimeError::InvalidChannelState {
-            expected: ChannelState::Joined,
-            actual: ChannelState::Closed,
-        };
-        assert!(err.to_string().contains("expected"));
-    }
-
-    #[test]
-    fn postgres_changes_filter_builder() {
-        let filter = PostgresChangesFilter::new("public", "messages")
-            .event(PostgresChangesEvent::Insert)
-            .with_filter("id=eq.5");
-        assert_eq!(filter.schema, "public");
-        assert_eq!(filter.table.as_deref(), Some("messages"));
-        assert_eq!(filter.event, "INSERT");
-        assert_eq!(filter.filter.as_deref(), Some("id=eq.5"));
-    }
-
-    #[test]
-    fn postgres_changes_filter_schema_only() {
-        let filter = PostgresChangesFilter::schema_only("public");
-        assert_eq!(filter.schema, "public");
-        assert!(filter.table.is_none());
-        assert_eq!(filter.event, "*");
-    }
-
-    #[tokio::test]
-    async fn channel_topic_format() {
-        // Verify topic/name via a subscribed channel
-        // The topic format should be "realtime:<name>"
-        // We test this in integration::channel_names_and_topics
-        // Here we just verify the client doesn't panic with a simple channel name
-        let client = RealtimeClient::new("http://localhost:64321", "test-key").unwrap();
-        let _builder = client.channel("my-channel");
-        // Builder is opaque but if it got here without error, the format is valid
-    }
-
-    #[test]
-    fn realtime_client_validation() {
-        let result = RealtimeClient::new("", "key");
-        assert!(result.is_err());
-
-        let result = RealtimeClient::new("http://localhost", "");
-        assert!(result.is_err());
-
-        let result = RealtimeClient::new("http://localhost", "key");
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn subscription_status_display() {
-        assert_eq!(SubscriptionStatus::Subscribed.to_string(), "SUBSCRIBED");
-        assert_eq!(SubscriptionStatus::TimedOut.to_string(), "TIMED_OUT");
-        assert_eq!(SubscriptionStatus::Closed.to_string(), "CLOSED");
-        assert_eq!(
-            SubscriptionStatus::ChannelError.to_string(),
-            "CHANNEL_ERROR"
-        );
-    }
-
-    #[test]
-    fn channel_state_display() {
-        assert_eq!(ChannelState::Closed.to_string(), "closed");
-        assert_eq!(ChannelState::Joined.to_string(), "joined");
-        assert_eq!(ChannelState::Joining.to_string(), "joining");
-    }
-
-    #[test]
-    fn postgres_changes_event_serialization() {
-        assert_eq!(
-            serde_json::to_string(&PostgresChangesEvent::All).unwrap(),
-            "\"*\""
-        );
-        assert_eq!(
-            serde_json::to_string(&PostgresChangesEvent::Insert).unwrap(),
-            "\"INSERT\""
-        );
-        assert_eq!(
-            serde_json::to_string(&PostgresChangesEvent::Update).unwrap(),
-            "\"UPDATE\""
-        );
-        assert_eq!(
-            serde_json::to_string(&PostgresChangesEvent::Delete).unwrap(),
-            "\"DELETE\""
-        );
-    }
-
-    #[test]
-    fn realtime_config_defaults() {
-        let config = RealtimeConfig::new("http://localhost", "key");
-        assert_eq!(config.heartbeat_interval, Duration::from_secs(25));
-        assert_eq!(config.subscribe_timeout, Duration::from_secs(10));
-        assert_eq!(config.reconnect.intervals.len(), 4);
-    }
 }
 
 // ── Integration Tests (require local Supabase) ───────────────────────────────

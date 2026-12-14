@@ -43,6 +43,28 @@ let current: Option<Session> = auth.get_session().await?;
 let claims = auth.get_claims(None).await?.claims;
 ```
 
+## Session persistence and sync across tabs/processes
+
+`AuthClient` keeps the session in memory and mirrors it into a `SessionStore` on every sign-in, refresh and sign-out; `initialize()` (or the first `get_session()`) loads it again, so a restart or page reload resumes the signed-in user. Implementations:
+
+- `MemoryStore`: the default; forgets everything when dropped.
+- `FileStore`: a JSON file, behind the `file-store` feature (native only). Since 0.6.2 writes take an OS advisory lock on a sidecar `.<name>.lock` file next to the session file, so concurrent processes do not interleave writes.
+- `LocalStorageStore`: the browser's `localStorage` (wasm32).
+- Your own: implement `SessionStore` for a keychain or database.
+
+```rust
+use supabase_client_auth::{AuthClientOptions, FileStore, SupabaseClientAuthExt};
+
+let auth = client.auth_with_options(
+    AuthClientOptions::new().storage(FileStore::new("session.json")),
+)?;
+```
+
+A store that other clients write too reports `SessionStore::is_shared() == true` (`FileStore` and `LocalStorageStore` do) and turns on cross-tab mode. In that mode a commit guard protects refresh token rotation: a refresh result is checked against a fresh read of the storage and discarded if another tab or process replaced or cleared the session meanwhile, so a stale client never signs everyone out. Override the default either way with `AuthClientOptions::new().cross_tab(true)` or `.cross_tab(false)`; `auth.cross_tab()` reports the effective mode.
+
+- **Native, several processes:** there is no broadcast, so the commit guard keeps the shared file consistent and `auth.reload_session().await?` re-reads it to adopt what another process wrote (reported to subscribers as `SignedIn`, or `SignedOut` if the file was cleared).
+- **Browsers:** tabs of an origin are kept in sync through a `BroadcastChannel` named after the storage key (the message shape is supabase-js's, so supabase-js tabs interoperate), and a tab that becomes visible re-reads storage (`visibilitychange`); a hidden tab pauses auto-refresh.
+
 ## Third-party OAuth clients
 
 ```rust

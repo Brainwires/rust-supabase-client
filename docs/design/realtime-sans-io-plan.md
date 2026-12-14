@@ -1,6 +1,6 @@
 # Plan: Sans-IO core for supabase-client-realtime
 
-Status: draft, written while the 0.5.0 checks run. Starts after 0.5.0 is published.
+Status: shipped in 0.5.1; follow-ups done in 0.5.2 and 0.6.0
 Target release: 0.5.1 (no public API change; internal rewrite + tests).
 
 ## Why
@@ -164,16 +164,16 @@ changes come afterwards as normal changes. They use runtime options, never Cargo
 Cargo features unify across the dependency graph and must be purely additive.
 
 1. **Auto-connect on subscribe (realtime-js parity).** **Done:** opt-in in 0.5.2, the default in 0.6.0.
-   - Next minor release: an opt-in `RealtimeConfig::with_auto_connect(true)`. `subscribe()` while
+   - 0.5.2: added the opt-in `RealtimeConfig::with_auto_connect(true)`. `subscribe()` while
      Disconnected registers the channel, starts a connect, and joins once connected (the spec's
      original §3 semantics).
-   - 0.6.0: make it the default. **Done in 0.6.0** (`RealtimeConfig::new` / `default` set
+   - 0.6.0: made it the default. **Done in 0.6.0** (`RealtimeConfig::new` / `default` set
      `auto_connect = true`; `with_auto_connect(false)` opts out).
 2. **Token precedence: no change.** Client-wide (`set_auth` / session) beats per-channel, as realtime-js
    `setAuth` does. Document on `RealtimeChannel::update_access_token` that a client-wide token
    overwrites it at the next sync.
-3. **`ChannelState::Leaving`.** It is never observable after the rewrite. Deprecate it in the next minor
-   release; remove it in 0.6.0. **Done:** deprecated in 0.5.2, removed in 0.6.0.
+3. **`ChannelState::Leaving`.** It is never observable after the rewrite. It was deprecated in 0.5.2
+   and removed in 0.6.0. **Done:** deprecated in 0.5.2, removed in 0.6.0.
 4. **Redundant first token push.** The first heartbeat sync after a session slot is observed re-pushes the
    token that every channel already joined with (the old `synced_token` starts empty). Seed the synced
    token when joins go out. This changes observable frames, so update the hardening test that pins it.

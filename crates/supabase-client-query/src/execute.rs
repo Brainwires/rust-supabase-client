@@ -315,4 +315,271 @@ mod tests {
         parts.count = CountOption::Exact;
         assert_eq!(take_window_count(&parts, &mut []), None);
     }
+
+    // ---- bind_params (no database needed) ----
+    //
+    // `PgArguments` exposes only `len()`, but its `Debug` output lists the
+    // bound Postgres types in order and the encoded bytes. Each variant is
+    // compared against the Rust value it should be bound as.
+
+    fn expected(add: impl FnOnce(&mut PgArguments)) -> String {
+        let mut args = PgArguments::default();
+        add(&mut args);
+        format!("{args:?}")
+    }
+
+    fn bound(params: Vec<SqlParam>) -> PgArguments {
+        let mut store = ParamStore::new();
+        for p in params {
+            store.push(p);
+        }
+        bind_params(&store).unwrap()
+    }
+
+    #[test]
+    fn test_bind_params_binds_every_variant_as_its_postgres_type() {
+        use time::macros::{date, datetime, time};
+
+        let uuid = uuid::Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+        let ts = datetime!(2024-02-29 12:34:56.789);
+        let tstz = datetime!(2024-02-29 12:34:56 +02:00);
+        let d = date!(2024 - 02 - 29);
+        let t = time!(23:59:58.5);
+        let j = json!({"a": [1, "two", null]});
+        let cases: Vec<(SqlParam, &str, String)> = vec![
+            (
+                SqlParam::Null,
+                "Text",
+                expected(|a| a.add(Option::<String>::None).unwrap()),
+            ),
+            (
+                SqlParam::Bool(true),
+                "Bool",
+                expected(|a| a.add(true).unwrap()),
+            ),
+            (
+                SqlParam::I16(-7),
+                "Int2",
+                expected(|a| a.add(-7i16).unwrap()),
+            ),
+            (
+                SqlParam::I32(i32::MAX),
+                "Int4",
+                expected(|a| a.add(i32::MAX).unwrap()),
+            ),
+            (
+                SqlParam::I64(i64::MIN),
+                "Int8",
+                expected(|a| a.add(i64::MIN).unwrap()),
+            ),
+            (
+                SqlParam::F32(1.5),
+                "Float4",
+                expected(|a| a.add(1.5f32).unwrap()),
+            ),
+            (
+                SqlParam::F64(-0.25),
+                "Float8",
+                expected(|a| a.add(-0.25f64).unwrap()),
+            ),
+            (
+                SqlParam::Text("héllo 'x'".into()),
+                "Text",
+                expected(|a| a.add("héllo 'x'").unwrap()),
+            ),
+            (
+                SqlParam::Uuid(uuid),
+                "Uuid",
+                expected(|a| a.add(uuid).unwrap()),
+            ),
+            (
+                SqlParam::Timestamp(ts),
+                "Timestamp",
+                expected(|a| a.add(ts).unwrap()),
+            ),
+            (
+                SqlParam::TimestampTz(tstz),
+                "Timestamptz",
+                expected(|a| a.add(tstz).unwrap()),
+            ),
+            (SqlParam::Date(d), "Date", expected(|a| a.add(d).unwrap())),
+            (SqlParam::Time(t), "Time", expected(|a| a.add(t).unwrap())),
+            (
+                SqlParam::Json(j.clone()),
+                "Jsonb",
+                expected(|a| a.add(j.clone()).unwrap()),
+            ),
+            (
+                SqlParam::ByteArray(vec![0, 1, 255]),
+                "Bytea",
+                expected(|a| a.add(&[0u8, 1, 255][..]).unwrap()),
+            ),
+            (
+                SqlParam::TextArray(vec!["a".into(), "b,c".into()]),
+                "TextArray",
+                expected(|a| a.add(vec!["a".to_string(), "b,c".to_string()]).unwrap()),
+            ),
+            (
+                SqlParam::I32Array(vec![1, -2]),
+                "Int4Array",
+                expected(|a| a.add(vec![1i32, -2]).unwrap()),
+            ),
+            (
+                SqlParam::I64Array(vec![i64::MAX]),
+                "Int8Array",
+                expected(|a| a.add(vec![i64::MAX]).unwrap()),
+            ),
+        ];
+        for (param, type_name, want) in cases {
+            let label = format!("{param:?}");
+            let args = bound(vec![param]);
+            assert_eq!(args.len(), 1, "{label}");
+            let got = format!("{args:?}");
+            assert_eq!(got, want, "{label}");
+            assert!(
+                got.contains(&format!("PgTypeInfo({type_name})")),
+                "{label}: {got}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_bind_params_keeps_placeholder_order() {
+        // `$N` placeholders are 1-based positions in the store, so the
+        // arguments must be bound in exactly that order.
+        let mut store = ParamStore::new();
+        assert_eq!(store.push(SqlParam::I32(1)), 1);
+        assert_eq!(store.push(SqlParam::Text("a".into())), 2);
+        assert_eq!(store.push(SqlParam::Null), 3);
+        assert_eq!(store.push(SqlParam::Bool(false)), 4);
+        let args = bind_params(&store).unwrap();
+        assert_eq!(args.len(), 4);
+        let want = expected(|a| {
+            a.add(1i32).unwrap();
+            a.add("a").unwrap();
+            a.add(Option::<String>::None).unwrap();
+            a.add(false).unwrap();
+        });
+        assert_eq!(format!("{args:?}"), want);
+
+        // A different order binds differently.
+        let swapped = bound(vec![
+            SqlParam::Text("a".into()),
+            SqlParam::I32(1),
+            SqlParam::Null,
+            SqlParam::Bool(false),
+        ]);
+        assert_ne!(format!("{swapped:?}"), want);
+    }
+
+    #[test]
+    fn test_bind_params_empty_store() {
+        let args = bind_params(&ParamStore::new()).unwrap();
+        assert_eq!(args.len(), 0);
+        assert_eq!(format!("{args:?}"), expected(|_| {}));
+    }
+
+    #[test]
+    fn test_bind_params_matches_generated_placeholders() {
+        // The values pushed while generating SQL are bound one per `$N`.
+        let mut parts = SqlParts::new(SqlOperation::Select, "public", "t");
+        let mut store = ParamStore::new();
+        let a = store.push(SqlParam::Text("x".into()));
+        let b = store.push(SqlParam::I64(5));
+        parts.filters.push(crate::sql::FilterCondition::Comparison {
+            column: "name".into(),
+            operator: crate::sql::FilterOperator::Eq,
+            param_index: a,
+        });
+        parts.filters.push(crate::sql::FilterCondition::Comparison {
+            column: "id".into(),
+            operator: crate::sql::FilterOperator::Gt,
+            param_index: b,
+        });
+        let sql = parts.build_sql().unwrap();
+        assert_eq!(
+            sql,
+            r#"SELECT * FROM "public"."t" WHERE "name" = $1 AND "id" > $2"#
+        );
+        assert_eq!(bind_params(&store).unwrap().len(), 2);
+    }
+
+    // ---- execute_typed refusals and count rules (no database needed) ----
+
+    fn lazy_pool() -> PgPool {
+        // Never connects: every case below must be decided before any I/O.
+        sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused@127.0.0.1:1/none")
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_execute_typed_refuses_invalid_sql_before_connecting() {
+        let mut parts = SqlParts::new(SqlOperation::Delete, "public", "t");
+        parts
+            .filters
+            .push(crate::sql::FilterCondition::Invalid("bad column".into()));
+        let resp: SupabaseResponse<serde_json::Value> =
+            execute_typed(&lazy_pool(), &parts, &ParamStore::new()).await;
+        match resp.error {
+            Some(SupabaseError::QueryBuilder(msg)) => assert!(msg.contains("bad column"), "{msg}"),
+            other => panic!("expected QueryBuilder error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_take_window_count_only_for_plain_counted_selects() {
+        let row = || rows(vec![json!({"id": 1, "__count": 9})]);
+        let counted = |f: fn(&mut SqlParts)| {
+            let mut p = SqlParts::new(SqlOperation::Select, "public", "t");
+            p.count = CountOption::Exact;
+            f(&mut p);
+            p
+        };
+        // head(), explain() and non-select operations have no window column.
+        let mut data = row();
+        assert_eq!(
+            take_window_count(&counted(|p| p.head = true), &mut data),
+            None
+        );
+        assert!(data[0].contains_key(COUNT_COLUMN));
+        let mut data = row();
+        let explained = counted(|p| p.explain = Some(Default::default()));
+        assert_eq!(take_window_count(&explained, &mut data), None);
+        for op in [
+            SqlOperation::Insert,
+            SqlOperation::Update,
+            SqlOperation::Delete,
+            SqlOperation::Upsert,
+        ] {
+            let mut p = SqlParts::new(op, "public", "t");
+            p.count = CountOption::Exact;
+            let mut data = row();
+            assert_eq!(take_window_count(&p, &mut data), None, "{op:?}");
+        }
+        for opt in [CountOption::Planned, CountOption::Estimated] {
+            let mut p = SqlParts::new(SqlOperation::Select, "public", "t");
+            p.count = opt;
+            assert_eq!(take_window_count(&p, &mut row()), None, "{opt:?}");
+        }
+    }
+
+    #[test]
+    fn test_take_window_count_uses_first_integer_and_strips_every_row() {
+        let mut parts = SqlParts::new(SqlOperation::Select, "public", "t");
+        parts.count = CountOption::Exact;
+        // A non-integer value is skipped; the first integer wins.
+        let mut data = rows(vec![
+            json!({"id": 1, "__count": "nope"}),
+            json!({"id": 2, "__count": 12}),
+            json!({"id": 3, "__count": 99}),
+            json!({"id": 4}),
+        ]);
+        assert_eq!(take_window_count(&parts, &mut data), Some(12));
+        assert!(data.iter().all(|r| !r.contains_key(COUNT_COLUMN)));
+        assert_eq!(data.len(), 4);
+        // Rows without the column: no count.
+        let mut data = rows(vec![json!({"id": 1})]);
+        assert_eq!(take_window_count(&parts, &mut data), None);
+    }
 }

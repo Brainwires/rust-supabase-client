@@ -44,47 +44,6 @@ async fn cleanup_bucket(storage: &StorageClient, bucket_id: &str) {
     let _ = storage.delete_bucket(bucket_id).await;
 }
 
-// ─── Unit Tests (no server needed) ────────────────────────────
-
-#[cfg(test)]
-mod unit_tests {
-    use super::*;
-
-    #[test]
-    fn storage_client_new_ok() {
-        let client = StorageClient::new("https://example.supabase.co", "test-key");
-        assert!(client.is_ok());
-    }
-
-    #[test]
-    fn storage_client_base_url() {
-        let client = StorageClient::new("https://example.supabase.co", "test-key").unwrap();
-        assert_eq!(client.base_url().path(), "/storage/v1");
-    }
-
-    #[test]
-    fn public_url_construction() {
-        let client = StorageClient::new("https://example.supabase.co", "test-key").unwrap();
-        let api = client.from("avatars");
-        let url = api.get_public_url("folder/photo.png");
-        assert_eq!(
-            url,
-            "https://example.supabase.co/storage/v1/object/public/avatars/folder/photo.png"
-        );
-    }
-
-    #[test]
-    fn public_url_nested_path() {
-        let client = StorageClient::new("https://example.supabase.co", "test-key").unwrap();
-        let api = client.from("docs");
-        let url = api.get_public_url("a/b/c/file.pdf");
-        assert_eq!(
-            url,
-            "https://example.supabase.co/storage/v1/object/public/docs/a/b/c/file.pdf"
-        );
-    }
-}
-
 // ─── Integration Tests (require local Supabase) ──────────────
 
 #[cfg(test)]

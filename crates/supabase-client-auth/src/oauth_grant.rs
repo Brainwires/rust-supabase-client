@@ -461,6 +461,9 @@ pub(crate) struct GrantInner {
     /// The guard of the `AuthClient` the grant was built from, if any: the
     /// grant's rotations are recorded there too.
     guard: Option<Arc<OAuthSpentGuard>>,
+    /// Total timeout of one refresh request when the transport has none
+    /// (`REFRESH_REQUEST_TIMEOUT`; shortened by the unit tests).
+    refresh_timeout: Duration,
 }
 
 impl Drop for GrantInner {
@@ -573,7 +576,10 @@ impl ManagedOAuthGrant {
     /// `setNeedsTokenRefresh`). Cleared by the next refresh or
     /// [`set_tokens`](Self::set_tokens).
     ///
-    /// On native targets this must be called from within a Tokio runtime.
+    /// On native targets the grant's driver task is spawned on the Tokio
+    /// runtime of the first operation, so this should be called from within
+    /// one; outside one the flag is still set and the task starts with the
+    /// first operation made inside a runtime.
     pub fn invalidate(&self) {
         token_driver::step_detached(&self.inner, |op| Command::Invalidate { op });
     }
@@ -659,6 +665,8 @@ pub struct ManagedOAuthGrantBuilder {
     backend: Backend,
     refresh_margin: Duration,
     auto_refresh: Option<AutoRefreshConfig>,
+    /// The unit tests' override of `REFRESH_REQUEST_TIMEOUT`.
+    refresh_timeout: Option<Duration>,
 }
 
 impl fmt::Debug for ManagedOAuthGrantBuilder {
@@ -689,7 +697,15 @@ impl ManagedOAuthGrantBuilder {
             backend: Backend::None,
             refresh_margin: DEFAULT_GRANT_REFRESH_MARGIN,
             auto_refresh: None,
+            refresh_timeout: None,
         }
+    }
+
+    /// Shorten the refresh request timeout (the unit tests' stalled server).
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn refresh_timeout(mut self, timeout: Duration) -> Self {
+        self.refresh_timeout = Some(timeout);
+        self
     }
 
     /// The client secret of a confidential client. Public clients have
@@ -827,6 +843,9 @@ impl ManagedOAuthGrantBuilder {
             backend: self.backend,
             events,
             guard,
+            refresh_timeout: self
+                .refresh_timeout
+                .unwrap_or(crate::client::REFRESH_REQUEST_TIMEOUT),
         });
         if let Some(tokens) = self.tokens {
             inner.driver.seed(tokens.into_set());
@@ -923,27 +942,33 @@ struct GrantRequest {
     /// The tokens being refreshed: their scope / ID token are carried over
     /// when the response omits them.
     previous: Option<OAuthTokens>,
+    /// See `GrantInner::refresh_timeout`.
+    refresh_timeout: Duration,
 }
 
 impl GrantRequest {
     /// `POST /oauth/token` `grant_type=refresh_token`, the client
     /// authenticated with its method (with [`OAuthClientAuth::Post`] the
-    /// request of [`AuthClient::oauth_token_refresh`]).
+    /// request of [`AuthClient::oauth_token_refresh`]), within
+    /// `refresh_timeout` unless the transport has a total timeout of its
+    /// own (see `crate::client::REFRESH_REQUEST_TIMEOUT`).
     async fn send(&self, refresh_token: &str) -> Result<OAuthTokenResponse, AuthError> {
         let form = vec![
             ("grant_type", "refresh_token".to_string()),
             ("refresh_token", refresh_token.to_string()),
         ];
-        let resp = token_request(
+        let mut request = token_request(
             &self.http,
             self.token_url.clone(),
             form,
             &self.client_id,
             self.client_secret.as_deref(),
             self.client_auth,
-        )?
-        .send()
-        .await?;
+        )?;
+        if self.http.timeout().is_none() {
+            request = request.timeout(self.refresh_timeout);
+        }
+        let resp = request.send().await?;
         let status = resp.status().as_u16();
         if status >= 400 {
             return Err(parse_token_error(status, resp).await);
@@ -997,6 +1022,7 @@ impl TokenIo for GrantInner {
             client_auth: self.client_auth,
             guard: self.guard.clone(),
             previous,
+            refresh_timeout: self.refresh_timeout,
         };
         Box::pin(async move { request.run(refresh_token).await })
     }
@@ -1064,5 +1090,53 @@ impl TokenIo for GrantInner {
             }
         };
         let _ = self.events.send(event);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))] // tokio / wiremock: native-only dev-dependencies
+mod tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// A `/oauth/token` that never answers used to hold the grant's
+    /// single-flight refresh, and with it every `access_token()`, for as
+    /// long as the server kept the connection open: the refresh request now
+    /// has a total timeout when the transport has none, and timing out is
+    /// transient (the tokens are kept, the grant is not revoked).
+    #[tokio::test]
+    async fn stalled_refresh_times_out_as_a_transient_failure() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/oauth/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({
+                        "access_token": "at1", "token_type": "bearer",
+                        "expires_in": 3600, "refresh_token": "rt1",
+                    }))
+                    .set_delay(Duration::from_secs(30)),
+            )
+            .mount(&server)
+            .await;
+        let expired = OAuthTokens::new("at0", "rt0")
+            .expires_in(3600)
+            .expires_at(crate::client::now_secs() - 10);
+        let grant = ManagedOAuthGrant::builder(server.uri(), "client-1")
+            .client_secret("secret-1")
+            .tokens(expired)
+            .refresh_timeout(Duration::from_millis(200))
+            .build()
+            .unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(10), grant.access_token())
+            .await
+            .expect("access_token must not hang on a stalled refresh");
+        assert!(
+            matches!(&result, Err(AuthError::Http(e)) if e.is_timeout()),
+            "{result:?}"
+        );
+        assert!(!grant.is_revoked());
+        assert_eq!(grant.tokens().await.unwrap().refresh_token, "rt0");
     }
 }

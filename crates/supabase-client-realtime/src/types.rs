@@ -667,6 +667,7 @@ mod tests {
         assert_eq!(config.subscribe_timeout, Duration::from_secs(10));
         assert_eq!(config.connect_timeout, Duration::from_secs(10));
         assert_eq!(config.send_timeout, Duration::from_secs(10));
+        assert_eq!(config.reconnect.intervals.len(), 4);
         assert!(config.headers.is_empty());
 
         let reconnect = ReconnectConfig {

@@ -1,5 +1,6 @@
 .PHONY: test coverage coverage-html coverage-lcov coverage-summary clean-coverage \
-       wasm wasm-web wasm-node clean-wasm wasm-test wasm-test-only wasm-test-machine \
+       wasm wasm-web wasm-node clean-wasm wasm-test wasm-test-deps wasm-test-only wasm-test-machine \
+       wasm-test-realtime-transport \
        wasm-test-auth-machine wasm-test-browser test-machine-proptest test-auth-machine-proptest \
        ci-offline fmt-check clippy clippy-wasm test-offline test-offline-integration docs \
        coverage-ci deny audit \
@@ -64,12 +65,17 @@ wasm-node:
 # Build both WASM targets
 wasm: wasm-web wasm-node
 
+# The Node test harness's dev dependencies (`ws`, for the mock realtime
+# server), from tests/wasm-node/package-lock.json.
+wasm-test-deps:
+	npm ci --prefix tests/wasm-node --ignore-scripts --no-audit --no-fund
+
 # Build WASM for Node.js and run integration tests
-wasm-test: wasm-node
+wasm-test: wasm-node wasm-test-deps
 	node --test tests/wasm-node/*.test.js
 
 # Run WASM integration tests only (assumes pkg/node/ already built)
-wasm-test-only:
+wasm-test-only: wasm-test-deps
 	node --test tests/wasm-node/*.test.js
 
 # The realtime machine's deterministic scenario tests on wasm32, under Node
@@ -83,6 +89,24 @@ wasm-test-machine:
 	CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$(WASM_BINDGEN_TEST_RUNNER) \
 		cargo test --locked --target wasm32-unknown-unknown \
 		-p supabase-client-realtime --all-features --lib machine
+
+# The real RealtimeClient over the wasm transport (web_sys::WebSocket on
+# Node's global WebSocket) against the mock Phoenix server
+# (tests/wasm-node/phoenix-mock-server.js, needs `ws`: wasm-test-deps). The
+# mock listens on a free port; its URL is baked into the test at compile time
+# (REALTIME_MOCK_URL, wasm cannot read the environment) and the mock is
+# killed however the test ends. Same runner requirements as above.
+wasm-test-realtime-transport: wasm-test-deps
+	@dir=$$(mktemp -d); \
+	node tests/wasm-node/phoenix-mock-server.js --url-file "$$dir/url" & pid=$$!; \
+	trap 'kill $$pid 2>/dev/null; wait $$pid 2>/dev/null; rm -rf "$$dir"' EXIT INT TERM; \
+	for i in $$(seq 1 100); do [ -s "$$dir/url" ] && break; \
+		kill -0 $$pid 2>/dev/null || { echo "mock server exited" >&2; exit 1; }; sleep 0.1; done; \
+	[ -s "$$dir/url" ] || { echo "mock server did not start" >&2; exit 1; }; \
+	REALTIME_MOCK_URL=$$(cat "$$dir/url") \
+	CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$(WASM_BINDGEN_TEST_RUNNER) \
+		cargo test --locked --target wasm32-unknown-unknown \
+		-p supabase-client-realtime --all-features --test wasm_transport
 
 # The same for the auth crate's wasm32 unit tests: the token machine's
 # scenario tests plus the cross-tab component's (`cross_tab`,

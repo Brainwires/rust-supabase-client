@@ -36,37 +36,6 @@ fn should_skip() -> bool {
     std::env::var("SKIP_FUNCTIONS_TESTS").is_ok()
 }
 
-// ─── Unit Tests (no server needed) ────────────────────────────
-
-#[cfg(test)]
-mod unit_tests {
-    use super::*;
-
-    #[test]
-    fn functions_client_new_ok() {
-        let client = FunctionsClient::new("https://example.supabase.co", "test-key");
-        assert!(client.is_ok());
-    }
-
-    #[test]
-    fn functions_client_base_url() {
-        let client = FunctionsClient::new("https://example.supabase.co", "test-key").unwrap();
-        assert_eq!(client.base_url().path(), "/functions/v1");
-    }
-
-    #[test]
-    fn invoke_options_builder_chain() {
-        let opts = InvokeOptions::new()
-            .body(serde_json::json!({"test": true}))
-            .method(HttpMethod::Put)
-            .header("x-test", "value")
-            .region(FunctionRegion::UsEast1)
-            .authorization("Bearer custom-token");
-        // Builder chain compiles and returns InvokeOptions
-        let _ = opts;
-    }
-}
-
 // ─── Integration Tests ────────────────────────────────────────
 
 #[tokio::test]

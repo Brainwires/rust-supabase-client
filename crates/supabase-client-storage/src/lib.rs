@@ -5,10 +5,14 @@
 //!
 //! # Usage
 //!
-//! ```ignore
-//! use supabase_client_sdk::prelude::*;
+//! ```no_run
+//! use supabase_client_core::{SupabaseClient, SupabaseConfig};
+//! use supabase_client_storage::{BucketOptions, FileOptions, SupabaseClientStorageExt};
 //!
-//! let client = SupabaseClient::new(config).await?;
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! # let data: Vec<u8> = Vec::new();
+//! let config = SupabaseConfig::new("https://your-project.supabase.co", "your-anon-key");
+//! let client = SupabaseClient::new(config)?;
 //! let storage = client.storage()?;
 //!
 //! // Bucket operations
@@ -19,6 +23,7 @@
 //! let file_api = storage.from("photos");
 //! file_api.upload("photo.png", data, FileOptions::new().content_type("image/png")).await?;
 //! let bytes = file_api.download("photo.png").await?;
+//! # Ok(()) }
 //! ```
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
@@ -64,13 +69,16 @@ use supabase_client_core::SupabaseClient;
 /// Extension trait to create a [`StorageClient`] from a [`SupabaseClient`].
 ///
 /// # Example
-/// ```ignore
-/// use supabase_client_sdk::prelude::*;
+/// ```no_run
+/// use supabase_client_core::{SupabaseClient, SupabaseConfig};
 /// use supabase_client_storage::SupabaseClientStorageExt;
 ///
-/// let client = SupabaseClient::new(config).await?;
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// let config = SupabaseConfig::new("https://your-project.supabase.co", "your-anon-key");
+/// let client = SupabaseClient::new(config)?;
 /// let storage = client.storage()?;
 /// let buckets = storage.list_buckets().await?;
+/// # Ok(()) }
 /// ```
 pub trait SupabaseClientStorageExt {
     /// Create a [`StorageClient`] from the client's configuration.

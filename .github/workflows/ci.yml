@@ -303,6 +303,12 @@ jobs:
           tool: wasm-bindgen@${{ steps.wasm_bindgen.outputs.version }}
       - name: Realtime machine scenarios on wasm32
         run: make wasm-test-machine
+      # The real RealtimeClient over the wasm transport against the mock
+      # Phoenix server (tests/wasm-node/phoenix-mock-server.js), which the
+      # target starts on a free port and stops afterwards.
+      - name: Realtime wasm transport against a mock Phoenix server
+        if: ${{ !cancelled() }}
+        run: make wasm-test-realtime-transport
       - name: Auth token machine and cross-tab scenarios on wasm32
         if: ${{ !cancelled() }}
         run: make wasm-test-auth-machine

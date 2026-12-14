@@ -965,3 +965,275 @@ fn clear_during_an_unknown_token_refresh_of_a_revoked_grant_fails_with_grant_rev
     assert!(h.m.is_revoked());
     h.assert_all_ops_completed_once();
 }
+
+/// Proptest regression (seed `e4e04d70…`): `refresh_session(RX)` with
+/// nothing held takes the unknown arm with a `None` start (auth-js's `null`
+/// snapshot: no guard for the request window). Its result `A2`/`R2` is
+/// persisted first; a store of `A3`/`R3` lands while that persist is out,
+/// and its `Persist` is the last write of the key. When `persisted(Ok)` of
+/// `A2` arrives the result is discarded: memory keeps `A3`, as storage
+/// does, and no `GrantRefreshed(A2)` is reported. Before, the result was
+/// installed over the store, so memory held `A2` while storage held `A3`.
+#[test]
+fn store_during_the_persist_of_an_unknown_token_result_with_nothing_held_discards_it() {
+    let mut h = Harness::grants();
+    let r = h.refresh_with("RX");
+    h.expect_load();
+    h.loaded(Ok(None));
+    h.expect_refresh("RX");
+    h.expect_nothing();
+    h.refresh_ok(grant("A2", "R2", Some(FAR_FUTURE)));
+    h.expect_persist_some("A2");
+    h.expect_nothing();
+    h.grant_store_ok(grant("A3", "R3", Some(FAR_FUTURE)));
+    assert_eq!(storage_access(&h).as_deref(), Some("A3"));
+
+    h.persisted(Ok(()));
+    assert_eq!(h.expect_tokens(r).access_token, "A3");
+    h.expect_nothing();
+    assert_eq!(h.stored_access().as_deref(), Some("A3"));
+    assert_eq!(storage_access(&h).as_deref(), Some("A3"));
+    assert!(h.m.held().is_none(), "a discarded result is not held");
+    assert!(h.m.flight().is_none());
+    assert!(
+        !h.events.iter().any(|e| e == "GrantRefreshed(A2)"),
+        "the discarded result is not reported: {:?}",
+        h.events
+    );
+    assert!(!h.m.is_spent("RX"), "the store started a new chain");
+    assert_eq!(h.refreshes, ["RX"]);
+    h.assert_all_ops_completed_once();
+}
+
+/// The stored-chain analogue: `refresh_session(R1)` on the stored chain,
+/// a store of `A3`/`R3` while the result's persist is out. `commit_result`
+/// finds `R1` replaced and keeps the newer tokens: memory and storage both
+/// hold `A3`, and no `GrantRefreshed(A2)` is reported.
+#[test]
+fn store_during_the_persist_of_a_stored_chain_result_keeps_the_store() {
+    let mut h = Harness::grants();
+    h.grant_store_ok(grant("A1", "R1", Some(0)));
+    let r = h.refresh_with("R1");
+    h.expect_refresh("R1");
+    h.refresh_ok(grant("A2", "R2", Some(FAR_FUTURE)));
+    h.expect_persist_some("A2");
+    h.expect_nothing();
+    h.grant_store_ok(grant("A3", "R3", Some(FAR_FUTURE)));
+
+    h.persisted(Ok(()));
+    assert_eq!(h.expect_tokens(r).access_token, "A3");
+    h.expect_nothing();
+    assert_eq!(h.stored_access().as_deref(), Some("A3"));
+    assert_eq!(storage_access(&h).as_deref(), Some("A3"));
+    assert!(h.m.held().is_none());
+    assert!(
+        !h.events.iter().any(|e| e == "GrantRefreshed(A2)"),
+        "the replaced chain's result is not reported: {:?}",
+        h.events
+    );
+    assert_eq!(h.refreshes, ["R1"]);
+    h.assert_all_ops_completed_once();
+}
+
+/// The null-snapshot rule still holds for the request window: with nothing
+/// held when `refresh_session(RX)` was sent, a store during the request
+/// does not discard the result. The store happened before the result's
+/// `Persist`, so that persist is the last write and the result is
+/// installed (memory and storage both hold `A2`).
+#[test]
+fn store_during_an_unknown_token_request_with_nothing_held_installs_the_result() {
+    let mut h = Harness::grants();
+    let r = h.refresh_with("RX");
+    h.expect_load();
+    h.loaded(Ok(None));
+    h.expect_refresh("RX");
+    h.grant_store_ok(grant("A3", "R3", Some(FAR_FUTURE)));
+    h.refresh_ok(grant("A2", "R2", Some(FAR_FUTURE)));
+    h.expect_persist_some("A2");
+    h.expect_nothing();
+
+    h.persisted(Ok(()));
+    h.expect_grant_refreshed("A2");
+    assert_eq!(h.expect_tokens(r).access_token, "A2");
+    h.expect_nothing();
+    assert_eq!(h.stored_access().as_deref(), Some("A2"));
+    assert_eq!(storage_access(&h).as_deref(), Some("A2"));
+    assert!(h.m.is_spent("RX"));
+    h.assert_all_ops_completed_once();
+}
+
+/// Proptest regression (seed `cc6dbb5d…`): the unknown arm's result
+/// `A2`/`R2` (nothing held, the first load failed) is persisted, and a lazy
+/// load issued while that persist is out reads the record back and
+/// installs it. The load emits no `Persist`, so the result's persist is
+/// still the last write: `persisted(Ok)` commits it and remembers `RX` as
+/// spent.
+#[test]
+fn an_unknown_token_result_read_back_by_the_lazy_load_is_committed() {
+    let mut h = Harness::grants();
+    let r = h.refresh_with("RX");
+    h.expect_load();
+    h.loaded(Err(AuthError::Storage("unavailable".to_string())));
+    h.expect_refresh("RX");
+    h.refresh_ok(grant("A2", "R2", Some(FAR_FUTURE)));
+    let record = h.expect_persist_some("A2");
+    h.expect_nothing();
+
+    let get = h.get_session();
+    h.expect_load();
+    h.loaded(Ok(Some(record)));
+    assert_eq!(
+        h.expect_current(get)
+            .expect("the loaded tokens")
+            .access_token,
+        "A2"
+    );
+    h.expect_nothing();
+    assert!(!h.m.is_spent("RX"));
+
+    h.persisted(Ok(()));
+    h.expect_grant_refreshed("A2");
+    assert_eq!(h.expect_tokens(r).access_token, "A2");
+    h.expect_nothing();
+    assert_eq!(h.stored_access().as_deref(), Some("A2"));
+    assert_eq!(storage_access(&h).as_deref(), Some("A2"));
+    assert!(h.m.is_spent("RX"), "RX was rotated into the held R2");
+    h.assert_all_ops_completed_once();
+}
+
+/// Proptest regression (seed `344ece2a…`): the unknown arm's result
+/// `A2`/`R2` (nothing held, the first load failed) is persisted; a lazy
+/// load issued under that persist finds an unreadable value (read before
+/// the persist landed) and, with nothing held, removes it. That
+/// `Persist(None)` is the last write: `persisted(Ok)` of `A2` is
+/// superseded and the result discarded. Memory and storage both hold
+/// nothing, and no `GrantRefreshed(A2)` is reported.
+#[test]
+fn a_removal_of_unreadable_storage_during_the_persist_of_an_unknown_token_result_discards_it() {
+    let mut h = Harness::grants();
+    let r = h.refresh_with("RX");
+    h.expect_load();
+    h.loaded(Err(AuthError::Storage("unavailable".to_string())));
+    h.expect_refresh("RX");
+    h.refresh_ok(grant("A2", "R2", Some(FAR_FUTURE)));
+    h.expect_persist_some("A2");
+    h.expect_nothing();
+
+    let get = h.get_session();
+    h.expect_load();
+    h.loaded(Ok(Some("{not json".to_string())));
+    h.expect_persist_none();
+    assert!(h.expect_current(get).is_none());
+    h.expect_nothing();
+    assert!(h.storage.is_none());
+
+    h.persisted(Ok(()));
+    assert!(matches!(h.expect_complete_err(r), AuthError::NoSession));
+    h.expect_nothing();
+    assert!(h.m.tokens().is_none(), "not installed over the removal");
+    assert!(h.m.held().is_none());
+    assert!(h.storage.is_none());
+    assert!(
+        !h.events.iter().any(|e| e == "GrantRefreshed(A2)"),
+        "the superseded result is not reported: {:?}",
+        h.events
+    );
+    h.assert_all_ops_completed_once();
+}
+
+/// A store that keeps the chain's refresh token (`A1b`/`R1`) lands while
+/// the stored chain's result `A2`/`R2` is being persisted: the store's
+/// `Persist` supersedes the result's, so the result is not committed (the
+/// caller gets `A1b`, which memory and storage hold). The server has
+/// rotated `R1`, so it is remembered as spent and `A2`/`R2` is held as its
+/// successor: the next refresh of the chain persists `A2` again instead of
+/// sending the dead `R1`.
+#[test]
+fn a_same_chain_store_during_the_persist_of_a_stored_chain_result_holds_the_result() {
+    let mut h = Harness::grants();
+    h.grant_store_ok(grant("A1", "R1", Some(0)));
+    let a = h.access_token();
+    h.expect_refresh("R1");
+    h.refresh_ok(grant("A2", "R2", Some(FAR_FUTURE)));
+    h.expect_persist_some("A2");
+    h.expect_nothing();
+    h.grant_store_ok(grant("A1b", "R1", Some(FAR_FUTURE)));
+
+    h.persisted(Ok(()));
+    assert_eq!(h.expect_access_token(a), "A1b");
+    h.expect_nothing();
+    assert_eq!(h.stored_access().as_deref(), Some("A1b"));
+    assert_eq!(storage_access(&h).as_deref(), Some("A1b"));
+    assert!(
+        !h.events.iter().any(|e| e == "GrantRefreshed(A2)"),
+        "the superseded result is not reported: {:?}",
+        h.events
+    );
+    assert!(h.m.is_spent("R1"));
+    assert_eq!(
+        h.m.held()
+            .map(|held| held.set.access_token.clone())
+            .as_deref(),
+        Some("A2")
+    );
+
+    // The next refresh of the chain persists the held successor; `R1` is
+    // never sent again.
+    let r = h.refresh_current();
+    h.expect_persist_some("A2");
+    h.expect_nothing();
+    h.persisted(Ok(()));
+    h.expect_grant_refreshed("A2");
+    assert_eq!(h.expect_tokens(r).access_token, "A2");
+    h.expect_nothing();
+    assert_eq!(h.stored_access().as_deref(), Some("A2"));
+    assert_eq!(storage_access(&h).as_deref(), Some("A2"));
+    assert!(h.m.held().is_none());
+    assert_eq!(h.refreshes, ["R1"]);
+    h.assert_all_ops_completed_once();
+}
+
+/// Proptest regression (seed `ceae4cc9…`): tokens stored while the first
+/// load is out are written by their own `Persist`, which the unreadable
+/// value the load then returns may predate. The value is not removed (no
+/// `Persist(None)` wiping the store's write): a refresh result persisted
+/// meanwhile stays the last write and is committed.
+#[test]
+fn an_unreadable_load_with_a_grant_held_removes_nothing() {
+    let mut h = Harness::grants();
+    let get = h.get_session();
+    h.expect_load();
+    let start = h.start_auto(auto_config(ms(1), secs(8), 0));
+    h.expect_unit(start);
+    // Stored while the load is out; expired, so the first tick refreshes.
+    h.grant_store_ok(grant("A1", "R1", Some(0)));
+    h.tick();
+    h.expect_refresh("R1");
+    h.refresh_ok(grant("A2", "R2", Some(FAR_FUTURE)));
+    h.expect_persist_some("A2");
+    h.expect_nothing();
+
+    // No `Persist(None)`; the `get_session()` waits behind the refresh of
+    // the (expired) held grant.
+    h.loaded(Ok(Some("{not json".to_string())));
+    h.expect_nothing();
+    assert_eq!(h.stored_access().as_deref(), Some("A1"));
+    assert_eq!(storage_access(&h).as_deref(), Some("A2"));
+
+    h.persisted(Ok(()));
+    h.expect_grant_refreshed("A2");
+    h.expect_current_access(get, "A2");
+    h.expect_nothing();
+    assert_eq!(h.stored_access().as_deref(), Some("A2"));
+    assert_eq!(storage_access(&h).as_deref(), Some("A2"));
+    assert!(h.m.is_spent("R1"));
+    h.assert_all_ops_completed_once();
+}
+
+/// The access token of the grant the fake store holds (the last `Persist`).
+fn storage_access(h: &Harness) -> Option<String> {
+    let raw = h.storage.as_deref()?;
+    let set = crate::token_machine::TokenSet::from_stored_json(TokenKind::OAuthGrant, raw)
+        .expect("a readable grant record");
+    Some(set.access_token)
+}

@@ -5,10 +5,13 @@
 //!
 //! # Usage
 //!
-//! ```ignore
-//! use supabase_client_sdk::prelude::*;
+//! ```no_run
+//! use supabase_client_auth::SupabaseClientAuthExt;
+//! use supabase_client_core::{SupabaseClient, SupabaseConfig};
 //!
-//! let client = SupabaseClient::new(config).await?;
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! let config = SupabaseConfig::new("https://your-project.supabase.co", "your-anon-key");
+//! let client = SupabaseClient::new(config)?;
 //! let auth = client.auth()?;
 //!
 //! // Sign up
@@ -23,6 +26,7 @@
 //! // Admin operations (requires service_role key)
 //! let admin = auth.admin();
 //! let users = admin.list_users(None, None).await?;
+//! # Ok(()) }
 //! ```
 //!
 //! # Sessions
@@ -116,13 +120,16 @@ use supabase_client_core::{ClientBuilder, SupabaseClient};
 /// Extension trait to create an [`AuthClient`] from a [`SupabaseClient`].
 ///
 /// # Example
-/// ```ignore
-/// use supabase_client_sdk::prelude::*;
+/// ```no_run
 /// use supabase_client_auth::SupabaseClientAuthExt;
+/// use supabase_client_core::{SupabaseClient, SupabaseConfig};
 ///
-/// let client = SupabaseClient::new(config).await?;
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// let config = SupabaseConfig::new("https://your-project.supabase.co", "your-anon-key");
+/// let client = SupabaseClient::new(config)?;
 /// let auth = client.auth()?;
 /// let session = auth.sign_in_with_password_email("user@example.com", "pass").await?;
+/// # Ok(()) }
 /// ```
 pub trait SupabaseClientAuthExt {
     /// The [`AuthClient`] for this `SupabaseClient`, created on first use.
