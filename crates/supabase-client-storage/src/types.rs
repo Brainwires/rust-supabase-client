@@ -152,6 +152,91 @@ pub struct FileObject {
     /// Object metadata (e.g. size, MIME type, ETag); `None` for folders.
     #[serde(default)]
     pub metadata: Option<serde_json::Value>,
+    /// Object version id, for versioned buckets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// When this version was archived (ISO 8601), for noncurrent versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
+    /// Whether this entry is a delete marker rather than a real object version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_delete_marker: Option<bool>,
+    /// Whether this object was created while the bucket had versioning enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_versioned: Option<bool>,
+}
+
+/// Controls whether noncurrent object versions or delete markers are included
+/// in listing results (`noncurrentVersions` / `deleteMarkers`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum VersionFilter {
+    /// Exclude matching entries (the server default).
+    Exclude,
+    /// Include matching entries alongside current objects.
+    Include,
+    /// Return only matching entries.
+    Only,
+}
+
+/// An entry accepted by
+/// [`StorageBucketApi::remove_entries`](crate::StorageBucketApi::remove_entries):
+/// either a plain object path (removes the current version) or a specific
+/// `(path, version_id)` pair in a versioned bucket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DeleteObjectEntry {
+    /// Remove the object at `path` (current version; creates a delete marker on
+    /// versioned buckets).
+    Path(String),
+    /// Permanently remove a specific object version (current or archived).
+    Version {
+        /// Object path within the bucket.
+        path: String,
+        /// Exact version id to remove (`versionId`).
+        version_id: String,
+    },
+}
+
+impl DeleteObjectEntry {
+    /// Remove the current object at `path`.
+    pub fn path(path: impl Into<String>) -> Self {
+        Self::Path(path.into())
+    }
+
+    /// Remove the specific `version_id` of the object at `path`.
+    pub fn version(path: impl Into<String>, version_id: impl Into<String>) -> Self {
+        Self::Version {
+            path: path.into(),
+            version_id: version_id.into(),
+        }
+    }
+}
+
+impl From<&str> for DeleteObjectEntry {
+    fn from(path: &str) -> Self {
+        Self::Path(path.to_string())
+    }
+}
+
+impl From<String> for DeleteObjectEntry {
+    fn from(path: String) -> Self {
+        Self::Path(path)
+    }
+}
+
+/// Byte progress reported during an upload or download
+/// (`storage.file_buckets.transfer_progress`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TransferProgress {
+    /// Bytes transferred so far for this request.
+    pub bytes_transferred: u64,
+    /// Total byte length when known before the first byte (or from a 2xx
+    /// response's `Content-Length` without transparent `Content-Encoding`
+    /// decoding), otherwise `None`.
+    pub total_bytes: Option<u64>,
 }
 
 /// Options for file upload/update.
@@ -421,6 +506,15 @@ pub struct SearchOptions {
     /// Only return entries whose name matches this search text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<String>,
+    /// Controls whether noncurrent object versions are included (`noncurrentVersions`).
+    #[serde(skip_serializing_if = "Option::is_none", rename = "noncurrentVersions")]
+    pub noncurrent_versions: Option<VersionFilter>,
+    /// Controls whether delete markers are included (`deleteMarkers`).
+    #[serde(skip_serializing_if = "Option::is_none", rename = "deleteMarkers")]
+    pub delete_markers: Option<VersionFilter>,
+    /// When `true`, only return entries whose key exactly matches the prefix (`exactMatch`).
+    #[serde(skip_serializing_if = "Option::is_none", rename = "exactMatch")]
+    pub exact_match: Option<bool>,
 }
 
 impl SearchOptions {
@@ -450,6 +544,24 @@ impl SearchOptions {
     /// Filter entries by name search text.
     pub fn search(mut self, search: &str) -> Self {
         self.search = Some(search.to_string());
+        self
+    }
+
+    /// Control whether noncurrent object versions are included.
+    pub fn noncurrent_versions(mut self, filter: VersionFilter) -> Self {
+        self.noncurrent_versions = Some(filter);
+        self
+    }
+
+    /// Control whether delete markers are included.
+    pub fn delete_markers(mut self, filter: VersionFilter) -> Self {
+        self.delete_markers = Some(filter);
+        self
+    }
+
+    /// Require keys to match the prefix exactly.
+    pub fn exact_match(mut self, exact: bool) -> Self {
+        self.exact_match = Some(exact);
         self
     }
 }
@@ -772,6 +884,15 @@ pub struct SearchV2Options {
     /// Sort order of the listing.
     #[serde(rename = "sortBy", skip_serializing_if = "Option::is_none")]
     pub sort_by: Option<SortByV2>,
+    /// Controls whether noncurrent object versions are included (`noncurrentVersions`).
+    #[serde(rename = "noncurrentVersions", skip_serializing_if = "Option::is_none")]
+    pub noncurrent_versions: Option<VersionFilter>,
+    /// Controls whether delete markers are included (`deleteMarkers`).
+    #[serde(rename = "deleteMarkers", skip_serializing_if = "Option::is_none")]
+    pub delete_markers: Option<VersionFilter>,
+    /// When `true`, only return entries whose key exactly matches `prefix` (`exactMatch`).
+    #[serde(rename = "exactMatch", skip_serializing_if = "Option::is_none")]
+    pub exact_match: Option<bool>,
 }
 
 impl SearchV2Options {
@@ -809,6 +930,24 @@ impl SearchV2Options {
         self.sort_by = Some(SortByV2::new(column).order(order));
         self
     }
+
+    /// Control whether noncurrent object versions are included.
+    pub fn noncurrent_versions(mut self, filter: VersionFilter) -> Self {
+        self.noncurrent_versions = Some(filter);
+        self
+    }
+
+    /// Control whether delete markers are included.
+    pub fn delete_markers(mut self, filter: VersionFilter) -> Self {
+        self.delete_markers = Some(filter);
+        self
+    }
+
+    /// Require keys to match `prefix` exactly.
+    pub fn exact_match(mut self, exact: bool) -> Self {
+        self.exact_match = Some(exact);
+        self
+    }
 }
 
 /// An object entry in a [`SearchV2Result`].
@@ -838,6 +977,15 @@ pub struct SearchV2Object {
     /// Object version id, for versioned buckets.
     #[serde(default)]
     pub version: Option<String>,
+    /// When this version was archived (ISO 8601), for noncurrent versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
+    /// Whether this entry is a delete marker rather than a real object version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_delete_marker: Option<bool>,
+    /// Whether this object was created while the bucket had versioning enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_versioned: Option<bool>,
 }
 
 /// A folder (common prefix) entry in a [`SearchV2Result`].

@@ -249,7 +249,7 @@ pub async fn send_with_retry(
 /// A pseudo-random fraction in `[0, 1)`. Not cryptographic: it only spreads
 /// retry times out. Seeded once from the std hasher's per-process randomness
 /// and advanced atomically, so concurrent callers never draw the same step.
-fn jitter_fraction() -> f64 {
+pub fn jitter_fraction() -> f64 {
     use std::hash::{BuildHasher, Hasher};
     use std::sync::OnceLock;
     static STATE: OnceLock<AtomicU64> = OnceLock::new();

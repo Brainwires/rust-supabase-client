@@ -162,7 +162,10 @@ impl StorageAnalyticsClient {
                 url.set_query(None);
             }
         }
-        let resp = self.client.request(Method::GET, url)?.send().await?;
+        let resp = self
+            .client
+            .send_read_only(self.client.request(Method::GET, url)?)
+            .await?;
         self.client.handle_response(resp).await
     }
 
@@ -544,6 +547,18 @@ impl AnalyticsCatalog {
         Ok(resp.json().await?)
     }
 
+    async fn send_read_only<T: DeserializeOwned>(
+        &self,
+        req: supabase_client_core::http::RequestBuilder,
+    ) -> Result<T, StorageError> {
+        let resp = self.client.send_read_only(req).await?;
+        let status = resp.status().as_u16();
+        if status >= 400 {
+            return Err(iceberg_error(status, resp).await);
+        }
+        Ok(resp.json().await?)
+    }
+
     async fn send_empty(
         &self,
         req: supabase_client_core::http::RequestBuilder,
@@ -558,7 +573,10 @@ impl AnalyticsCatalog {
 
     /// `HEAD` a resource: `true` on success, `false` on 404.
     async fn exists(&self, url: Url) -> Result<bool, StorageError> {
-        let resp = self.client.request(Method::HEAD, url)?.send().await?;
+        let resp = self
+            .client
+            .send_read_only(self.client.request(Method::HEAD, url)?)
+            .await?;
         let status = resp.status().as_u16();
         match status {
             404 => Ok(false),
@@ -594,7 +612,8 @@ impl AnalyticsCatalog {
                 url.set_query(None);
             }
         }
-        self.send(self.client.request(Method::GET, url)?).await
+        self.send_read_only(self.client.request(Method::GET, url)?)
+            .await
     }
 
     /// Create a namespace with optional properties.
@@ -619,7 +638,8 @@ impl AnalyticsCatalog {
         namespace: &[&str],
     ) -> Result<NamespaceMetadata, StorageError> {
         let url = self.namespace_url(namespace, &[])?;
-        self.send(self.client.request(Method::GET, url)?).await
+        self.send_read_only(self.client.request(Method::GET, url)?)
+            .await
     }
 
     /// Whether a namespace exists (`HEAD`; a 404 is `false`).
@@ -670,7 +690,8 @@ impl AnalyticsCatalog {
                 url.set_query(None);
             }
         }
-        self.send(self.client.request(Method::GET, url)?).await
+        self.send_read_only(self.client.request(Method::GET, url)?)
+            .await
     }
 
     /// Create a table.
@@ -692,7 +713,8 @@ impl AnalyticsCatalog {
         table: &str,
     ) -> Result<LoadTableResult, StorageError> {
         let url = self.table_url(namespace, table)?;
-        self.send(self.client.request(Method::GET, url)?).await
+        self.send_read_only(self.client.request(Method::GET, url)?)
+            .await
     }
 
     /// Whether a table exists (`HEAD`; a 404 is `false`).
@@ -857,7 +879,10 @@ mod tests {
             .mount(&server)
             .await;
 
-        let a = StorageClient::new(&server.uri(), "k").unwrap().analytics();
+        let a = StorageClient::new(&server.uri(), "k")
+            .unwrap()
+            .with_auto_retry(false)
+            .analytics();
         let created = a.create_bucket("lake").await.unwrap();
         assert_eq!(created.bucket_type.as_deref(), Some("ANALYTICS"));
         assert_eq!(created.format.as_deref(), Some("iceberg"));
@@ -948,6 +973,7 @@ mod tests {
 
         let cat = StorageClient::new(&server.uri(), "k")
             .unwrap()
+            .with_auto_retry(false)
             .analytics()
             .from("lake");
         assert_eq!(cat.bucket(), "lake");
@@ -1082,6 +1108,7 @@ mod tests {
 
         let cat = StorageClient::new(&server.uri(), "k")
             .unwrap()
+            .with_auto_retry(false)
             .analytics()
             .from("lake");
         let tables = cat
@@ -1225,6 +1252,7 @@ mod tests {
         }
         let cat = StorageClient::new(&server.uri(), "k")
             .unwrap()
+            .with_auto_retry(false)
             .analytics()
             .from("lake");
         for (i, case) in cases.iter().enumerate() {
@@ -1269,6 +1297,7 @@ mod tests {
         }
         let cat = StorageClient::new(&server.uri(), "k")
             .unwrap()
+            .with_auto_retry(false)
             .analytics()
             .from("lake");
         for status in [401u16, 403, 500, 503] {
@@ -1312,7 +1341,10 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let a = StorageClient::new(&server.uri(), "k").unwrap().analytics();
+        let a = StorageClient::new(&server.uri(), "k")
+            .unwrap()
+            .with_auto_retry(false)
+            .analytics();
         let err = a.create_bucket("lake").await.unwrap_err();
         assert_eq!(err.status(), Some(409));
         assert_eq!(err.code(), Some("Duplicate"));

@@ -6,8 +6,8 @@ use wasm_bindgen::prelude::*;
 
 use supabase_client_sdk::prelude::*;
 use supabase_client_sdk::storage::{
-    DownloadOptions, ImageFormat, ResizeMode, SearchV2Options, SignedUploadUrlOptions,
-    TransformOptions, VersioningStatus,
+    DownloadOptions, ImageFormat, PurgeCacheOptions, ResizeMode, SearchV2Options,
+    SignedUploadUrlOptions, TransformOptions, VersionFilter, VersioningStatus,
 };
 
 use crate::WasmSupabaseClient;
@@ -47,6 +47,10 @@ export interface FileObject {
   created_at: string | null;
   last_accessed_at: string | null;
   metadata: Record<string, unknown> | null;
+  version?: string | null;
+  archived_at?: string | null;
+  is_delete_marker?: boolean | null;
+  is_versioned?: boolean | null;
 }
 
 /** Object metadata returned by `info(path)`. */
@@ -112,12 +116,23 @@ export interface FileInfoOptions {
   versionId?: string;
 }
 
+/** Version inclusion mode for `list` and `listV2`. */
+export type VersionFilter = "exclude" | "include" | "only";
+
+/** Options for `purgeProjectCache`. */
+export interface PurgeCacheOptions {
+  transformations?: boolean;
+}
+
 /** Options for `list`. */
 export interface SearchOptions {
   limit?: number;
   offset?: number;
   sortBy?: { column: string; order?: "asc" | "desc" };
   search?: string;
+  noncurrentVersions?: VersionFilter;
+  deleteMarkers?: VersionFilter;
+  exactMatch?: boolean;
 }
 
 /** Options for `listV2`. */
@@ -127,6 +142,9 @@ export interface SearchV2Options {
   cursor?: string;
   withDelimiter?: boolean;
   sortBy?: { column: string; order?: "asc" | "desc" };
+  noncurrentVersions?: VersionFilter;
+  deleteMarkers?: VersionFilter;
+  exactMatch?: boolean;
 }
 
 /** One page returned by `listV2`. */
@@ -383,6 +401,24 @@ struct JsFileInfoOptions {
     version_id: Option<String>,
 }
 
+fn parse_version_filter(field: &str, value: &str) -> Result<VersionFilter, JsValue> {
+    match value {
+        "exclude" => Ok(VersionFilter::Exclude),
+        "include" => Ok(VersionFilter::Include),
+        "only" => Ok(VersionFilter::Only),
+        other => Err(type_error(&format!(
+            "{field} must be \"exclude\", \"include\" or \"only\", got {other:?}"
+        ))),
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsPurgeCacheOptions {
+    #[serde(default)]
+    transformations: Option<bool>,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct JsSearchV2Options {
@@ -396,6 +432,12 @@ struct JsSearchV2Options {
     with_delimiter: Option<bool>,
     #[serde(default)]
     sort_by: Option<JsSortBy>,
+    #[serde(default)]
+    noncurrent_versions: Option<String>,
+    #[serde(default)]
+    delete_markers: Option<String>,
+    #[serde(default)]
+    exact_match: Option<bool>,
 }
 
 impl JsSearchV2Options {
@@ -424,6 +466,15 @@ impl JsSearchV2Options {
                 }
             };
             opts = opts.sort_by(&sort_by.column, order);
+        }
+        if let Some(v) = self.noncurrent_versions.as_deref() {
+            opts = opts.noncurrent_versions(parse_version_filter("noncurrentVersions", v)?);
+        }
+        if let Some(v) = self.delete_markers.as_deref() {
+            opts = opts.delete_markers(parse_version_filter("deleteMarkers", v)?);
+        }
+        if let Some(exact) = self.exact_match {
+            opts = opts.exact_match(exact);
         }
         Ok(opts)
     }
@@ -454,6 +505,12 @@ struct JsSearchOptions {
     sort_by: Option<JsSortBy>,
     #[serde(default)]
     search: Option<String>,
+    #[serde(default)]
+    noncurrent_versions: Option<String>,
+    #[serde(default)]
+    delete_markers: Option<String>,
+    #[serde(default)]
+    exact_match: Option<bool>,
 }
 
 impl JsSearchOptions {
@@ -479,6 +536,15 @@ impl JsSearchOptions {
         }
         if let Some(search) = self.search.as_deref() {
             options = options.search(search);
+        }
+        if let Some(v) = self.noncurrent_versions.as_deref() {
+            options = options.noncurrent_versions(parse_version_filter("noncurrentVersions", v)?);
+        }
+        if let Some(v) = self.delete_markers.as_deref() {
+            options = options.delete_markers(parse_version_filter("deleteMarkers", v)?);
+        }
+        if let Some(exact) = self.exact_match {
+            options = options.exact_match(exact);
         }
         Ok(options)
     }
@@ -547,6 +613,21 @@ impl WasmStorageClient {
     #[wasm_bindgen(js_name = deleteBucket)]
     pub async fn delete_bucket(&self, id: &str) -> Result<(), JsValue> {
         self.inner.delete_bucket(id).await.map_err(js_err)
+    }
+
+    /// Purge the CDN cache for every bucket in the project.
+    #[wasm_bindgen(js_name = purgeProjectCache)]
+    pub async fn purge_project_cache(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "PurgeCacheOptions | null | undefined")]
+        options: JsValue,
+    ) -> Result<(), JsValue> {
+        let js_opts: JsPurgeCacheOptions = from_js_or_default(options)?;
+        let mut opts = PurgeCacheOptions::new();
+        if let Some(t) = js_opts.transformations {
+            opts = opts.transformations(t);
+        }
+        self.inner.purge_project_cache(&opts).await.map_err(js_err)
     }
 
     /// Use `token` as the bearer token for this client's requests instead
@@ -704,6 +785,21 @@ impl WasmStorageBucket {
     pub async fn remove(&self, paths: Vec<String>) -> Result<JsValue, JsValue> {
         let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
         let removed = self.inner.remove(paths).await.map_err(js_err)?;
+        to_js_value(&removed)
+    }
+
+    /// Delete a specific version of a file. Resolves to the deleted object entries.
+    #[wasm_bindgen(js_name = removeVersion, unchecked_return_type = "FileObject[]")]
+    pub async fn remove_version(
+        &self,
+        path: &str,
+        #[wasm_bindgen(js_name = versionId)] version_id: &str,
+    ) -> Result<JsValue, JsValue> {
+        let removed = self
+            .inner
+            .remove_version(path, version_id)
+            .await
+            .map_err(js_err)?;
         to_js_value(&removed)
     }
 

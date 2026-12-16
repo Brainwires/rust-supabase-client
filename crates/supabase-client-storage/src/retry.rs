@@ -1,0 +1,320 @@
+//! Automatic retry for read-only Storage requests (`storage.configuration.auto_retry`).
+//!
+//! Implements the fixed Supabase Storage retry policy:
+//! - Only read-only requests (`GET`, `HEAD`, `POST /object/list/{bucket}`,
+//!   `POST /object/list-v2/{bucket}`) retry, and only when enabled on the client.
+//! - At most 3 attempts total (2 retries); retry `n` carries `X-Retry-Count: n`.
+//! - Retryable statuses: `408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 530`.
+//! - `429` retries only with a usable `Retry-After` in `1..=20 s`.
+//! - `Retry-After` > 20 s is never retried (returned as-is).
+//! - Otherwise waits a uniformly random duration in `[0, min(20 s, 500 ms * 2^(n - 1))]`.
+
+use std::time::Duration;
+
+use reqwest::header::{HeaderName, HeaderValue, RETRY_AFTER};
+use reqwest::StatusCode;
+use supabase_client_core::http::RequestBuilder;
+use supabase_client_core::platform;
+use supabase_client_core::retry::jitter_fraction;
+
+const MAX_RETRIES: u32 = 2;
+const BASE_DELAY_MS: u64 = 500;
+const MAX_DELAY: Duration = Duration::from_secs(20);
+const X_RETRY_COUNT: &str = "x-retry-count";
+
+/// Whether an HTTP status is transiently retryable under the Storage retry spec.
+pub(crate) fn is_retryable_status(status: StatusCode) -> bool {
+    matches!(
+        status.as_u16(),
+        408 | 429 | 500 | 502 | 503 | 504 | 520 | 521 | 522 | 523 | 524 | 530
+    )
+}
+
+/// Whether a transport error occurred before a response arrived (network error or
+/// single-attempt timeout).
+pub(crate) fn is_retryable_error(err: &reqwest::Error) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    let connect = err.is_connect();
+    #[cfg(target_arch = "wasm32")]
+    let connect = false;
+    connect || err.is_timeout() || err.is_request()
+}
+
+/// Outcome of inspecting a `Retry-After` header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetryAfter {
+    /// Usable delay in `1..=20 s`: wait exactly this long (no jitter).
+    Wait(Duration),
+    /// Server asked to wait more than 20 s: do not retry at all.
+    TooLong,
+    /// Absent, `0`, in the past, or unparseable.
+    Unusable,
+}
+
+/// Parse `Retry-After` (delta-seconds or IMF-fixdate HTTP-date) relative to `now_unix_secs`.
+pub(crate) fn parse_retry_after(value: &str, now_unix_secs: i64) -> RetryAfter {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return RetryAfter::Unusable;
+    }
+    // 1. Delta-seconds (non-negative integer)
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return match trimmed.parse::<u64>() {
+            Ok(0) => RetryAfter::Unusable,
+            Ok(secs) if secs <= MAX_DELAY.as_secs() => RetryAfter::Wait(Duration::from_secs(secs)),
+            Ok(_) => RetryAfter::TooLong,
+            Err(_) => RetryAfter::TooLong, // overflow > u64::MAX > 20s
+        };
+    }
+    // 2. HTTP-date (RFC 9110 IMF-fixdate: "Wed, 21 Oct 2015 07:28:00 GMT")
+    if let Some(target_secs) = parse_imf_fixdate(trimmed) {
+        let delta = target_secs - now_unix_secs;
+        if delta <= 0 {
+            return RetryAfter::Unusable;
+        }
+        if (delta as u64) <= MAX_DELAY.as_secs() {
+            return RetryAfter::Wait(Duration::from_secs(delta as u64));
+        }
+        return RetryAfter::TooLong;
+    }
+    RetryAfter::Unusable
+}
+
+/// Parse an RFC 9110 IMF-fixdate (`"Sun, 06 Nov 1994 08:49:37 GMT"`) into Unix seconds.
+fn parse_imf_fixdate(s: &str) -> Option<i64> {
+    // Expected tokens: ["Sun,", "06", "Nov", "1994", "08:49:37", "GMT"]
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() != 6 || !parts[0].ends_with(',') || parts[5] != "GMT" {
+        return None;
+    }
+    let day: u32 = parts[1].parse().ok()?;
+    let month: u32 = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i32 = parts[3].parse().ok()?;
+    if year < 1970 {
+        return None;
+    }
+    let hms: Vec<&str> = parts[4].split(':').collect();
+    if hms.len() != 3 {
+        return None;
+    }
+    let hour: u32 = hms[0].parse().ok()?;
+    let min: u32 = hms[1].parse().ok()?;
+    let sec: u32 = hms[2].parse().ok()?;
+    if hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let max_day = days_in_month(year, month)?;
+    if day == 0 || day > max_day {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec))
+}
+
+fn days_in_month(year: i32, month: u32) -> Option<u32> {
+    let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    Some(match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Full-jitter backoff for 1-based retry `retry_num`: random in
+/// `[0, min(20 s, 500 ms * 2^(retry_num - 1))]`.
+fn jittered_delay(retry_num: u32) -> Duration {
+    let shift = retry_num.saturating_sub(1).min(16);
+    let cap_ms = (BASE_DELAY_MS << shift).min(MAX_DELAY.as_millis() as u64);
+    Duration::from_millis((cap_ms as f64 * jitter_fraction()).round() as u64)
+}
+
+/// Decide the delay before retry `retry_num` (1-based) for `response`, or `None`
+/// if the response must not be retried.
+fn retry_delay_for_response(
+    response: &reqwest::Response,
+    retry_num: u32,
+    now_unix_secs: i64,
+) -> Option<Duration> {
+    let status = response.status();
+    if !is_retryable_status(status) {
+        return None;
+    }
+    let ra = response
+        .headers()
+        .get(RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| parse_retry_after(s, now_unix_secs))
+        .unwrap_or(RetryAfter::Unusable);
+
+    match ra {
+        RetryAfter::Wait(d) => Some(d),
+        RetryAfter::TooLong => None,
+        RetryAfter::Unusable => {
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                // 429 retries only with a usable Retry-After (1..=20s).
+                None
+            } else {
+                Some(jittered_delay(retry_num))
+            }
+        }
+    }
+}
+
+/// Send a read-only Storage request, retrying up to 2 times when `enabled` is true.
+pub(crate) async fn send_read_only(
+    mut request: RequestBuilder,
+    enabled: bool,
+) -> reqwest::Result<reqwest::Response> {
+    if !enabled {
+        return request.send().await;
+    }
+
+    let mut attempt: u32 = 0;
+    loop {
+        let next = if attempt < MAX_RETRIES {
+            request.try_clone()
+        } else {
+            None
+        };
+
+        let result = request.send().await;
+        let Some(next_req) = next else {
+            return result;
+        };
+
+        attempt += 1;
+        let delay = match result {
+            Ok(resp) => match retry_delay_for_response(&resp, attempt, platform::now_unix_secs()) {
+                Some(d) => {
+                    tracing::debug!(
+                        status = resp.status().as_u16(),
+                        retry = attempt,
+                        delay_ms = d.as_millis() as u64,
+                        "Retrying read-only storage request"
+                    );
+                    drop(resp);
+                    d
+                }
+                None => return Ok(resp),
+            },
+            Err(err) if is_retryable_error(&err) => {
+                let d = jittered_delay(attempt);
+                tracing::debug!(
+                    retry = attempt,
+                    delay_ms = d.as_millis() as u64,
+                    "Retrying read-only storage request after transport error"
+                );
+                d
+            }
+            Err(err) => return Err(err),
+        };
+
+        platform::sleep(delay).await;
+        let mut retry_headers = reqwest::header::HeaderMap::new();
+        retry_headers.insert(
+            HeaderName::from_static(X_RETRY_COUNT),
+            HeaderValue::from(attempt),
+        );
+        request = next_req.headers(retry_headers);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retryable_statuses_match_spec() {
+        for code in [408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 530] {
+            assert!(
+                is_retryable_status(StatusCode::from_u16(code).unwrap()),
+                "{code} should be retryable"
+            );
+        }
+        for code in [200, 204, 400, 401, 403, 404, 409, 422, 501] {
+            assert!(
+                !is_retryable_status(StatusCode::from_u16(code).unwrap()),
+                "{code} should not be retryable"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_retry_after_delta_and_http_date() {
+        let now = 1_700_000_000;
+        assert_eq!(parse_retry_after("0", now), RetryAfter::Unusable);
+        assert_eq!(
+            parse_retry_after("1", now),
+            RetryAfter::Wait(Duration::from_secs(1))
+        );
+        assert_eq!(
+            parse_retry_after("20", now),
+            RetryAfter::Wait(Duration::from_secs(20))
+        );
+        assert_eq!(parse_retry_after("21", now), RetryAfter::TooLong);
+        assert_eq!(parse_retry_after("garbage", now), RetryAfter::Unusable);
+
+        // 2023-11-14T22:13:20Z == 1700000000
+        assert_eq!(
+            parse_imf_fixdate("Tue, 14 Nov 2023 22:13:20 GMT"),
+            Some(1_700_000_000)
+        );
+        // 5 seconds in the future -> Wait(5s)
+        assert_eq!(
+            parse_retry_after("Tue, 14 Nov 2023 22:13:25 GMT", now),
+            RetryAfter::Wait(Duration::from_secs(5))
+        );
+        // 30 seconds in the future -> TooLong
+        assert_eq!(
+            parse_retry_after("Tue, 14 Nov 2023 22:13:50 GMT", now),
+            RetryAfter::TooLong
+        );
+        // Past date -> Unusable
+        assert_eq!(
+            parse_retry_after("Tue, 14 Nov 2023 22:13:10 GMT", now),
+            RetryAfter::Unusable
+        );
+    }
+
+    #[test]
+    fn jittered_delay_bounds() {
+        for _ in 0..50 {
+            let d1 = jittered_delay(1);
+            assert!(d1 <= Duration::from_millis(500), "{d1:?}");
+            let d2 = jittered_delay(2);
+            assert!(d2 <= Duration::from_millis(1000), "{d2:?}");
+        }
+    }
+}

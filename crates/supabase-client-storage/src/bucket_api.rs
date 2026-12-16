@@ -158,6 +158,80 @@ impl StorageBucketApi {
         self.client.handle_response(resp).await
     }
 
+    /// Upload a file to the bucket, reporting byte transfer progress.
+    ///
+    /// On native targets the body is streamed in chunks so `on_progress`
+    /// fires incrementally as bytes are handed to the HTTP stack. On `wasm32`
+    /// the browser `fetch` API does not expose upload byte streaming, so a
+    /// single progress report is emitted when the body is handed to `fetch`.
+    /// A zero-byte body always emits one report with `bytes_transferred: 0`
+    /// and `total_bytes: Some(0)`.
+    #[tracing::instrument(name = "storage.upload", skip_all, fields(bucket = %self.bucket_id))]
+    pub async fn upload_with_progress<F>(
+        &self,
+        path: &str,
+        data: Vec<u8>,
+        options: FileOptions,
+        on_progress: F,
+    ) -> Result<UploadResponse, StorageError>
+    where
+        F: Fn(TransferProgress) + Send + Sync + 'static,
+    {
+        self.send_upload_with_progress(Method::POST, path, data, options, on_progress)
+            .await
+    }
+
+    /// Update (replace) a file in the bucket, reporting byte transfer progress.
+    ///
+    /// See [`upload_with_progress`](Self::upload_with_progress) for progress
+    /// semantics.
+    #[tracing::instrument(name = "storage.update", skip_all, fields(bucket = %self.bucket_id))]
+    pub async fn update_with_progress<F>(
+        &self,
+        path: &str,
+        data: Vec<u8>,
+        options: Option<FileOptions>,
+        on_progress: F,
+    ) -> Result<UploadResponse, StorageError>
+    where
+        F: Fn(TransferProgress) + Send + Sync + 'static,
+    {
+        self.send_upload_with_progress(
+            Method::PUT,
+            path,
+            data,
+            options.unwrap_or_default(),
+            on_progress,
+        )
+        .await
+    }
+
+    async fn send_upload_with_progress<F>(
+        &self,
+        method: Method,
+        path: &str,
+        data: Vec<u8>,
+        options: FileOptions,
+        on_progress: F,
+    ) -> Result<UploadResponse, StorageError>
+    where
+        F: Fn(TransferProgress) + Send + Sync + 'static,
+    {
+        let url = self.object_url(&["object"], path)?;
+        let content_type = options
+            .content_type
+            .as_deref()
+            .unwrap_or("application/octet-stream");
+        let req = self
+            .client
+            .request(method, url)?
+            .header("content-type", header_value(content_type)?);
+        let req = Self::apply_file_options(req, &options)?;
+        let req = attach_progress_body(req, data, on_progress);
+        let resp = req.send().await?;
+        self.client.handle_response(resp).await
+    }
+
     /// Download a file from the bucket.
     ///
     /// Returns the raw file bytes. See
@@ -165,8 +239,42 @@ impl StorageBucketApi {
     #[tracing::instrument(name = "storage.download", skip_all, fields(bucket = %self.bucket_id))]
     pub async fn download(&self, path: &str) -> Result<Vec<u8>, StorageError> {
         let url = self.object_url(&["object"], path)?;
-        let resp = self.client.request(Method::GET, url)?.send().await?;
+        let resp = self
+            .client
+            .send_read_only(self.client.request(Method::GET, url)?)
+            .await?;
         self.client.handle_bytes_response(resp).await
+    }
+
+    /// Download a file, reporting byte transfer progress after the 2xx
+    /// response headers arrive.
+    ///
+    /// Nothing is reported for error responses. `total_bytes` is `None` when
+    /// the response omits `Content-Length` or carries a `Content-Encoding`
+    /// header (whose length reflects encoded rather than decoded bytes). A
+    /// zero-byte body emits one report `(0, Some(0))`.
+    #[tracing::instrument(name = "storage.download", skip_all, fields(bucket = %self.bucket_id))]
+    pub async fn download_with_progress<F>(
+        &self,
+        path: &str,
+        options: &DownloadOptions,
+        on_progress: F,
+    ) -> Result<Vec<u8>, StorageError>
+    where
+        F: Fn(TransferProgress) + Send + Sync + 'static,
+    {
+        let url = self.download_url(path, options)?;
+        let resp = self
+            .client
+            .send_read_only(self.client.request(Method::GET, url)?)
+            .await?;
+        let status = resp.status().as_u16();
+        if status >= 400 {
+            return Err(self.client.parse_error(status, resp).await);
+        }
+        let total_bytes = download_total_bytes(&resp);
+        read_download_with_progress(resp, self.client.max_download_bytes(), total_bytes, on_progress)
+            .await
     }
 
     /// List files in the bucket.
@@ -197,13 +305,20 @@ impl StorageBucketApi {
             if let Some(search) = opts.search {
                 body["search"] = json!(search);
             }
+            if let Some(nc) = opts.noncurrent_versions {
+                body["noncurrentVersions"] = json!(nc);
+            }
+            if let Some(dm) = opts.delete_markers {
+                body["deleteMarkers"] = json!(dm);
+            }
+            if let Some(exact) = opts.exact_match {
+                body["exactMatch"] = json!(exact);
+            }
         }
 
         let resp = self
             .client
-            .request(Method::POST, url)?
-            .json(&body)
-            .send()
+            .send_read_only(self.client.request(Method::POST, url)?.json(&body))
             .await?;
         self.client.handle_response(resp).await
     }
@@ -225,9 +340,7 @@ impl StorageBucketApi {
         let body = options.unwrap_or_default();
         let resp = self
             .client
-            .request(Method::POST, url)?
-            .json(&body)
-            .send()
+            .send_read_only(self.client.request(Method::POST, url)?.json(&body))
             .await?;
         self.client.handle_response(resp).await
     }
@@ -341,11 +454,41 @@ impl StorageBucketApi {
     /// before any request is sent.
     #[tracing::instrument(name = "storage.remove", skip_all, fields(bucket = %self.bucket_id))]
     pub async fn remove(&self, paths: Vec<&str>) -> Result<Vec<FileObject>, StorageError> {
+        let entries = paths.into_iter().map(DeleteObjectEntry::from).collect();
+        self.remove_entries(entries).await
+    }
+
+    /// Remove files or specific object versions from the bucket.
+    ///
+    /// Mirrors `supabase.storage.from('bucket').remove([...])` where entries
+    /// may be plain paths ([`DeleteObjectEntry::Path`]) or exact
+    /// `(path, version_id)` pairs ([`DeleteObjectEntry::Version`]). Every
+    /// path is normalized and validated before any request is sent.
+    #[tracing::instrument(name = "storage.remove", skip_all, fields(bucket = %self.bucket_id))]
+    pub async fn remove_entries(
+        &self,
+        entries: Vec<DeleteObjectEntry>,
+    ) -> Result<Vec<FileObject>, StorageError> {
         let url = self.bucket_url(&["object"])?;
-        let prefixes = paths
-            .iter()
-            .map(|p| normalize_object_path(p))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut prefixes = Vec::with_capacity(entries.len());
+        for entry in entries {
+            match entry {
+                DeleteObjectEntry::Path(p) => {
+                    prefixes.push(json!(normalize_object_path(&p)?));
+                }
+                DeleteObjectEntry::Version { path, version_id } => {
+                    if version_id.trim().is_empty() {
+                        return Err(StorageError::InvalidConfig(
+                            "version_id must not be empty".to_string(),
+                        ));
+                    }
+                    prefixes.push(json!({
+                        "path": normalize_object_path(&path)?,
+                        "versionId": version_id,
+                    }));
+                }
+            }
+        }
         let body = json!({
             "prefixes": prefixes,
         });
@@ -357,6 +500,17 @@ impl StorageBucketApi {
             .send()
             .await?;
         self.client.handle_response(resp).await
+    }
+
+    /// Permanently delete a single specific version of an object (current or
+    /// archived) in a versioned bucket.
+    pub async fn remove_version(
+        &self,
+        path: &str,
+        version_id: &str,
+    ) -> Result<Vec<FileObject>, StorageError> {
+        self.remove_entries(vec![DeleteObjectEntry::version(path, version_id)])
+            .await
     }
 
     /// Purge the CDN cache for one object.
@@ -583,7 +737,10 @@ impl StorageBucketApi {
         options: &DownloadOptions,
     ) -> Result<Vec<u8>, StorageError> {
         let url = self.download_url(path, options)?;
-        let resp = self.client.request(Method::GET, url)?.send().await?;
+        let resp = self
+            .client
+            .send_read_only(self.client.request(Method::GET, url)?)
+            .await?;
         self.client.handle_bytes_response(resp).await
     }
 
@@ -718,6 +875,59 @@ impl StorageBucketApi {
         })
     }
 
+    /// Upload a file using a previously created signed upload URL, reporting
+    /// byte transfer progress.
+    ///
+    /// See [`upload_to_signed_url`](Self::upload_to_signed_url) and
+    /// [`upload_with_progress`](Self::upload_with_progress).
+    pub async fn upload_to_signed_url_with_progress<F>(
+        &self,
+        token: &str,
+        path: &str,
+        data: Vec<u8>,
+        options: Option<FileOptions>,
+        on_progress: F,
+    ) -> Result<SignedUploadResponse, StorageError>
+    where
+        F: Fn(TransferProgress) + Send + Sync + 'static,
+    {
+        let clean_path = normalize_object_path(path)?;
+        let mut url = self.object_url(&["object", "upload", "sign"], path)?;
+        url.query_pairs_mut().append_pair("token", token);
+
+        let opts = options.unwrap_or_default();
+        let content_type = opts
+            .content_type
+            .as_deref()
+            .unwrap_or("application/octet-stream");
+
+        let req = self
+            .client
+            .request(Method::PUT, url)?
+            .header("content-type", header_value(content_type)?);
+        let req = Self::apply_file_options(req, &opts)?;
+        let req = attach_progress_body(req, data, on_progress);
+
+        let resp = req.send().await.map_err(|e| e.without_url())?;
+        let status = resp.status().as_u16();
+        if status >= 400 {
+            return Err(self.client.parse_error(status, resp).await);
+        }
+        let body = resp.bytes().await.map_err(|e| e.without_url())?;
+        let full_path = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| {
+                v.get("Key")
+                    .or_else(|| v.get("key"))
+                    .and_then(|k| k.as_str())
+                    .map(str::to_string)
+            });
+        Ok(SignedUploadResponse {
+            path: clean_path,
+            full_path,
+        })
+    }
+
     /// Get file metadata.
     ///
     /// Mirrors `supabase.storage.from('bucket').info(path)`.
@@ -737,7 +947,10 @@ impl StorageBucketApi {
         if let Some(v) = version_id {
             url.query_pairs_mut().append_pair("versionId", v);
         }
-        let resp = self.client.request(Method::GET, url)?.send().await?;
+        let resp = self
+            .client
+            .send_read_only(self.client.request(Method::GET, url)?)
+            .await?;
         self.client.handle_response(resp).await
     }
 
@@ -752,7 +965,10 @@ impl StorageBucketApi {
     /// returned as an error.
     pub async fn exists(&self, path: &str) -> Result<bool, StorageError> {
         let url = self.object_url(&["object", "info", "authenticated"], path)?;
-        let resp = self.client.request(Method::GET, url)?.send().await?;
+        let resp = self
+            .client
+            .send_read_only(self.client.request(Method::GET, url)?)
+            .await?;
         let status = resp.status().as_u16();
         if status < 400 {
             return Ok(true);
@@ -776,7 +992,10 @@ impl StorageBucketApi {
     ) -> Result<Vec<u8>, StorageError> {
         let mut url = self.object_url(&["render", "image", "authenticated"], path)?;
         set_transform_query(&mut url, transform);
-        let resp = self.client.request(Method::GET, url)?.send().await?;
+        let resp = self
+            .client
+            .send_read_only(self.client.request(Method::GET, url)?)
+            .await?;
         self.client.handle_bytes_response(resp).await
     }
 
@@ -1039,6 +1258,164 @@ fn set_transform_query(url: &mut Url, transform: &TransformOptions) {
     if !qs.is_empty() {
         url.set_query(Some(&qs));
     }
+}
+
+/// Chunk size used when streaming an in-memory upload with progress reporting
+/// on native targets.
+#[cfg(not(target_arch = "wasm32"))]
+const PROGRESS_UPLOAD_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Total expected decoded download size, or `None` when unknown or when
+/// `Content-Encoding` is present (in which case `Content-Length` measures the
+/// encoded representation rather than decoded bytes).
+pub(crate) fn download_total_bytes(resp: &reqwest::Response) -> Option<u64> {
+    if resp
+        .headers()
+        .contains_key(reqwest::header::CONTENT_ENCODING)
+    {
+        return None;
+    }
+    resp.content_length()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn attach_progress_body<F>(
+    req: supabase_client_core::http::RequestBuilder,
+    data: Vec<u8>,
+    on_progress: F,
+) -> supabase_client_core::http::RequestBuilder
+where
+    F: Fn(TransferProgress) + Send + Sync + 'static,
+{
+    let total = data.len() as u64;
+    if data.is_empty() {
+        on_progress(TransferProgress {
+            bytes_transferred: 0,
+            total_bytes: Some(0),
+        });
+        return req.header("content-length", 0u64).body(data);
+    }
+
+    let buf = bytes::Bytes::from(data);
+    let stream = futures_util::stream::unfold(
+        (buf, 0usize, on_progress),
+        move |(buf, offset, on_progress)| async move {
+            if offset >= buf.len() {
+                return None;
+            }
+            let end = (offset + PROGRESS_UPLOAD_CHUNK_SIZE).min(buf.len());
+            let chunk = buf.slice(offset..end);
+            on_progress(TransferProgress {
+                bytes_transferred: end as u64,
+                total_bytes: Some(total),
+            });
+            Some((
+                Ok::<bytes::Bytes, std::io::Error>(chunk),
+                (buf, end, on_progress),
+            ))
+        },
+    );
+
+    req.header("content-length", total)
+        .body(reqwest::Body::wrap_stream(stream))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn attach_progress_body<F>(
+    req: supabase_client_core::http::RequestBuilder,
+    data: Vec<u8>,
+    on_progress: F,
+) -> supabase_client_core::http::RequestBuilder
+where
+    F: Fn(TransferProgress) + Send + Sync + 'static,
+{
+    let total = data.len() as u64;
+    on_progress(TransferProgress {
+        bytes_transferred: total,
+        total_bytes: Some(total),
+    });
+    req.body(data)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn read_download_with_progress<F>(
+    mut resp: reqwest::Response,
+    max_bytes: Option<u64>,
+    total_bytes: Option<u64>,
+    on_progress: F,
+) -> Result<Vec<u8>, StorageError>
+where
+    F: Fn(TransferProgress) + Send + Sync + 'static,
+{
+    if let (Some(limit), Some(len)) = (max_bytes, resp.content_length()) {
+        if len > limit {
+            return Err(StorageError::ResponseTooLarge { limit });
+        }
+    }
+
+    let initial_cap = total_bytes
+        .and_then(|n| usize::try_from(n).ok())
+        .map(|n| n.min(1024 * 1024))
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(initial_cap);
+    let mut seen: u64 = 0;
+
+    while let Some(chunk) = resp.chunk().await? {
+        if chunk.is_empty() {
+            continue;
+        }
+        seen = seen.saturating_add(chunk.len() as u64);
+        if let Some(limit) = max_bytes {
+            if seen > limit {
+                return Err(StorageError::ResponseTooLarge { limit });
+            }
+        }
+        out.extend_from_slice(&chunk);
+        on_progress(TransferProgress {
+            bytes_transferred: seen,
+            total_bytes,
+        });
+    }
+
+    if seen == 0 {
+        on_progress(TransferProgress {
+            bytes_transferred: 0,
+            total_bytes: Some(0),
+        });
+    }
+
+    Ok(out)
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn read_download_with_progress<F>(
+    resp: reqwest::Response,
+    max_bytes: Option<u64>,
+    total_bytes: Option<u64>,
+    on_progress: F,
+) -> Result<Vec<u8>, StorageError>
+where
+    F: Fn(TransferProgress) + Send + Sync + 'static,
+{
+    let bytes = supabase_client_core::http::read_body_limited(resp, max_bytes)
+        .await
+        .map_err(|e| match e {
+            supabase_client_core::http::BodyReadError::Http(e) => StorageError::Http(e),
+            supabase_client_core::http::BodyReadError::TooLarge { limit } => {
+                StorageError::ResponseTooLarge { limit }
+            }
+            other => StorageError::InvalidConfig(format!("unexpected body read error: {other}")),
+        })?;
+    let transferred = bytes.len() as u64;
+    on_progress(TransferProgress {
+        bytes_transferred: transferred,
+        total_bytes: if transferred == 0 {
+            Some(0)
+        } else {
+            total_bytes
+        },
+    });
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -2135,5 +2512,330 @@ mod tests {
         }
         assert_eq!(reqs[0].headers.get("x-upsert").unwrap(), "true");
         assert!(reqs[1].headers.get("x-upsert").is_none());
+    }
+
+    #[tokio::test]
+    async fn remove_entries_and_remove_version() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/storage/v1/object/b"))
+            .and(body_json(json!({
+                "prefixes": [
+                    "dir/a.txt",
+                    { "path": "dir/b.txt", "versionId": "ver-1" }
+                ]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"name": "dir/a.txt", "id": "1"},
+                {"name": "dir/b.txt", "id": "2", "version": "ver-1", "is_versioned": true}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/storage/v1/object/b"))
+            .and(body_json(json!({
+                "prefixes": [
+                    { "path": "doc.pdf", "versionId": "ver-2" }
+                ]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"name": "doc.pdf", "version": "ver-2", "is_delete_marker": false}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = client(&server).from("b");
+        let removed = api
+            .remove_entries(vec![
+                DeleteObjectEntry::path("/dir//a.txt"),
+                DeleteObjectEntry::version("/dir/b.txt", "ver-1"),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(removed.len(), 2);
+        assert_eq!(removed[1].version.as_deref(), Some("ver-1"));
+        assert_eq!(removed[1].is_versioned, Some(true));
+
+        let single = api.remove_version("doc.pdf", "ver-2").await.unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].is_delete_marker, Some(false));
+
+        // Empty version_id or invalid path rejected before hitting the wire.
+        assert!(matches!(
+            api.remove_version("doc.pdf", "  ").await.unwrap_err(),
+            StorageError::InvalidConfig(_)
+        ));
+        assert!(matches!(
+            api.remove_version("../escape", "v1").await.unwrap_err(),
+            StorageError::InvalidPath(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn list_and_list_v2_version_filters() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/list/b"))
+            .and(body_json(json!({
+                "prefix": "docs",
+                "noncurrentVersions": "include",
+                "deleteMarkers": "only",
+                "exactMatch": true
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "name": "report.pdf",
+                    "id": "1",
+                    "version": "v-old",
+                    "archived_at": "2026-01-01T00:00:00Z",
+                    "is_delete_marker": true,
+                    "is_versioned": true
+                }
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/list-v2/b"))
+            .and(body_json(json!({
+                "prefix": "docs/",
+                "noncurrentVersions": "only",
+                "deleteMarkers": "exclude",
+                "exactMatch": false
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "hasNext": false,
+                "folders": [],
+                "objects": [{
+                    "name": "report.pdf",
+                    "key": "docs/report.pdf",
+                    "version": "v-2",
+                    "archived_at": "2026-02-01T00:00:00Z",
+                    "is_delete_marker": false,
+                    "is_versioned": true
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = client(&server).from("b");
+        let list = api
+            .list(
+                Some("docs"),
+                Some(
+                    SearchOptions::new()
+                        .noncurrent_versions(VersionFilter::Include)
+                        .delete_markers(VersionFilter::Only)
+                        .exact_match(true),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].version.as_deref(), Some("v-old"));
+        assert_eq!(list[0].archived_at.as_deref(), Some("2026-01-01T00:00:00Z"));
+        assert_eq!(list[0].is_delete_marker, Some(true));
+        assert_eq!(list[0].is_versioned, Some(true));
+
+        let page = api
+            .list_v2(Some(
+                SearchV2Options::new()
+                    .prefix("docs/")
+                    .noncurrent_versions(VersionFilter::Only)
+                    .delete_markers(VersionFilter::Exclude)
+                    .exact_match(false),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(page.objects.len(), 1);
+        assert_eq!(page.objects[0].version.as_deref(), Some("v-2"));
+        assert_eq!(
+            page.objects[0].archived_at.as_deref(),
+            Some("2026-02-01T00:00:00Z")
+        );
+        assert_eq!(page.objects[0].is_delete_marker, Some(false));
+        assert_eq!(page.objects[0].is_versioned, Some(true));
+    }
+
+    #[tokio::test]
+    async fn upload_update_signed_upload_and_download_progress() {
+        use std::sync::{Arc, Mutex};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/b/big.bin"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Key": "b/big.bin"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/storage/v1/object/b/empty.bin"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Key": "b/empty.bin"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/storage/v1/object/upload/sign/b/signed.bin"))
+            .and(query_param("token", "tok"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Key": "b/signed.bin"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let payload = vec![b'x'; 150_000];
+        Mock::given(method("GET"))
+            .and(path("/storage/v1/object/b/big.bin"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(payload.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/storage/v1/object/b/empty.bin"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(Vec::<u8>::new()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/storage/v1/object/b/encoded.bin"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-encoding", "identity")
+                    .set_body_bytes(b"hello".to_vec()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/storage/v1/object/b/missing.bin"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "nope"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = client(&server).from("b");
+
+        // Multi-chunk upload reports monotonic progress ending at total.
+        let up_events = Arc::new(Mutex::new(Vec::new()));
+        let up_events_c = Arc::clone(&up_events);
+        api.upload_with_progress("big.bin", payload.clone(), FileOptions::new(), move |p| {
+            up_events_c.lock().unwrap().push(p);
+        })
+        .await
+        .unwrap();
+        let up = up_events.lock().unwrap().clone();
+        assert!(up.len() >= 2, "expected multiple chunks, got {up:?}");
+        assert!(up.windows(2).all(|w| w[0].bytes_transferred <= w[1].bytes_transferred));
+        assert_eq!(
+            up.last(),
+            Some(&TransferProgress {
+                bytes_transferred: payload.len() as u64,
+                total_bytes: Some(payload.len() as u64),
+            })
+        );
+
+        // Zero-byte update emits exactly one (0, Some(0)) report.
+        let zero_events = Arc::new(Mutex::new(Vec::new()));
+        let zero_events_c = Arc::clone(&zero_events);
+        api.update_with_progress("empty.bin", Vec::new(), None, move |p| {
+            zero_events_c.lock().unwrap().push(p);
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            *zero_events.lock().unwrap(),
+            vec![TransferProgress {
+                bytes_transferred: 0,
+                total_bytes: Some(0),
+            }]
+        );
+
+        // Signed upload reports progress.
+        let signed_events = Arc::new(Mutex::new(Vec::new()));
+        let signed_events_c = Arc::clone(&signed_events);
+        let res = api
+            .upload_to_signed_url_with_progress("tok", "signed.bin", b"abc".to_vec(), None, move |p| {
+                signed_events_c.lock().unwrap().push(p);
+            })
+            .await
+            .unwrap();
+        assert_eq!(res.full_path.as_deref(), Some("b/signed.bin"));
+        assert_eq!(
+            signed_events.lock().unwrap().last(),
+            Some(&TransferProgress {
+                bytes_transferred: 3,
+                total_bytes: Some(3),
+            })
+        );
+
+        // Download with Content-Length reports monotonic progress.
+        let dl_events = Arc::new(Mutex::new(Vec::new()));
+        let dl_events_c = Arc::clone(&dl_events);
+        let got = api
+            .download_with_progress("big.bin", &DownloadOptions::new(), move |p| {
+                dl_events_c.lock().unwrap().push(p);
+            })
+            .await
+            .unwrap();
+        assert_eq!(got, payload);
+        let dl = dl_events.lock().unwrap().clone();
+        assert!(!dl.is_empty());
+        assert!(dl.windows(2).all(|w| w[0].bytes_transferred <= w[1].bytes_transferred));
+        assert_eq!(
+            dl.last(),
+            Some(&TransferProgress {
+                bytes_transferred: payload.len() as u64,
+                total_bytes: Some(payload.len() as u64),
+            })
+        );
+
+        // Zero-byte download emits exactly one (0, Some(0)).
+        let zdl = Arc::new(Mutex::new(Vec::new()));
+        let zdl_c = Arc::clone(&zdl);
+        let empty = api
+            .download_with_progress("empty.bin", &DownloadOptions::new(), move |p| {
+                zdl_c.lock().unwrap().push(p);
+            })
+            .await
+            .unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(
+            *zdl.lock().unwrap(),
+            vec![TransferProgress {
+                bytes_transferred: 0,
+                total_bytes: Some(0),
+            }]
+        );
+
+        // Content-Encoding forces total_bytes to None.
+        let enc = Arc::new(Mutex::new(Vec::new()));
+        let enc_c = Arc::clone(&enc);
+        let enc_bytes = api
+            .download_with_progress("encoded.bin", &DownloadOptions::new(), move |p| {
+                enc_c.lock().unwrap().push(p);
+            })
+            .await
+            .unwrap();
+        assert_eq!(enc_bytes, b"hello");
+        assert_eq!(
+            *enc.lock().unwrap(),
+            vec![TransferProgress {
+                bytes_transferred: 5,
+                total_bytes: None,
+            }]
+        );
+
+        // Error response must emit zero progress reports.
+        let err_events = Arc::new(Mutex::new(Vec::new()));
+        let err_events_c = Arc::clone(&err_events);
+        let err = api
+            .download_with_progress("missing.bin", &DownloadOptions::new(), move |p| {
+                err_events_c.lock().unwrap().push(p);
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), Some(404));
+        assert!(err_events.lock().unwrap().is_empty());
     }
 }

@@ -2593,6 +2593,7 @@ dependencies = [
  "getrandom 0.4.3",
  "gloo-timers",
  "http",
+ "js-sys",
  "reqwest",
  "serde",
  "serde_json",

@@ -144,6 +144,26 @@ where
     }
 }
 
+// ── Wall clock ───────────────────────────────────────────────────────────────
+
+/// Current UTC Unix timestamp in whole seconds.
+///
+/// - **Native:** Uses `std::time::SystemTime::now()`.
+/// - **WASM:** Uses `js_sys::Date::now()`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Current UTC Unix timestamp in whole seconds (`Date.now() / 1000`).
+#[cfg(target_arch = "wasm32")]
+pub fn now_unix_secs() -> i64 {
+    (js_sys::Date::now() / 1000.0) as i64
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;

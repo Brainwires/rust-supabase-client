@@ -50,6 +50,7 @@ pub struct StorageClient {
     global_authorization: bool,
     max_download_bytes: Option<u64>,
     timeout: Option<Duration>,
+    auto_retry: bool,
 }
 
 impl fmt::Debug for StorageClient {
@@ -61,6 +62,7 @@ impl fmt::Debug for StorageClient {
             .field("session_token", &self.session_token)
             .field("max_download_bytes", &self.max_download_bytes)
             .field("timeout", &self.timeout)
+            .field("auto_retry", &self.auto_retry)
             .finish()
     }
 }
@@ -159,6 +161,7 @@ impl StorageClient {
             global_authorization,
             max_download_bytes: None,
             timeout: None,
+            auto_retry: true,
         })
     }
 
@@ -205,6 +208,24 @@ impl StorageClient {
         self
     }
 
+    /// Enable or disable automatic retries for read-only Storage requests
+    /// (`GET`, `HEAD`, `POST /object/list/{bucket}`, and
+    /// `POST /object/list-v2/{bucket}`).
+    ///
+    /// On by default (`true`), retrying up to 2 times (3 attempts total) with
+    /// jittered exponential backoff and `Retry-After` handling on transient
+    /// network failures and retryable HTTP statuses (`408`, `429` with
+    /// `Retry-After`, `500`, `502`, `503`, `504`, `520`–`524`, `530`).
+    pub fn with_auto_retry(mut self, enabled: bool) -> Self {
+        self.auto_retry = enabled;
+        self
+    }
+
+    /// Whether automatic retries are enabled for read-only Storage requests.
+    pub fn auto_retry(&self) -> bool {
+        self.auto_retry
+    }
+
     /// Get the base URL for the storage API.
     pub fn base_url(&self) -> &Url {
         &self.base_url
@@ -216,14 +237,14 @@ impl StorageClient {
     #[tracing::instrument(name = "storage.list_buckets", skip_all)]
     pub async fn list_buckets(&self) -> Result<Vec<Bucket>, StorageError> {
         let url = self.endpoint(&["bucket"]);
-        let resp = self.request(Method::GET, url)?.send().await?;
+        let resp = self.send_read_only(self.request(Method::GET, url)?).await?;
         self.handle_response(resp).await
     }
 
     /// Get a bucket by ID.
     pub async fn get_bucket(&self, id: &str) -> Result<Bucket, StorageError> {
         let url = self.endpoint(&["bucket", bucket_segment(id)?]);
-        let resp = self.request(Method::GET, url)?.send().await?;
+        let resp = self.send_read_only(self.request(Method::GET, url)?).await?;
         self.handle_response(resp).await
     }
 
@@ -306,6 +327,28 @@ impl StorageClient {
         self.handle_empty_response(resp).await
     }
 
+    /// Purge the CDN cache for every object in every bucket of the project.
+    ///
+    /// Sends `DELETE /cdn` (with `?transformations=true` when
+    /// [`transformations`](PurgeCacheOptions::transformations) is set to purge
+    /// only cached image transformations while leaving original files cached).
+    /// Requires the `service_role` key and a hosted CDN.
+    pub async fn purge_project_cache(
+        &self,
+        options: &PurgeCacheOptions,
+    ) -> Result<(), StorageError> {
+        let mut url = self.endpoint(&["cdn"]);
+        if options.transformations {
+            url.query_pairs_mut().append_pair("transformations", "true");
+        }
+        let resp = self
+            .request(Method::DELETE, url)?
+            .json(&json!({}))
+            .send()
+            .await?;
+        self.handle_empty_response(resp).await
+    }
+
     // ─── Bucket Lifecycle ────────────────────────────────────────
 
     /// Get the lifecycle policy stored on a bucket.
@@ -338,7 +381,7 @@ impl StorageClient {
         id: &str,
     ) -> Result<BucketLifecycleConfiguration, StorageError> {
         let url = self.endpoint(&["bucket", bucket_segment(id)?, "lifecycle"]);
-        let resp = self.request(Method::GET, url)?.send().await?;
+        let resp = self.send_read_only(self.request(Method::GET, url)?).await?;
         self.handle_response(resp).await
     }
 
@@ -472,6 +515,15 @@ impl StorageClient {
             req = req.timeout(t);
         }
         Ok(req)
+    }
+
+    /// Send a read-only Storage request with the client's [`auto_retry`](Self::auto_retry)
+    /// policy (`GET`, `HEAD`, `POST /object/list/{bucket}`, `POST /object/list-v2/{bucket}`).
+    pub(crate) async fn send_read_only(
+        &self,
+        req: RequestBuilder,
+    ) -> reqwest::Result<reqwest::Response> {
+        crate::retry::send_read_only(req, self.auto_retry).await
     }
 
     #[allow(dead_code)]
@@ -742,6 +794,7 @@ mod tests {
             .mount(&server)
             .await;
         mock_client(&server)
+            .with_auto_retry(false)
             .from("avatars")
             .exists("photo.png")
             .await
@@ -882,6 +935,207 @@ mod tests {
             .purge_bucket_cache("..", &PurgeCacheOptions::new())
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn wiremock_purge_project_cache() {
+        use wiremock::matchers::query_param;
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/storage/v1/cdn"))
+            .and(query_param("transformations", "true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"message": "ok"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/storage/v1/cdn"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"message": "ok"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let st = mock_client(&server);
+        st.purge_project_cache(&PurgeCacheOptions::new().transformations(true))
+            .await
+            .unwrap();
+        st.purge_project_cache(&PurgeCacheOptions::new())
+            .await
+            .unwrap();
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].url.query(), Some("transformations=true"));
+        assert_eq!(reqs[1].url.query(), None);
+    }
+
+    #[tokio::test]
+    async fn wiremock_auto_retry_retries_read_only_and_sets_retry_count() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use wiremock::{Request, Respond};
+
+        struct FailThenSucceed {
+            failures: usize,
+            status: u16,
+            retry_after: Option<&'static str>,
+            seen: Arc<AtomicUsize>,
+        }
+        impl Respond for FailThenSucceed {
+            fn respond(&self, _req: &Request) -> ResponseTemplate {
+                let n = self.seen.fetch_add(1, Ordering::SeqCst);
+                if n < self.failures {
+                    let mut tpl = ResponseTemplate::new(self.status)
+                        .set_body_json(json!({"message": "transient"}));
+                    if let Some(ra) = self.retry_after {
+                        tpl = tpl.insert_header("retry-after", ra);
+                    }
+                    tpl
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!([]))
+                }
+            }
+        }
+
+        let server = MockServer::start().await;
+        let seen = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("GET"))
+            .and(path("/storage/v1/bucket"))
+            .respond_with(FailThenSucceed {
+                failures: 2,
+                status: 503,
+                retry_after: None,
+                seen: Arc::clone(&seen),
+            })
+            .mount(&server)
+            .await;
+
+        let st = mock_client(&server);
+        assert!(st.auto_retry());
+        let buckets = st.list_buckets().await.unwrap();
+        assert!(buckets.is_empty());
+        assert_eq!(seen.load(Ordering::SeqCst), 3);
+
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs[0].headers.get("x-retry-count").is_none());
+        assert_eq!(reqs[1].headers.get("x-retry-count").unwrap(), "1");
+        assert_eq!(reqs[2].headers.get("x-retry-count").unwrap(), "2");
+        assert_eq!(reqs[2].headers.get_all("x-retry-count").iter().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn wiremock_auto_retry_429_rules_and_disable_toggle() {
+        let server = MockServer::start().await;
+        // 429 without Retry-After must NOT retry.
+        Mock::given(method("GET"))
+            .and(path("/storage/v1/bucket/no-ra"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(json!({"message": "slow down"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // 429 with Retry-After > 20s must NOT retry.
+        Mock::given(method("GET"))
+            .and(path("/storage/v1/bucket/long-ra"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("retry-after", "25")
+                    .set_body_json(json!({"message": "slow down"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        // 503 with auto_retry(false) must NOT retry.
+        Mock::given(method("GET"))
+            .and(path("/storage/v1/bucket/disabled"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // Mutations (POST upload, DELETE bucket) must NEVER retry even on 503.
+        Mock::given(method("DELETE"))
+            .and(path("/storage/v1/bucket/no-retry-del"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/b/no-retry-up.txt"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let st = mock_client(&server);
+        assert_eq!(st.get_bucket("no-ra").await.unwrap_err().status(), Some(429));
+        assert_eq!(
+            st.get_bucket("long-ra").await.unwrap_err().status(),
+            Some(429)
+        );
+        assert_eq!(
+            st.delete_bucket("no-retry-del").await.unwrap_err().status(),
+            Some(503)
+        );
+        assert_eq!(
+            st.from("b")
+                .upload("no-retry-up.txt", b"hi".to_vec(), FileOptions::new())
+                .await
+                .unwrap_err()
+                .status(),
+            Some(503)
+        );
+
+        let st_off = mock_client(&server).with_auto_retry(false);
+        assert!(!st_off.auto_retry());
+        assert_eq!(
+            st_off.get_bucket("disabled").await.unwrap_err().status(),
+            Some(503)
+        );
+    }
+
+    #[tokio::test]
+    async fn wiremock_auto_retry_retries_list_and_list_v2_posts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use wiremock::{Request, Respond};
+
+        struct FailOnce {
+            body: serde_json::Value,
+            seen: Arc<AtomicUsize>,
+        }
+        impl Respond for FailOnce {
+            fn respond(&self, _req: &Request) -> ResponseTemplate {
+                if self.seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(502)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(&self.body)
+                }
+            }
+        }
+
+        let server = MockServer::start().await;
+        let seen1 = Arc::new(AtomicUsize::new(0));
+        let seen2 = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/list/b"))
+            .respond_with(FailOnce {
+                body: json!([]),
+                seen: Arc::clone(&seen1),
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/storage/v1/object/list-v2/b"))
+            .respond_with(FailOnce {
+                body: json!({"hasNext": false, "folders": [], "objects": []}),
+                seen: Arc::clone(&seen2),
+            })
+            .mount(&server)
+            .await;
+
+        let api = mock_client(&server).from("b");
+        assert!(api.list(None, None).await.unwrap().is_empty());
+        assert!(!api.list_v2(None).await.unwrap().has_next);
+        assert_eq!(seen1.load(Ordering::SeqCst), 2);
+        assert_eq!(seen2.load(Ordering::SeqCst), 2);
     }
 
     const LIFECYCLE_PATH: &str = "/storage/v1/bucket/my%20bucket/lifecycle";
@@ -1541,7 +1795,7 @@ mod tests {
                 .mount(&server)
                 .await;
         }
-        let st = mock_client(&server);
+        let st = mock_client(&server).with_auto_retry(false);
         for (i, case) in ERROR_CASES.iter().enumerate() {
             let id = format!("case{i}");
             assert_api_error(st.get_bucket(&id).await.unwrap_err(), case, "get_bucket");
