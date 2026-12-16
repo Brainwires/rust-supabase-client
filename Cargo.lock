@@ -2553,7 +2553,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "supabase-client-auth"
-version = "0.6.3"
+version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -2586,7 +2586,7 @@ dependencies = [
 
 [[package]]
 name = "supabase-client-core"
-version = "0.6.3"
+version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -2610,7 +2610,7 @@ dependencies = [
 
 [[package]]
 name = "supabase-client-derive"
-version = "0.6.3"
+version = "0.7.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -2626,7 +2626,7 @@ dependencies = [
 
 [[package]]
 name = "supabase-client-functions"
-version = "0.6.3"
+version = "0.7.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -2643,7 +2643,7 @@ dependencies = [
 
 [[package]]
 name = "supabase-client-graphql"
-version = "0.6.3"
+version = "0.7.0"
 dependencies = [
  "reqwest",
  "serde",
@@ -2658,7 +2658,7 @@ dependencies = [
 
 [[package]]
 name = "supabase-client-query"
-version = "0.6.3"
+version = "0.7.0"
 dependencies = [
  "percent-encoding",
  "proptest",
@@ -2677,7 +2677,7 @@ dependencies = [
 
 [[package]]
 name = "supabase-client-realtime"
-version = "0.6.3"
+version = "0.7.0"
 dependencies = [
  "futures-util",
  "js-sys",
@@ -2702,7 +2702,7 @@ dependencies = [
 
 [[package]]
 name = "supabase-client-sdk"
-version = "0.6.3"
+version = "0.7.0"
 dependencies = [
  "reqwest",
  "serde",
@@ -2725,7 +2725,7 @@ dependencies = [
 
 [[package]]
 name = "supabase-client-storage"
-version = "0.6.3"
+version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2744,7 +2744,7 @@ dependencies = [
 
 [[package]]
 name = "supabase-client-wasm"
-version = "0.6.3"
+version = "0.7.0"
 dependencies = [
  "console_error_panic_hook",
  "js-sys",
