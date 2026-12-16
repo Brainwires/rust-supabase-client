@@ -159,6 +159,11 @@ pub use supabase_client_functions as functions;
 #[cfg_attr(docsrs, doc(cfg(feature = "graphql")))]
 pub use supabase_client_graphql as graphql;
 
+/// Cookie-based SSR authentication, 4 KB chunking, and web framework helpers.
+#[cfg(feature = "ssr")]
+#[cfg_attr(docsrs, doc(cfg(feature = "ssr")))]
+pub use supabase_client_ssr as ssr;
+
 /// The error of any Supabase service, for `?` in application code.
 ///
 /// Each variant wraps one service's error type unchanged (`Display` and
@@ -314,6 +319,8 @@ pub mod prelude {
 
     #[cfg(all(feature = "file-store", not(target_arch = "wasm32")))]
     pub use supabase_client_auth::FileStore;
+    #[cfg(all(feature = "keyring-store", not(target_arch = "wasm32")))]
+    pub use supabase_client_auth::{KeyringBackend, KeyringStore};
 
     #[cfg(feature = "auth")]
     pub use supabase_client_auth::{

@@ -11,6 +11,7 @@ on:
       - 'crates/supabase-client-auth/**'
       - 'crates/supabase-client-storage/**'
       - 'crates/supabase-client-query/**'
+      - 'crates/supabase-client-ssr/**'
       - 'crates/supabase-client-sdk/tests/lean_oracle.rs'
       - '.github/workflows/formal-lean.yml'
   push:
@@ -21,6 +22,7 @@ on:
       - 'crates/supabase-client-auth/**'
       - 'crates/supabase-client-storage/**'
       - 'crates/supabase-client-query/**'
+      - 'crates/supabase-client-ssr/**'
       - 'crates/supabase-client-sdk/tests/lean_oracle.rs'
       - '.github/workflows/formal-lean.yml'
   workflow_dispatch:

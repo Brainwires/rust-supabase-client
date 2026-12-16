@@ -26,6 +26,7 @@ rustls = [
     "supabase-client-storage?/rustls",
     "supabase-client-functions?/rustls",
     "supabase-client-graphql?/rustls",
+    "supabase-client-ssr?/rustls",
 ]
 ## TLS via the platform library (OpenSSL on Linux, SChannel, Secure Transport).
 ## Use with `default-features = false` to build without rustls/aws-lc-rs.
@@ -37,16 +38,20 @@ native-tls = [
     "supabase-client-storage?/native-tls",
     "supabase-client-functions?/native-tls",
     "supabase-client-graphql?/native-tls",
+    "supabase-client-ssr?/native-tls",
 ]
 query = ["dep:supabase-client-query"]
 derive = ["dep:supabase-client-derive", "query"]
 auth = ["dep:supabase-client-auth", "supabase-client-auth?/jwt-verify"]
 ## `FileStore`, a JSON-file session store for the auth client (native only).
 file-store = ["auth", "supabase-client-auth?/file-store"]
+## `KeyringStore`, an OS keychain/credential-manager session store (native only).
+keyring-store = ["auth", "supabase-client-auth?/keyring-store"]
 realtime = ["dep:supabase-client-realtime"]
 storage = ["dep:supabase-client-storage"]
 functions = ["dep:supabase-client-functions"]
 graphql = ["dep:supabase-client-graphql"]
+ssr = ["auth", "dep:supabase-client-ssr"]
 direct-sql = ["supabase-client-core/direct-sql", "supabase-client-query?/direct-sql"]
 full = ["query", "derive", "auth", "realtime", "storage", "functions", "graphql"]
 
@@ -61,6 +66,7 @@ supabase-client-realtime = { workspace = true, optional = true }
 supabase-client-storage = { workspace = true, optional = true }
 supabase-client-functions = { workspace = true, optional = true }
 supabase-client-graphql = { workspace = true, optional = true }
+supabase-client-ssr = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }

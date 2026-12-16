@@ -25,6 +25,9 @@ default = ["rustls", "jwt-verify"]
 jwt-verify = ["dep:rsa", "dep:p256", "dep:ed25519-dalek"]
 ## `FileStore`: a JSON-file `SessionStore` for CLIs and desktop apps (native only).
 file-store = ["dep:tempfile", "dep:libc"]
+## `KeyringStore`: OS credential-store `SessionStore` (macOS Keychain, Windows
+## Credential Manager, Linux Secret Service; native only).
+keyring-store = ["dep:keyring"]
 ## TLS via rustls (aws-lc-rs crypto, OS trust store). No OpenSSL needed.
 rustls = ["reqwest/rustls", "supabase-client-core/rustls"]
 ## TLS via the platform library (OpenSSL on Linux, SChannel, Secure Transport).
@@ -55,6 +58,8 @@ ed25519-dalek = { version = "3", default-features = false, optional = true }
 tokio = { workspace = true, features = ["rt", "time"] }
 # `FileStore` writes through an exclusively created, randomly named temp file.
 tempfile = { version = "3", optional = true }
+# `KeyringStore` persists sessions in the native OS credential store.
+keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "async-secret-service", "crypto-rust", "tokio"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # `O_NOFOLLOW` when opening the `FileStore` lock and session files on Unix.

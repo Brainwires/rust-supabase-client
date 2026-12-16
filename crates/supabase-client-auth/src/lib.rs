@@ -108,6 +108,9 @@ pub use store::FileStore;
 #[cfg(target_arch = "wasm32")]
 #[cfg_attr(docsrs, doc(cfg(target_arch = "wasm32")))]
 pub use store::LocalStorageStore;
+#[cfg(all(feature = "keyring-store", not(target_arch = "wasm32")))]
+#[cfg_attr(docsrs, doc(cfg(feature = "keyring-store")))]
+pub use store::{KeyringBackend, KeyringStore};
 pub use store::{MaybeSendSync, MemoryStore, SessionStore, StoreFuture};
 pub use types::*;
 

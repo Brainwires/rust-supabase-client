@@ -1,0 +1,48 @@
+[package]
+name = "supabase-client-ssr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Cookie-based SSR authentication, 4 KB chunking, PKCE callbacks, and web framework integrations for supabase-client-sdk"
+readme = "README.md"
+keywords = ["supabase", "ssr", "auth", "axum", "actix"]
+categories = ["web-programming::http-server", "authentication"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["rustls"]
+rustls = ["supabase-client-core/rustls", "supabase-client-auth/rustls"]
+native-tls = ["supabase-client-core/native-tls", "supabase-client-auth/native-tls"]
+axum = ["dep:axum", "dep:tower-layer", "dep:tower-service"]
+actix = ["dep:actix-web"]
+leptos = []
+dioxus = []
+
+[dependencies]
+supabase-client-core = { workspace = true }
+supabase-client-auth = { workspace = true, features = ["jwt-verify"] }
+base64.workspace = true
+http.workspace = true
+percent-encoding.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+axum = { version = "0.8", default-features = false, features = ["query", "http1", "tokio"], optional = true }
+tower-layer = { version = "0.3", optional = true }
+tower-service = { version = "0.3", optional = true }
+actix-web = { version = "4", default-features = false, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+wiremock.workspace = true
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

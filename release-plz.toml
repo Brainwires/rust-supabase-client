@@ -69,5 +69,9 @@ name = "supabase-client-graphql"
 version_group = "supabase-client"
 
 [[package]]
+name = "supabase-client-ssr"
+version_group = "supabase-client"
+
+[[package]]
 name = "supabase-client-wasm"
 version_group = "supabase-client"

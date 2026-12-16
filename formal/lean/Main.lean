@@ -17,6 +17,7 @@ open SupabaseFormal.RealtimeMachine
 open SupabaseFormal.AuthRedirect
 open SupabaseFormal.StorageRetry
 open SupabaseFormal.QueryFilter
+open SupabaseFormal.SsrCookie
 
 private def parseBoolBit (s : String) : Option Bool :=
   match s with
@@ -87,6 +88,19 @@ private def handleCommand (tokens : List String) : String :=
   | "pg-quote" :: rest =>
       let raw := String.intercalate " " rest
       quoteFilterValue raw
+  | ["ssr-safe-next", nextS, defaultS] =>
+      let nextOpt := if nextS == "-" then none else some nextS
+      validateNextRedirect nextOpt defaultS
+  | ["ssr-chunk-count", lenS, capS] =>
+      match lenS.toNat?, capS.toNat? with
+      | some len, some cap =>
+          if hcap : 0 < cap then
+            let xs := List.replicate len 'a'
+            let chunks := chunkList xs cap hcap
+            s!"{chunks.length} {chunks.flatten.length}"
+          else
+            "ERROR cap must be > 0"
+      | _, _ => "ERROR bad args"
   | _ => "ERROR unknown command"
 
 private def runLine (line : String) : String :=

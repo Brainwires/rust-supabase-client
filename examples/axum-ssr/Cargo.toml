@@ -1,0 +1,13 @@
+[package]
+name = "axum-ssr-example"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+supabase-client-sdk = { version = "0.8", features = ["query", "auth", "ssr"] }
+supabase-client-ssr = { version = "0.8", features = ["axum"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tracing-subscriber = "0.3"

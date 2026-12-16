@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-16
+
+Full-stack SSR & native desktop/CLI ecosystem release: `@supabase/ssr`-compatible cookie authentication crate (`supabase-client-ssr`), Axum / Actix-web middleware & extractors, Leptos & Dioxus fullstack SSR + WASM hydration helpers, native OS `KeyringStore`, starter templates, and expanded Lean 4 formal proofs (42 theorems).
+
+### Added
+
+- **SSR (`supabase-client-ssr`, `#29`):**
+  - New workspace crate `supabase-client-ssr` (also re-exported on `supabase-client-sdk` behind optional feature `ssr`), compiling cleanly on both native and `wasm32` targets.
+  - Framework-agnostic `CookieJar` trait and `InMemoryCookieJar` (`from_cookie_header`, `from_headers`, `set_cookie_headers`, `append_to_headers`).
+  - `CookieSessionStore` implementing `SessionStore` with `@supabase/ssr`-compatible `base64-` URL-safe Base64 encoding, automatic 4 KB cookie chunking (`MAX_CHUNK_SIZE = 3180`, `<key>.0`, `<key>.1`, …), and stale-chunk expiration.
+  - Secure cookie defaults (`HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=400d`) with `CookieOptions::dev_localhost()` for local HTTP development and RFC 6265 header-injection validation.
+  - Request-scoped `create_server_client` / `create_server_client_from_headers` defaulting to `FlowType::Pkce` with automatic cookie session refresh & rotation and server-verified `verified_user()` / `verified_claims()` helpers.
+  - PKCE `/auth/callback` exchange helper (`handle_pkce_callback`) with ironclad open-redirect protection (`validate_next_redirect` / `is_safe_relative_path`).
+- **Axum & Actix-web Middleware & Extractors (`#30`):**
+  - `axum` feature: Tower `SupabaseSsrLayer`, `FromRequestParts` extractors (`ServerSupabaseClient`, `SupabaseUser`, `OptionalSupabaseUser`), and ready-to-mount `pkce_callback_handler`.
+  - `actix` feature: Actix-web `SupabaseSsrMiddleware` (`Transform`) and `FromRequest` extractors (`ActixSupabaseClient`, `ActixSupabaseUser`, `ActixOptionalSupabaseUser`).
+  - Runnable starter template in [`examples/axum-ssr/`](examples/axum-ssr/).
+- **Leptos & Dioxus Fullstack SSR + WASM Hydration (`#31`):**
+  - `leptos` and `dioxus` features providing `ServerFnContext`, `HydrationSession`, `server_fn_client`, and client hydration helpers (`hydrate_browser_client` / `hydrate_client`) that keep `HttpOnly` refresh cookies strictly server-side.
+  - Starter templates in [`examples/leptos-fullstack/`](examples/leptos-fullstack/) and [`examples/dioxus-fullstack/`](examples/dioxus-fullstack/).
+- **Native OS Keyring `SessionStore` (`#32`):**
+  - Optional `keyring-store` feature on `supabase-client-auth` and `supabase-client-sdk` providing `KeyringStore` (macOS Keychain, Windows Credential Manager, Linux Secret Service via pure-Rust `zbus` without `libdbus`) and pluggable `KeyringBackend` trait, offloaded onto Tokio's blocking pool.
+  - Tauri desktop starter template in [`examples/tauri-app/`](examples/tauri-app/) demonstrating OS keychain persistence and PKCE deep-link OAuth callbacks.
+- **Formal Verification (Lean 4):** Added [`formal/lean/SupabaseFormal/SsrCookie.lean`](formal/lean/SupabaseFormal/SsrCookie.lean) (+8 theorems, now **42 machine-checked theorems**, 0 `sorry`, 0 custom axioms) proving lossless cookie chunking round-trip, strict chunk size ceilings, and open-redirect validator soundness, wired into `supabase-oracle` and `lean_oracle.rs`.
+
 ## [0.7.0] - 2026-12-16
 
 Major Supabase SDK capability-matrix parity release across Core/Client, Database/PostgREST, Storage (100% / 75-of-75 matrix parity), and Realtime, plus machine-checked Lean 4 formal verification, head-to-head Rust vs `@supabase/supabase-js` benchmarks, and an 8-layer QA guide.

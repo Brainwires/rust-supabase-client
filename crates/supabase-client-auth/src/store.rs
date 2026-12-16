@@ -567,6 +567,170 @@ impl SessionStore for FileStore {
     }
 }
 
+/// Pluggable low-level backend for [`KeyringStore`] (feature `keyring-store`,
+/// native targets only).
+///
+/// The default backend delegates to the operating system's credential manager
+/// (macOS Keychain, Windows Credential Manager, or Linux Secret Service via the
+/// `keyring` crate). Implement this trait to inject a mock vault in tests or to
+/// wrap a custom hardware/HSM secret store.
+#[cfg(all(feature = "keyring-store", not(target_arch = "wasm32")))]
+#[cfg_attr(docsrs, doc(cfg(feature = "keyring-store")))]
+pub trait KeyringBackend: Send + Sync + 'static {
+    /// Read the secret stored for `(service, key)`, returning `Ok(None)` when
+    /// no entry exists.
+    fn get(&self, service: &str, key: &str) -> Result<Option<String>, String>;
+    /// Write or replace the secret stored for `(service, key)`.
+    fn set(&self, service: &str, key: &str, value: &str) -> Result<(), String>;
+    /// Remove `(service, key)`; removing a missing entry must return `Ok(())`.
+    fn delete(&self, service: &str, key: &str) -> Result<(), String>;
+}
+
+#[cfg(all(feature = "keyring-store", not(target_arch = "wasm32")))]
+struct OsKeyringBackend;
+
+#[cfg(all(feature = "keyring-store", not(target_arch = "wasm32")))]
+impl KeyringBackend for OsKeyringBackend {
+    fn get(&self, service: &str, key: &str) -> Result<Option<String>, String> {
+        let entry = keyring::Entry::new(service, key).map_err(|e| e.to_string())?;
+        match entry.get_password() {
+            Ok(secret) => Ok(Some(secret)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn set(&self, service: &str, key: &str, value: &str) -> Result<(), String> {
+        let entry = keyring::Entry::new(service, key).map_err(|e| e.to_string())?;
+        entry.set_password(value).map_err(|e| e.to_string())
+    }
+
+    fn delete(&self, service: &str, key: &str) -> Result<(), String> {
+        let entry = keyring::Entry::new(service, key).map_err(|e| e.to_string())?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// Native OS credential-store [`SessionStore`] (feature `keyring-store`).
+///
+/// Persists Supabase auth sessions and PKCE code verifiers inside the platform's
+/// native secret store:
+/// - **macOS**: Keychain
+/// - **Windows**: Credential Manager
+/// - **Linux**: Secret Service (GNOME Keyring / KWallet)
+///
+/// Blocking keyring calls run on Tokio's blocking thread pool when a Tokio
+/// runtime is active so async tasks are never stalled. Because multiple CLI or
+/// desktop app instances share the OS keychain, [`SessionStore::is_shared`]
+/// returns `true`.
+#[cfg(all(feature = "keyring-store", not(target_arch = "wasm32")))]
+#[cfg_attr(docsrs, doc(cfg(feature = "keyring-store")))]
+#[derive(Clone)]
+pub struct KeyringStore {
+    service: Arc<str>,
+    backend: Arc<dyn KeyringBackend>,
+}
+
+#[cfg(all(feature = "keyring-store", not(target_arch = "wasm32")))]
+impl std::fmt::Debug for KeyringStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyringStore")
+            .field("service", &self.service)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(feature = "keyring-store", not(target_arch = "wasm32")))]
+enum KeyringOp {
+    Get(String),
+    Set(String, String),
+    Remove(String),
+}
+
+#[cfg(all(feature = "keyring-store", not(target_arch = "wasm32")))]
+impl KeyringStore {
+    /// Create a [`KeyringStore`] backed by the operating system's native
+    /// credential store under the given application `service` identifier
+    /// (for example `"com.example.myapp"`).
+    pub fn new(service: impl Into<String>) -> Self {
+        Self::with_backend(service, Arc::new(OsKeyringBackend))
+    }
+
+    /// Create a [`KeyringStore`] with an explicit [`KeyringBackend`] (useful
+    /// for deterministic unit/CI testing or custom vault integrations).
+    pub fn with_backend(service: impl Into<String>, backend: Arc<dyn KeyringBackend>) -> Self {
+        let s: String = service.into();
+        Self {
+            service: Arc::from(s),
+            backend,
+        }
+    }
+
+    /// The keyring service identifier configured for this store.
+    pub fn service(&self) -> &str {
+        &self.service
+    }
+
+    fn execute(
+        service: &str,
+        backend: &dyn KeyringBackend,
+        op: KeyringOp,
+    ) -> Result<Option<String>, AuthError> {
+        match op {
+            KeyringOp::Get(key) => backend
+                .get(service, &key)
+                .map_err(|e| AuthError::Storage(format!("keyring get '{key}': {e}"))),
+            KeyringOp::Set(key, value) => backend
+                .set(service, &key, &value)
+                .map(|()| None)
+                .map_err(|e| AuthError::Storage(format!("keyring set '{key}': {e}"))),
+            KeyringOp::Remove(key) => backend
+                .delete(service, &key)
+                .map(|()| None)
+                .map_err(|e| AuthError::Storage(format!("keyring delete '{key}': {e}"))),
+        }
+    }
+
+    async fn run(&self, op: KeyringOp) -> Result<Option<String>, AuthError> {
+        let service = Arc::clone(&self.service);
+        let backend = Arc::clone(&self.backend);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle
+                .spawn_blocking(move || Self::execute(&service, backend.as_ref(), op))
+                .await
+                .map_err(|e| AuthError::Storage(format!("keyring worker failed: {e}")))?
+        } else {
+            Self::execute(&service, backend.as_ref(), op)
+        }
+    }
+}
+
+#[cfg(all(feature = "keyring-store", not(target_arch = "wasm32")))]
+impl SessionStore for KeyringStore {
+    fn get_item<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<String>> {
+        Box::pin(async move { self.run(KeyringOp::Get(key.to_string())).await })
+    }
+
+    fn set_item<'a>(&'a self, key: &'a str, value: &'a str) -> StoreFuture<'a, ()> {
+        Box::pin(async move {
+            self.run(KeyringOp::Set(key.to_string(), value.to_string()))
+                .await
+                .map(drop)
+        })
+    }
+
+    fn remove_item<'a>(&'a self, key: &'a str) -> StoreFuture<'a, ()> {
+        Box::pin(async move { self.run(KeyringOp::Remove(key.to_string())).await.map(drop) })
+    }
+
+    fn is_shared(&self) -> bool {
+        true
+    }
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))] // tokio / wiremock: native-only dev-dependencies
 mod tests {
     use super::*;
@@ -1012,5 +1176,109 @@ mod tests {
         assert_eq!(std::fs::read(&locked).unwrap(), br#"{"k":"v"}"#);
         assert_eq!(names_in(&dir), expected);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "keyring-store", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn keyring_store_roundtrip_and_error_mapping() {
+        #[derive(Default)]
+        struct MockVault {
+            entries: Mutex<HashMap<(String, String), String>>,
+            fail_next: Mutex<Option<String>>,
+        }
+
+        impl KeyringBackend for MockVault {
+            fn get(&self, service: &str, key: &str) -> Result<Option<String>, String> {
+                if let Some(msg) = self.fail_next.lock().unwrap().take() {
+                    return Err(msg);
+                }
+                Ok(self
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .get(&(service.to_string(), key.to_string()))
+                    .cloned())
+            }
+
+            fn set(&self, service: &str, key: &str, value: &str) -> Result<(), String> {
+                if let Some(msg) = self.fail_next.lock().unwrap().take() {
+                    return Err(msg);
+                }
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .insert((service.to_string(), key.to_string()), value.to_string());
+                Ok(())
+            }
+
+            fn delete(&self, service: &str, key: &str) -> Result<(), String> {
+                if let Some(msg) = self.fail_next.lock().unwrap().take() {
+                    return Err(msg);
+                }
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .remove(&(service.to_string(), key.to_string()));
+                Ok(())
+            }
+        }
+
+        let vault = Arc::new(MockVault::default());
+        let store = KeyringStore::with_backend(
+            "com.brainwires.test",
+            Arc::clone(&vault) as Arc<dyn KeyringBackend>,
+        );
+        assert_eq!(store.service(), "com.brainwires.test");
+        assert!(store.is_shared());
+        assert!(format!("{store:?}").contains("com.brainwires.test"));
+
+        // Empty read returns None; delete of missing key is idempotent Ok(()).
+        assert_eq!(store.get_item("sb-ref-auth-token").await.unwrap(), None);
+        store.remove_item("sb-ref-auth-token").await.unwrap();
+
+        // Set / get / overwrite / delete round-trip.
+        store
+            .set_item("sb-ref-auth-token", "session-1")
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_item("sb-ref-auth-token")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("session-1")
+        );
+        store
+            .set_item("sb-ref-auth-token", "session-2")
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_item("sb-ref-auth-token")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("session-2")
+        );
+        store.remove_item("sb-ref-auth-token").await.unwrap();
+        assert_eq!(store.get_item("sb-ref-auth-token").await.unwrap(), None);
+
+        // Backend errors map cleanly to AuthError::Storage.
+        *vault.fail_next.lock().unwrap() = Some("keychain locked".to_string());
+        let err = store.get_item("sb-ref-auth-token").await.unwrap_err();
+        assert!(matches!(err, AuthError::Storage(ref m) if m.contains("keychain locked")));
+
+        *vault.fail_next.lock().unwrap() = Some("permission denied".to_string());
+        let err = store.set_item("sb-ref-auth-token", "v").await.unwrap_err();
+        assert!(matches!(err, AuthError::Storage(ref m) if m.contains("permission denied")));
+
+        *vault.fail_next.lock().unwrap() = Some("service unavailable".to_string());
+        let err = store.remove_item("sb-ref-auth-token").await.unwrap_err();
+        assert!(matches!(err, AuthError::Storage(ref m) if m.contains("service unavailable")));
+
+        // Verify `KeyringStore::new` constructs cleanly with the OS backend.
+        let os_store = KeyringStore::new("com.brainwires.os-smoke");
+        assert_eq!(os_store.service(), "com.brainwires.os-smoke");
     }
 }

@@ -1,0 +1,15 @@
+[package]
+name = "dioxus-fullstack-example"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+server = ["dioxus/server", "supabase-client-ssr/dioxus"]
+web = ["dioxus/web", "supabase-client-ssr/dioxus"]
+
+[dependencies]
+dioxus = { version = "0.7", features = ["fullstack"] }
+serde = { version = "1", features = ["derive"] }
+supabase-client-sdk = { version = "0.8", features = ["query", "auth"] }
+supabase-client-ssr = { version = "0.8", features = ["dioxus"] }

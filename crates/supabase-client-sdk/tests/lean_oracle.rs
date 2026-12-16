@@ -313,3 +313,51 @@ fn lean_oracle_realtime_rules_roundtrip() {
     // Foreground probe with already-unacked heartbeat sends NO frame and pauses regular timer.
     assert_eq!(oracle.query("rt-fg-probe 1 1 0"), "0 1 1 0");
 }
+
+#[cfg(feature = "ssr")]
+#[test]
+fn lean_oracle_ssr_chunking_and_redirect_match_rust() {
+    let Some(mut oracle) = LeanOracle::spawn() else {
+        return;
+    };
+
+    // Cross-check open-redirect validator against proved Lean 4 spec.
+    let cases = [
+        ("/dashboard", "/"),
+        ("/", "/home"),
+        ("/a/b?x=1#y", "/"),
+        ("//evil.com", "/home"),
+        (r"/\evil.com", "/home"),
+        ("https://evil.com", "/home"),
+        ("javascript:alert(1)", "/home"),
+        ("relative-no-slash", "/home"),
+        ("//evil.com", "//also-evil.com"),
+    ];
+    for (next, default) in cases {
+        let expected = oracle.query(&format!("ssr-safe-next {next} {default}"));
+        let got = supabase_client_sdk::ssr::validate_next_redirect(Some(next), default);
+        assert_eq!(
+            got, expected,
+            "mismatch for next={next:?} default={default:?}"
+        );
+    }
+
+    // Cross-check cookie chunking counts and lossless total byte count.
+    for (len, cap) in [
+        (1usize, 3180usize),
+        (3180, 3180),
+        (3181, 3180),
+        (10_000, 3180),
+        (25, 7),
+    ] {
+        let expected = oracle.query(&format!("ssr-chunk-count {len} {cap}"));
+        let payload = "a".repeat(len);
+        let chunks = supabase_client_sdk::ssr::split_chunks(&payload, cap);
+        let total: usize = chunks.iter().map(String::len).sum();
+        assert_eq!(
+            format!("{} {total}", chunks.len()),
+            expected,
+            "mismatch for len={len} cap={cap}"
+        );
+    }
+}

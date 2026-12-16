@@ -50,3 +50,13 @@ appears and only standard Lean 4 core axioms (`propext`, `Quot.sound`,
 #print axioms SupabaseFormal.QueryFilter.escape_chars_length_ge
 #print axioms SupabaseFormal.QueryFilter.quote_special_length_ge
 #print axioms SupabaseFormal.QueryFilter.filter_depth_exceeding_max_rejected
+
+-- SSR Cookie Chunking & Open-Redirect Validation (8 theorems)
+#print axioms SupabaseFormal.SsrCookie.chunkList_flatten
+#print axioms SupabaseFormal.SsrCookie.chunkList_size_bound
+#print axioms SupabaseFormal.SsrCookie.chunkList_non_empty
+#print axioms SupabaseFormal.SsrCookie.root_is_safe_redirect
+#print axioms SupabaseFormal.SsrCookie.validate_next_redirect_always_safe
+#print axioms SupabaseFormal.SsrCookie.protocol_relative_rejected
+#print axioms SupabaseFormal.SsrCookie.backslash_prefix_rejected
+#print axioms SupabaseFormal.SsrCookie.non_slash_prefix_rejected
