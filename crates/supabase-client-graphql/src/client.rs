@@ -5,7 +5,7 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use supabase_client_core::http::{bearer_header, read_error_body, sensitive_header, HttpClient};
-use supabase_client_core::AccessToken;
+use supabase_client_core::{AccessToken, AccessTokenProvider};
 use tracing::debug;
 use url::Url;
 
@@ -156,6 +156,12 @@ impl GraphqlClient {
         self
     }
 
+    /// Set a third-party async JWT callback (e.g. Clerk, Auth0, Firebase).
+    pub fn with_access_token_provider(mut self, provider: AccessTokenProvider) -> Self {
+        self.http = self.http.with_access_token_provider(Some(provider));
+        self
+    }
+
     /// Get the GraphQL endpoint URL.
     pub fn base_url(&self) -> &Url {
         &self.base_url
@@ -182,10 +188,19 @@ impl GraphqlClient {
 
     /// The token requests currently send as `Authorization: Bearer`, if it
     /// is not the API key.
-    fn bearer_override(&self) -> Option<String> {
-        self.auth_override
-            .get()
-            .or_else(|| self.session_token.as_ref().and_then(|t| t.get()))
+    async fn resolve_bearer_override(&self) -> Result<Option<String>, GraphqlError> {
+        if let Some(tok) = self.auth_override.get() {
+            return Ok(Some(tok));
+        }
+        if let Some(provider) = self.http.access_token_provider() {
+            return provider.get_token().await.map_err(|e| {
+                GraphqlError::InvalidConfig(format!(
+                    "Failed to resolve third-party access token: {}",
+                    e
+                ))
+            });
+        }
+        Ok(self.session_token.as_ref().and_then(|t| t.get()))
     }
 
     /// Execute a raw GraphQL query/mutation and deserialize `data` into `T`.
@@ -267,9 +282,9 @@ impl GraphqlClient {
 
         let mut request = self.http.post(self.base_url.as_str()).json(&body);
 
-        // The user JWT (set_auth, or the shared session) replaces the
-        // default `Bearer <api key>`; `apikey` stays the API key.
-        if let Some(token) = self.bearer_override() {
+        // The user JWT (set_auth, third-party provider, or the shared session)
+        // replaces the default `Bearer <api key>`; `apikey` stays the API key.
+        if let Some(token) = self.resolve_bearer_override().await? {
             request = request.header(
                 reqwest::header::AUTHORIZATION,
                 bearer_header(&token).map_err(|e| {
@@ -416,30 +431,58 @@ mod tests {
         assert_eq!(client.api_key(), "my-key");
     }
 
-    #[test]
-    fn set_auth_updates_override() {
+    #[tokio::test]
+    async fn set_auth_updates_override() {
         let client = GraphqlClient::new("https://example.supabase.co", "test-key").unwrap();
         assert!(client.auth_override.get().is_none());
         client.set_auth("new-token");
         assert_eq!(client.auth_override.get().as_deref(), Some("new-token"));
         client.clear_auth();
-        assert!(client.bearer_override().is_none());
+        assert!(client.resolve_bearer_override().await.unwrap().is_none());
     }
 
-    #[test]
-    fn session_token_is_followed_and_set_auth_wins() {
+    #[tokio::test]
+    async fn session_token_is_followed_and_set_auth_wins() {
         let slot = AccessToken::new();
         let client = GraphqlClient::new("https://example.supabase.co", "test-key")
             .unwrap()
             .with_session_token(slot.clone());
-        assert!(client.bearer_override().is_none());
+        assert!(client.resolve_bearer_override().await.unwrap().is_none());
         slot.set("session-jwt");
-        assert_eq!(client.bearer_override().as_deref(), Some("session-jwt"));
+        assert_eq!(
+            client.resolve_bearer_override().await.unwrap().as_deref(),
+            Some("session-jwt")
+        );
         client.set_auth("explicit");
-        assert_eq!(client.bearer_override().as_deref(), Some("explicit"));
+        assert_eq!(
+            client.resolve_bearer_override().await.unwrap().as_deref(),
+            Some("explicit")
+        );
         client.clear_auth();
         slot.clear();
-        assert!(client.bearer_override().is_none());
+        assert!(client.resolve_bearer_override().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn third_party_access_token_provider_is_resolved_and_errors_propagate() {
+        let client = GraphqlClient::new("https://example.supabase.co", "test-key")
+            .unwrap()
+            .with_access_token_provider(AccessTokenProvider::new(|| async {
+                Ok(Some("external-jwt".to_string()))
+            }));
+        assert_eq!(
+            client.resolve_bearer_override().await.unwrap().as_deref(),
+            Some("external-jwt")
+        );
+
+        let failing = GraphqlClient::new("https://example.supabase.co", "test-key")
+            .unwrap()
+            .with_access_token_provider(AccessTokenProvider::new(|| async {
+                Err(supabase_client_core::SupabaseError::Config(
+                    "provider failed".into(),
+                ))
+            }));
+        assert!(failing.resolve_bearer_override().await.is_err());
     }
 
     #[test]

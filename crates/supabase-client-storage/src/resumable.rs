@@ -419,7 +419,8 @@ impl ResumableUpload {
         let mut req = self
             .api
             .client()
-            .request(Method::POST, endpoint)?
+            .request(Method::POST, endpoint)
+            .await?
             .header("tus-resumable", TUS_VERSION)
             .header("upload-length", total)
             .header(
@@ -451,7 +452,8 @@ impl ResumableUpload {
         let resp = self
             .api
             .client()
-            .request(Method::HEAD, url.clone())?
+            .request(Method::HEAD, url.clone())
+            .await?
             .header("tus-resumable", TUS_VERSION)
             .header("cache-control", "no-store")
             .send()
@@ -474,7 +476,8 @@ impl ResumableUpload {
         let resp = self
             .api
             .client()
-            .request(Method::PATCH, url.clone())?
+            .request(Method::PATCH, url.clone())
+            .await?
             .header("tus-resumable", TUS_VERSION)
             .header("upload-offset", offset)
             .header("content-type", "application/offset+octet-stream")

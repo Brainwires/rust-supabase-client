@@ -98,6 +98,8 @@ pub(crate) struct AuthClientInner {
     storage: Arc<dyn SessionStore>,
     storage_key: String,
     flow_type: FlowType,
+    detect_session_in_url: DetectSessionInUrl,
+    allow_implicit_redirect_tokens: bool,
     /// Total timeout of one refresh request when the transport has none
     /// ([`REFRESH_REQUEST_TIMEOUT`]; shortened by the unit tests).
     refresh_timeout: std::time::Duration,
@@ -234,10 +236,52 @@ impl std::fmt::Debug for AuthClientInner {
     }
 }
 
+/// Controls whether and how [`AuthClient`] detects incoming auth redirect URLs
+/// (OAuth callbacks, magic links, email-change confirmations).
+#[derive(Clone, Default)]
+pub enum DetectSessionInUrl {
+    /// Do not automatically detect auth parameters in browser URLs.
+    Disabled,
+    /// Automatically detect auth redirect URLs using the default rules.
+    #[default]
+    Enabled,
+    /// Only treat a URL as an auth redirect when the predicate returns `true`
+    /// (useful when an application handles callbacks from multiple OAuth
+    /// providers).
+    Predicate(Arc<dyn Fn(&str) -> bool + Send + Sync>),
+}
+
+impl std::fmt::Debug for DetectSessionInUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Disabled => f.write_str("Disabled"),
+            Self::Enabled => f.write_str("Enabled"),
+            Self::Predicate(_) => f.write_str("Predicate(<fn>)"),
+        }
+    }
+}
+
+/// Outcome of [`AuthClient::handle_redirect_url`].
+#[derive(Debug, Clone)]
+pub enum RedirectUrlOutcome {
+    /// The URL did not match any auth redirect flow (or was rejected by a
+    /// configured [`DetectSessionInUrl::Predicate`]).
+    NotAuthRedirect,
+    /// A session was established and stored from the redirect (PKCE code
+    /// exchange or accepted implicit tokens).
+    Session(Box<Session>),
+    /// The server accepted the first link of an email-change confirmation and
+    /// is waiting for the second. No session was changed and no event emitted.
+    EmailChangePending {
+        /// Confirmation status message from the redirect `message` parameter.
+        message: String,
+    },
+}
+
 /// Options for [`AuthClient::with_options`].
 ///
 /// Mirrors the `auth` options of `supabase-js` `createClient`: `storage`,
-/// `storageKey`, `flowType`.
+/// `storageKey`, `flowType`, `detectSessionInUrl`.
 #[non_exhaustive]
 #[derive(Clone, Default)]
 pub struct AuthClientOptions {
@@ -258,6 +302,16 @@ pub struct AuthClientOptions {
     /// [`SessionStore::is_shared`] says other clients write it (the
     /// browser's `LocalStorageStore`, a `FileStore`), off otherwise.
     pub cross_tab: Option<bool>,
+    /// Controls whether and how incoming OAuth/magic-link redirect URLs are
+    /// detected (boolean or custom URL predicate). Defaults to
+    /// [`DetectSessionInUrl::Enabled`].
+    pub detect_session_in_url: DetectSessionInUrl,
+    /// Whether [`AuthClient::handle_redirect_url`] accepts implicit tokens
+    /// (`access_token` / `refresh_token`) directly in a redirect URL.
+    ///
+    /// Defaults to `false` to protect against login CSRF; enable only when
+    /// accepting implicit links (e.g. admin-generated invite/recovery links).
+    pub allow_implicit_redirect_tokens: bool,
     /// The unit tests' override of [`REFRESH_REQUEST_TIMEOUT`].
     pub(crate) refresh_timeout: Option<std::time::Duration>,
 }
@@ -323,6 +377,35 @@ impl AuthClientOptions {
         self.token_sink = Some(token);
         self
     }
+
+    /// Enable or disable automatic redirect URL detection on browser
+    /// initialization (`initialize()`).
+    pub fn detect_session_in_url(mut self, enabled: bool) -> Self {
+        self.detect_session_in_url = if enabled {
+            DetectSessionInUrl::Enabled
+        } else {
+            DetectSessionInUrl::Disabled
+        };
+        self
+    }
+
+    /// Supply a custom predicate `(url: &str) -> bool` that decides whether a
+    /// given URL should be handled as a Supabase Auth redirect.
+    pub fn detect_session_in_url_predicate<F>(mut self, predicate: F) -> Self
+    where
+        F: Fn(&str) -> bool + Send + Sync + 'static,
+    {
+        self.detect_session_in_url = DetectSessionInUrl::Predicate(Arc::new(predicate));
+        self
+    }
+
+    /// Allow [`AuthClient::handle_redirect_url`] (and browser redirect
+    /// detection) to accept implicit tokens (`access_token` + `refresh_token`)
+    /// in the URL. Off by default for CSRF safety.
+    pub fn allow_implicit_redirect_tokens(mut self, allow: bool) -> Self {
+        self.allow_implicit_redirect_tokens = allow;
+        self
+    }
 }
 
 impl std::fmt::Debug for AuthClientOptions {
@@ -336,6 +419,11 @@ impl std::fmt::Debug for AuthClientOptions {
             .field("flow_type", &self.flow_type)
             .field("token_sink", &self.token_sink)
             .field("cross_tab", &self.cross_tab)
+            .field("detect_session_in_url", &self.detect_session_in_url)
+            .field(
+                "allow_implicit_redirect_tokens",
+                &self.allow_implicit_redirect_tokens,
+            )
             .finish()
     }
 }
@@ -519,6 +607,8 @@ impl AuthClient {
                     .flatten(),
                 storage_key,
                 flow_type: options.flow_type,
+                detect_session_in_url: options.detect_session_in_url,
+                allow_implicit_redirect_tokens: options.allow_implicit_redirect_tokens,
                 refresh_timeout: options.refresh_timeout.unwrap_or(REFRESH_REQUEST_TIMEOUT),
                 cross_tab_mode,
                 oauth_spent: Arc::new(OAuthSpentGuard::default()),
@@ -545,6 +635,12 @@ impl AuthClient {
         client: &SupabaseClient,
         options: Option<AuthClientOptions>,
     ) -> Result<Self, AuthError> {
+        if client.has_third_party_auth() {
+            return Err(AuthError::InvalidConfig(
+                "Supabase Auth is disabled when a third-party access_token_provider is configured"
+                    .to_string(),
+            ));
+        }
         let extensions = client.extensions();
         if let Some(existing) = extensions.get::<AuthClient>() {
             if options.is_some() {
@@ -618,7 +714,141 @@ impl AuthClient {
     /// error is logged and the (expired) stored session is kept so a later
     /// `get_session()` can retry.
     pub async fn initialize(&self) -> Result<Option<Session>, AuthError> {
+        #[cfg(target_arch = "wasm32")]
+        if !matches!(self.inner.detect_session_in_url, DetectSessionInUrl::Disabled) {
+            if let Some(href) = browser_location_href() {
+                match self.handle_redirect_url(&href).await? {
+                    RedirectUrlOutcome::Session(session) => {
+                        strip_browser_redirect_params(&href);
+                        return Ok(Some(*session));
+                    }
+                    RedirectUrlOutcome::EmailChangePending { .. } => {
+                        strip_browser_redirect_params(&href);
+                    }
+                    RedirectUrlOutcome::NotAuthRedirect => {}
+                }
+            }
+        }
         self.current(|op| Command::Initialize { op }).await
+    }
+
+    /// Inspect an OAuth / magic-link / email-change redirect URL and apply the
+    /// matching flow (PKCE code exchange, implicit tokens when enabled, email
+    /// change confirmation, or error extraction).
+    ///
+    /// Reads both the query string and fragment as a single parameter map; when
+    /// a key appears in both, the fragment value wins. If a
+    /// [`DetectSessionInUrl::Predicate`] is configured and returns `false` for
+    /// `url`, returns [`RedirectUrlOutcome::NotAuthRedirect`] without making
+    /// any network request.
+    #[tracing::instrument(name = "auth.handle_redirect_url", skip_all)]
+    pub async fn handle_redirect_url(&self, url: &str) -> Result<RedirectUrlOutcome, AuthError> {
+        if let DetectSessionInUrl::Predicate(pred) = &self.inner.detect_session_in_url {
+            if !pred(url) {
+                return Ok(RedirectUrlOutcome::NotAuthRedirect);
+            }
+        }
+
+        let parsed = Url::parse(url)?;
+        let params = extract_redirect_params(&parsed);
+
+        // 1. Error redirect: do not alter session or PKCE verifier.
+        if params.contains_key("error")
+            || params.contains_key("error_code")
+            || params.contains_key("error_description")
+        {
+            let code_str = params
+                .get("error_code")
+                .or_else(|| params.get("error"))
+                .filter(|s| !s.is_empty());
+            let message = params
+                .get("error_description")
+                .or_else(|| params.get("error"))
+                .or_else(|| params.get("error_code"))
+                .cloned()
+                .unwrap_or_else(|| "Authentication redirect error".to_string());
+            let error_code = code_str.map(|c| AuthErrorCode::from(c.as_str()));
+            return Err(AuthError::api(400, message, error_code));
+        }
+
+        // 2. Email change first-link confirmation: pending, no session change, no event.
+        if let Some(message) = params.get("message") {
+            return Ok(RedirectUrlOutcome::EmailChangePending {
+                message: message.clone(),
+            });
+        }
+
+        // 3. PKCE code exchange.
+        if let Some(code) = params.get("code").filter(|c| !c.is_empty()) {
+            let session = self.exchange_code_for_session(code, None).await?;
+            return Ok(RedirectUrlOutcome::Session(Box::new(session)));
+        }
+
+        // 4. Implicit tokens (opt-in for CSRF protection).
+        if let Some(access_token) = params.get("access_token").filter(|t| !t.is_empty()) {
+            if !self.inner.allow_implicit_redirect_tokens {
+                return Err(AuthError::InvalidConfig(
+                    "Implicit redirect tokens are disabled; enable \
+                     AuthClientOptions::allow_implicit_redirect_tokens(true) to accept them"
+                        .to_string(),
+                ));
+            }
+            let refresh_token = params
+                .get("refresh_token")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AuthError::InvalidConfig(
+                        "Incomplete redirect tokens: missing refresh_token".to_string(),
+                    )
+                })?;
+            let token_type = params
+                .get("token_type")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AuthError::InvalidConfig(
+                        "Incomplete redirect tokens: missing token_type".to_string(),
+                    )
+                })?;
+            let expires_in = params
+                .get("expires_in")
+                .and_then(|s| s.parse::<i64>().ok())
+                .ok_or_else(|| {
+                    AuthError::InvalidConfig(
+                        "Incomplete redirect tokens: missing or invalid expires_in".to_string(),
+                    )
+                })?;
+            let expires_at = params
+                .get("expires_at")
+                .and_then(|s| s.parse::<i64>().ok())
+                .or_else(|| Some(supabase_client_core::platform::now_unix_secs() + expires_in));
+
+            let user = self.get_user(access_token).await?;
+            let session = Session {
+                access_token: access_token.clone(),
+                refresh_token: refresh_token.clone(),
+                expires_in,
+                expires_at,
+                token_type: token_type.clone(),
+                user,
+            };
+            let event = if params.get("type").map(String::as_str) == Some("recovery") {
+                AuthChangeEvent::PasswordRecovery
+            } else {
+                AuthChangeEvent::SignedIn
+            };
+            self.store_session(&session, event).await;
+            return Ok(RedirectUrlOutcome::Session(Box::new(session)));
+        }
+
+        // 5. Bare `sb` marker without any result.
+        if params.contains_key("sb") {
+            return Err(AuthError::InvalidConfig(
+                "Auth redirect URL contains 'sb' marker without a result".to_string(),
+            ));
+        }
+
+        // 6. Not an auth redirect.
+        Ok(RedirectUrlOutcome::NotAuthRedirect)
     }
 
     /// Read the session from the [`SessionStore`] again and adopt what
@@ -2961,6 +3191,96 @@ fn assurance_level_from_claims(
         current_level,
         next_level,
         current_authentication_methods: amr,
+    }
+}
+
+/// Extract query + fragment parameters from an auth redirect URL.
+///
+/// When a key appears in both the query string and the fragment, the fragment
+/// value wins (per the Supabase Auth redirect URL specification).
+fn extract_redirect_params(url: &Url) -> std::collections::HashMap<String, String> {
+    let mut params = std::collections::HashMap::new();
+    for (k, v) in url.query_pairs() {
+        params.insert(k.into_owned(), v.into_owned());
+    }
+    if let Some(frag) = url.fragment() {
+        for (k, v) in url::form_urlencoded::parse(frag.as_bytes()) {
+            params.insert(k.into_owned(), v.into_owned());
+        }
+    }
+    params
+}
+
+/// Auth redirect parameter names stripped from `window.location` after a
+/// browser redirect is handled so page reloads do not replay it.
+#[cfg(target_arch = "wasm32")]
+const REDIRECT_PARAM_KEYS: &[&str] = &[
+    "code",
+    "sb_flow_id",
+    "access_token",
+    "refresh_token",
+    "token_type",
+    "expires_in",
+    "expires_at",
+    "provider_token",
+    "provider_refresh_token",
+    "type",
+    "message",
+    "error",
+    "error_code",
+    "error_description",
+    "sb",
+];
+
+#[cfg(target_arch = "wasm32")]
+fn browser_location_href() -> Option<String> {
+    web_sys::window().and_then(|w| w.location().href().ok())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn strip_browser_redirect_params(href: &str) {
+    let Ok(mut parsed) = Url::parse(href) else {
+        return;
+    };
+    let kept_query: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| !REDIRECT_PARAM_KEYS.contains(&k.as_ref()))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if kept_query.is_empty() {
+        parsed.set_query(None);
+    } else {
+        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in kept_query {
+            ser.append_pair(&k, &v);
+        }
+        let qs = ser.finish();
+        parsed.set_query(Some(&qs));
+    }
+    if let Some(frag) = parsed.fragment() {
+        let kept_frag: Vec<(String, String)> = url::form_urlencoded::parse(frag.as_bytes())
+            .filter(|(k, _)| !REDIRECT_PARAM_KEYS.contains(&k.as_ref()))
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        if kept_frag.is_empty() {
+            parsed.set_fragment(None);
+        } else {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            for (k, v) in kept_frag {
+                ser.append_pair(&k, &v);
+            }
+            let fs = ser.finish();
+            parsed.set_fragment(Some(&fs));
+        }
+    }
+    if let Some(window) = web_sys::window() {
+        if let Ok(history) = window.history() {
+            let _ = history.replace_state_with_url(
+                &wasm_bindgen::JsValue::NULL,
+                "",
+                Some(parsed.as_str()),
+            );
+        }
     }
 }
 
@@ -7901,5 +8221,159 @@ mod tests {
             assert!(a.is_spent_refresh_token(&format!("t{i}")), "t{i}");
         }
         assert!(!a.is_spent_refresh_token("t99"));
+    }
+
+    #[tokio::test]
+    async fn handle_redirect_url_covers_all_spec_flows_and_predicate() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/token"))
+            .and(query_param("grant_type", "pkce"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "pkce-jwt",
+                "refresh_token": "pkce-rt",
+                "expires_in": 3600,
+                "token_type": "bearer",
+                "user": { "id": "u-1", "email": "alice@example.com" }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/auth/v1/user"))
+            .and(wiremock::matchers::header("authorization", "Bearer imp-jwt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "u-2",
+                "email": "bob@example.com"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let auth = AuthClient::new(&server.uri(), "anon").unwrap();
+
+        // Row 6: unrelated URL -> NotAuthRedirect
+        assert!(matches!(
+            auth.handle_redirect_url("https://app.example.com/home?foo=bar")
+                .await
+                .unwrap(),
+            RedirectUrlOutcome::NotAuthRedirect
+        ));
+
+        // Row 1: error redirect (fragment wins over query)
+        let err = auth
+            .handle_redirect_url(
+                "https://app.example.com/cb?error=query_err#error_code=otp_expired&error_description=Link+expired",
+            )
+            .await
+            .unwrap_err();
+        match err {
+            AuthError::Api {
+                message,
+                error_code,
+                ..
+            } => {
+                assert_eq!(message, "Link expired");
+                assert_eq!(error_code, Some(AuthErrorCode::OtpExpired));
+            }
+            other => panic!("expected Api error, got {other:?}"),
+        }
+
+        // Row 2: email change pending
+        match auth
+            .handle_redirect_url("https://app.example.com/cb#message=Confirm+new+email")
+            .await
+            .unwrap()
+        {
+            RedirectUrlOutcome::EmailChangePending { message } => {
+                assert_eq!(message, "Confirm new email");
+            }
+            other => panic!("expected EmailChangePending, got {other:?}"),
+        }
+
+        // Row 3: PKCE code exchange
+        match auth
+            .handle_redirect_url("https://app.example.com/cb?code=auth-code-1")
+            .await
+            .unwrap()
+        {
+            RedirectUrlOutcome::Session(s) => {
+                assert_eq!(s.access_token, "pkce-jwt");
+                assert_eq!(s.user.id, "u-1");
+            }
+            other => panic!("expected Session, got {other:?}"),
+        }
+
+        // Row 4: implicit tokens rejected by default
+        let err = auth
+            .handle_redirect_url(
+                "https://app.example.com/cb#access_token=imp-jwt&refresh_token=imp-rt&token_type=bearer&expires_in=3600",
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AuthError::InvalidConfig(_)), "{err:?}");
+
+        // Row 4: implicit tokens accepted when explicitly enabled
+        let implicit_auth = AuthClient::with_options(
+            &server.uri(),
+            "anon",
+            AuthClientOptions::new().allow_implicit_redirect_tokens(true),
+        )
+        .unwrap();
+        // Incomplete tokens fail without a network call
+        let err = implicit_auth
+            .handle_redirect_url("https://app.example.com/cb#access_token=imp-jwt")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AuthError::InvalidConfig(_)), "{err:?}");
+        // Complete tokens fetch /user and store session
+        match implicit_auth
+            .handle_redirect_url(
+                "https://app.example.com/cb#access_token=imp-jwt&refresh_token=imp-rt&token_type=bearer&expires_in=3600",
+            )
+            .await
+            .unwrap()
+        {
+            RedirectUrlOutcome::Session(s) => {
+                assert_eq!(s.access_token, "imp-jwt");
+                assert_eq!(s.user.id, "u-2");
+            }
+            other => panic!("expected Session, got {other:?}"),
+        }
+
+        // Row 5: bare `sb` marker without result -> error
+        let err = auth
+            .handle_redirect_url("https://app.example.com/cb?sb=")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AuthError::InvalidConfig(_)), "{err:?}");
+
+        // Custom predicate filters out non-matching callbacks
+        let pred_auth = AuthClient::with_options(
+            &server.uri(),
+            "anon",
+            AuthClientOptions::new()
+                .detect_session_in_url_predicate(|u| u.contains("/supabase-callback")),
+        )
+        .unwrap();
+        assert!(matches!(
+            pred_auth
+                .handle_redirect_url("https://app.example.com/other-oauth?code=ignore-me")
+                .await
+                .unwrap(),
+            RedirectUrlOutcome::NotAuthRedirect
+        ));
+    }
+
+    #[test]
+    fn third_party_auth_disables_supabase_auth_client() {
+        use crate::SupabaseClientAuthExt;
+        let client = SupabaseClient::builder("https://example.supabase.co", "anon-key")
+            .access_token_callback(|| async { Ok(Some("external-jwt".to_string())) })
+            .build()
+            .unwrap();
+        assert!(client.has_third_party_auth());
+        let err = client.auth().unwrap_err();
+        assert!(matches!(err, AuthError::InvalidConfig(_)), "{err:?}");
     }
 }

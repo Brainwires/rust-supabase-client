@@ -4,7 +4,8 @@
 use std::time::Duration;
 
 use serde_json::json;
-use supabase_client_core::http::{CLIENT_INFO, X_CLIENT_INFO};
+use supabase_client_core::client_info::default_client_info;
+use supabase_client_core::http::X_CLIENT_INFO;
 use supabase_client_core::{RetryConfig, SupabaseClient};
 use supabase_client_query::*;
 use wiremock::matchers::{header, method, path, query_param};
@@ -302,7 +303,7 @@ async fn global_headers_and_client_info_reach_postgrest() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/rest/v1/cities"))
-        .and(header(X_CLIENT_INFO, CLIENT_INFO))
+        .and(header(X_CLIENT_INFO, default_client_info().as_str()))
         .and(header("x-my-app", "1.0"))
         .and(header("apikey", "anon"))
         // The query's own Accept wins over a global one.
@@ -614,4 +615,108 @@ async fn postgrest_error_bodies_map_to_structured_errors() {
         }
         assert!(!err.is_timeout());
     }
+}
+
+#[tokio::test]
+async fn third_party_auth_injects_jwt_and_propagates_callback_errors() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/items"))
+        .and(header("apikey", "anon-key"))
+        .and(header("authorization", "Bearer external-jwt-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"id": 1}])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let c = SupabaseClient::builder(server.uri(), "anon-key")
+        .access_token_callback(|| async { Ok(Some("external-jwt-1".to_string())) })
+        .build()
+        .unwrap();
+    let resp = c.from("items").select("*").execute().await;
+    assert!(resp.is_ok(), "{:?}", resp.error);
+
+    // Callback returning Ok(None) falls back to the anon key.
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/items"))
+        .and(header("authorization", "Bearer anon-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let unauth = SupabaseClient::builder(server.uri(), "anon-key")
+        .access_token_callback(|| async { Ok(None) })
+        .build()
+        .unwrap();
+    assert!(unauth.from("items").select("*").execute().await.is_ok());
+
+    // Callback returning Err MUST fail the request without sending anything.
+    server.reset().await;
+    let failing = SupabaseClient::builder(server.uri(), "anon-key")
+        .access_token_callback(|| async {
+            Err(supabase_client_core::SupabaseError::Config(
+                "clerk session unavailable".into(),
+            ))
+        })
+        .build()
+        .unwrap();
+    let resp = failing.from("items").select("*").execute().await;
+    assert!(resp.error.is_some());
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn typed_query_sends_features_typed_api_in_x_client_info() {
+    #[derive(Debug, Clone, serde::Deserialize)]
+    struct Item {
+        #[allow(dead_code)]
+        id: i32,
+    }
+    impl supabase_client_query::Table for Item {
+        fn table_name() -> &'static str {
+            "items"
+        }
+        fn primary_key_columns() -> &'static [&'static str] {
+            &["id"]
+        }
+        fn column_names() -> &'static [&'static str] {
+            &["id"]
+        }
+        fn insertable_columns() -> &'static [&'static str] {
+            &[]
+        }
+        fn field_to_column(field: &str) -> Option<&'static str> {
+            (field == "id").then_some("id")
+        }
+        fn column_to_field(column: &str) -> Option<&'static str> {
+            (column == "id").then_some("id")
+        }
+        fn bind_insert(&self) -> Vec<supabase_client_query::SqlParam> {
+            vec![]
+        }
+        fn bind_update(&self) -> Vec<supabase_client_query::SqlParam> {
+            vec![]
+        }
+        fn bind_primary_key(&self) -> Vec<supabase_client_query::SqlParam> {
+            vec![supabase_client_query::SqlParam::I32(self.id)]
+        }
+    }
+
+    let server = MockServer::start().await;
+    let expected = supabase_client_core::client_info::with_client_info_features(
+        &default_client_info(),
+        &["typed-api"],
+    );
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/items"))
+        .and(header(X_CLIENT_INFO, expected.as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"id": 1}])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let c = client(&server, RetryConfig::disabled());
+    let resp = c.from_typed::<Item>().select().execute().await;
+    assert!(resp.is_ok(), "{:?}", resp.error);
 }

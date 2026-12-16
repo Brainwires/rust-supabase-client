@@ -45,6 +45,8 @@ compile_error!(
 pub mod auth_token;
 /// The [`SupabaseClient`] and its [`ClientBuilder`].
 pub mod client;
+/// Structured `X-Client-Info` header helpers.
+pub mod client_info;
 /// Client configuration ([`SupabaseConfig`]).
 pub mod config;
 #[doc(hidden)]
@@ -61,7 +63,7 @@ pub mod retry;
 /// Dynamic row values and conversions from database/JSON data.
 pub mod value;
 
-pub use auth_token::AccessToken;
+pub use auth_token::{AccessToken, AccessTokenFuture, AccessTokenProvider};
 pub use client::{ClientBuilder, SupabaseClient};
 #[cfg(feature = "direct-sql")]
 #[cfg_attr(docsrs, doc(cfg(feature = "direct-sql")))]

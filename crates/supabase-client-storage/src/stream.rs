@@ -207,7 +207,8 @@ impl StorageBucketApi {
             .unwrap_or("application/octet-stream");
         let mut req = self
             .client()
-            .request(method, url)?
+            .request(method, url)
+            .await?
             .header("content-type", header_value(content_type)?)
             .body(body);
         if let Some(len) = content_length {
@@ -280,7 +281,7 @@ impl StorageBucketApi {
         let url = self.download_url(path, options)?;
         let resp = self
             .client()
-            .send_read_only(self.client().request(Method::GET, url)?)
+            .send_read_only(self.client().request(Method::GET, url).await?)
             .await?;
         let status = resp.status().as_u16();
         if status >= 400 {
@@ -336,7 +337,7 @@ impl StorageBucketApi {
         let url = self.download_url(path, options)?;
         let resp = self
             .client()
-            .send_read_only(self.client().request(Method::GET, url)?)
+            .send_read_only(self.client().request(Method::GET, url).await?)
             .await?;
         let status = resp.status().as_u16();
         if status >= 400 {

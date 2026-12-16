@@ -211,14 +211,21 @@ pub fn bearer_header(
 /// Name of the header that identifies this client library to Supabase.
 pub const X_CLIENT_INFO: &str = "X-Client-Info";
 
-/// Value of the [`X_CLIENT_INFO`] header: `supabase-rust/<crate version>`.
+/// Product token prefix of the [`X_CLIENT_INFO`] header:
+/// `supabase-rust/<crate version>`.
+///
+/// The full default header value includes platform and architecture parameters
+/// from [`crate::client_info::default_client_info`].
 pub const CLIENT_INFO: &str = concat!("supabase-rust/", env!("CARGO_PKG_VERSION"));
 
 /// Headers every client in the crate family sends by default: just
-/// [`X_CLIENT_INFO`]. User headers set on the builder override it.
+/// [`X_CLIENT_INFO`] with structured platform and architecture metadata. User
+/// headers set on the builder override it.
 pub fn default_headers() -> HeaderMap {
     let mut headers = HeaderMap::new();
-    headers.insert(X_CLIENT_INFO, HeaderValue::from_static(CLIENT_INFO));
+    let value = HeaderValue::from_str(&crate::client_info::default_client_info())
+        .unwrap_or_else(|_| HeaderValue::from_static(CLIENT_INFO));
+    headers.insert(X_CLIENT_INFO, value);
     headers
 }
 
@@ -253,6 +260,7 @@ pub struct HttpClient {
     defaults: Arc<HeaderMap>,
     timeout: Option<Duration>,
     retry: RetryConfig,
+    access_token_provider: Option<crate::auth_token::AccessTokenProvider>,
 }
 
 impl HttpClient {
@@ -264,6 +272,7 @@ impl HttpClient {
             defaults: Arc::new(HeaderMap::new()),
             timeout: None,
             retry: RetryConfig::default(),
+            access_token_provider: None,
         }
     }
 
@@ -279,6 +288,7 @@ impl HttpClient {
             defaults: Arc::new(default_headers),
             timeout,
             retry,
+            access_token_provider: None,
         }
     }
 
@@ -302,7 +312,24 @@ impl HttpClient {
             defaults: Arc::new(merge_headers(&self.defaults, &headers)),
             timeout: self.timeout,
             retry: self.retry.clone(),
+            access_token_provider: self.access_token_provider.clone(),
         }
+    }
+
+    /// This transport with an optional third-party [`AccessTokenProvider`].
+    pub fn with_access_token_provider(
+        &self,
+        provider: Option<crate::auth_token::AccessTokenProvider>,
+    ) -> Self {
+        Self {
+            access_token_provider: provider,
+            ..self.clone()
+        }
+    }
+
+    /// The third-party [`AccessTokenProvider`] attached to this transport, if any.
+    pub fn access_token_provider(&self) -> Option<&crate::auth_token::AccessTokenProvider> {
+        self.access_token_provider.as_ref()
     }
 
     /// This transport with another total per-request timeout (`None`: no
@@ -757,7 +784,10 @@ mod tests {
     fn client_info_header() {
         assert!(CLIENT_INFO.starts_with("supabase-rust/"));
         let h = default_headers();
-        assert_eq!(h.get(X_CLIENT_INFO).unwrap(), CLIENT_INFO);
+        assert_eq!(
+            h.get(X_CLIENT_INFO).unwrap(),
+            crate::client_info::default_client_info().as_str()
+        );
     }
 
     #[test]
@@ -825,7 +855,7 @@ mod tests {
         let http = HttpClient::standalone(HeaderMap::new()).unwrap();
         assert_eq!(
             http.default_headers().get(X_CLIENT_INFO).unwrap(),
-            CLIENT_INFO
+            crate::client_info::default_client_info().as_str()
         );
         let dbg = format!("{:?}", http);
         assert!(dbg.contains("HttpClient"));

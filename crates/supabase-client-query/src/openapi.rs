@@ -6,7 +6,9 @@ use serde_json::Value as JsonValue;
 use supabase_client_core::{SupabaseError, SupabaseResponse};
 
 use crate::backend::QueryBackend;
-use crate::postgrest_execute::{apply_auth_headers, header_value, parse_error_response, send_rest};
+use crate::postgrest_execute::{
+    apply_auth_headers, header_value, parse_error_response, resolve_rest_access_token, send_rest,
+};
 
 /// Builder for fetching the OpenAPI description PostgREST publishes for a
 /// schema (`GET /rest/v1/` with `Accept: application/openapi+json`).
@@ -78,7 +80,13 @@ impl OpenApiBuilder {
 
         let url = format!("{}/rest/v1/", base_url.trim_end_matches('/'));
         let mut headers = HeaderMap::new();
-        apply_auth_headers(&mut headers, http.default_headers(), api_key, access_token)?;
+        let resolved_token = resolve_rest_access_token(http, access_token).await?;
+        apply_auth_headers(
+            &mut headers,
+            http.default_headers(),
+            api_key,
+            resolved_token.as_deref(),
+        )?;
         headers.insert(
             "Accept",
             HeaderValue::from_static("application/openapi+json"),

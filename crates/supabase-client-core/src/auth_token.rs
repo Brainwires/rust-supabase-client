@@ -7,7 +7,69 @@
 //! the user's row-level-security context instead of the project API key.
 
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, RwLock};
+
+use crate::error::SupabaseResult;
+
+/// Boxed future returned by an [`AccessTokenProvider`].
+#[cfg(not(target_arch = "wasm32"))]
+pub type AccessTokenFuture = Pin<Box<dyn Future<Output = SupabaseResult<Option<String>>> + Send>>;
+
+/// Boxed future returned by an [`AccessTokenProvider`].
+#[cfg(target_arch = "wasm32")]
+pub type AccessTokenFuture = Pin<Box<dyn Future<Output = SupabaseResult<Option<String>>>>>;
+
+/// Async callback supplying a third-party JWT (e.g. Clerk, Auth0, Firebase)
+/// before each outgoing request.
+///
+/// - Returning `Ok(Some(jwt))` sends `Authorization: Bearer <jwt>`.
+/// - Returning `Ok(None)` sends the request unauthenticated (using the project
+///   API key).
+/// - Returning `Err(err)` fails the outgoing request with `err` without
+///   falling back to the API key.
+#[derive(Clone)]
+pub struct AccessTokenProvider {
+    callback: Arc<dyn Fn() -> AccessTokenFuture + Send + Sync>,
+}
+
+impl AccessTokenProvider {
+    /// Wrap an async closure `() -> Future<Output = SupabaseResult<Option<String>>>`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new<F, Fut>(callback: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = SupabaseResult<Option<String>>> + Send + 'static,
+    {
+        Self {
+            callback: Arc::new(move || Box::pin(callback())),
+        }
+    }
+
+    /// Wrap an async closure `() -> Future<Output = SupabaseResult<Option<String>>>`.
+    #[cfg(target_arch = "wasm32")]
+    pub fn new<F, Fut>(callback: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = SupabaseResult<Option<String>>> + 'static,
+    {
+        Self {
+            callback: Arc::new(move || Box::pin(callback())),
+        }
+    }
+
+    /// Invoke the callback to resolve the current JWT.
+    pub async fn get_token(&self) -> SupabaseResult<Option<String>> {
+        (self.callback)().await
+    }
+}
+
+impl fmt::Debug for AccessTokenProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AccessTokenProvider(<callback>)")
+    }
+}
 
 /// A cheaply clonable handle to a shared access token.
 ///

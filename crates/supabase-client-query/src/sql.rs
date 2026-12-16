@@ -687,6 +687,9 @@ pub struct SqlParts {
     /// Omit `null`-valued properties from JSON response objects (PostgREST
     /// 11.2+ `Accept: ...;nulls=stripped`).
     pub strip_nulls: bool,
+    /// Built via the type-safe API (`from_typed` / `rpc_typed`). Sends
+    /// `features=typed-api` in `X-Client-Info` on PostgREST requests.
+    pub typed_api: bool,
 }
 
 /// Options for the EXPLAIN modifier.
@@ -862,6 +865,7 @@ impl SqlParts {
             rollback: false,
             max_affected: None,
             strip_nulls: false,
+            typed_api: false,
         }
     }
 

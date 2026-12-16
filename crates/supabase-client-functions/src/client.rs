@@ -5,7 +5,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
 use supabase_client_core::http::{
     bearer_header, read_body_limited, read_error_body, sensitive_header, BodyReadError, HttpClient,
 };
-use supabase_client_core::AccessToken;
+use supabase_client_core::{AccessToken, AccessTokenProvider};
 use tracing::debug;
 use url::Url;
 
@@ -213,6 +213,17 @@ impl FunctionsClient {
         &self.api_key
     }
 
+    /// Set a third-party async JWT callback (e.g. Clerk, Auth0, Firebase).
+    ///
+    /// Called before each request unless overridden by
+    /// [`InvokeOptions::authorization`], [`set_auth`](Self::set_auth), or a
+    /// global `Authorization` header. Returning `Ok(None)` falls back to the
+    /// API key; returning `Err(e)` fails the invocation without falling back.
+    pub fn with_access_token_provider(mut self, provider: AccessTokenProvider) -> Self {
+        self.http = self.http.with_access_token_provider(Some(provider));
+        self
+    }
+
     /// Update the default auth token for function invocations.
     ///
     /// Subsequent invocations will use `Bearer <token>` unless overridden per-request.
@@ -393,10 +404,9 @@ impl FunctionsClient {
         }
 
         // Authorization: per-request first, then client-level set_auth,
-        // then a global `Authorization` header, then the shared session
-        // token, then the API key (the last two from the default headers).
-        // A global `Authorization` winning over the session token matches
-        // supabase-js (`fetchWithAuth` only adds one when none is set).
+        // then a global `Authorization` header, then a third-party
+        // AccessTokenProvider (propagating errors without falling back to the
+        // API key), then the shared session token, then the API key (default).
         if let Some(ref auth) = options.authorization {
             headers.insert(
                 AUTHORIZATION,
@@ -404,19 +414,29 @@ impl FunctionsClient {
                     FunctionsError::InvalidConfig(format!("Invalid authorization header: {}", e))
                 })?,
             );
-        } else if let Some(token) = self.auth_override.get().or_else(|| {
-            if self.global_authorization {
+        } else {
+            let token = if let Some(tok) = self.auth_override.get() {
+                Some(tok)
+            } else if self.global_authorization {
                 None
+            } else if let Some(provider) = self.http.access_token_provider() {
+                provider.get_token().await.map_err(|e| {
+                    FunctionsError::InvalidConfig(format!(
+                        "Failed to resolve third-party access token: {}",
+                        e
+                    ))
+                })?
             } else {
                 self.session_token.as_ref().and_then(|t| t.get())
+            };
+            if let Some(token) = token {
+                headers.insert(
+                    AUTHORIZATION,
+                    bearer_header(&token).map_err(|e| {
+                        FunctionsError::InvalidConfig(format!("Invalid auth override header: {}", e))
+                    })?,
+                );
             }
-        }) {
-            headers.insert(
-                AUTHORIZATION,
-                bearer_header(&token).map_err(|e| {
-                    FunctionsError::InvalidConfig(format!("Invalid auth override header: {}", e))
-                })?,
-            );
         }
 
         // Content-Type and body. Precedence matches functions-js

@@ -575,6 +575,28 @@ impl WasmAuthClient {
         to_js_value(&session)
     }
 
+    /// Inspect an OAuth / magic-link / email-change redirect URL and apply the
+    /// matching flow. Resolves to `{ outcome: "not_auth_redirect" }`,
+    /// `{ outcome: "session", session }`, or
+    /// `{ outcome: "email_change_pending", message }`.
+    #[wasm_bindgen(js_name = handleRedirectUrl)]
+    pub async fn handle_redirect_url(&self, url: &str) -> Result<JsValue, JsValue> {
+        let outcome = self.inner.handle_redirect_url(url).await.map_err(js_err)?;
+        match outcome {
+            supabase_client_sdk::auth::RedirectUrlOutcome::NotAuthRedirect => {
+                to_js_value(&serde_json::json!({ "outcome": "not_auth_redirect" }))
+            }
+            supabase_client_sdk::auth::RedirectUrlOutcome::Session(session) => {
+                to_js_value(&serde_json::json!({ "outcome": "session", "session": session }))
+            }
+            supabase_client_sdk::auth::RedirectUrlOutcome::EmailChangePending { message } => {
+                to_js_value(
+                    &serde_json::json!({ "outcome": "email_change_pending", "message": message }),
+                )
+            }
+        }
+    }
+
     /// Send a password reset email.
     #[wasm_bindgen(js_name = resetPasswordForEmail)]
     pub async fn reset_password_for_email(

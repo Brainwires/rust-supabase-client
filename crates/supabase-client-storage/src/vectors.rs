@@ -595,7 +595,8 @@ impl StorageVectorsClient {
         let url = self.client.endpoint(&["vector", operation]);
         let resp = self
             .client
-            .request(Method::POST, url)?
+            .request(Method::POST, url)
+            .await?
             .json(&body)
             .send()
             .await?;

@@ -441,8 +441,10 @@ where
         function: String,
         args: JsonValue,
     ) -> Result<Self, SupabaseError> {
+        let mut call = RpcCall::new(backend, schema, function, args)?;
+        call.parts.typed_api = true;
         Ok(Self {
-            call: RpcCall::new(backend, schema, function, args)?,
+            call,
             _marker: PhantomData,
         })
     }

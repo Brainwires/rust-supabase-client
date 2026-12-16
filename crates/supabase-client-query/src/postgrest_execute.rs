@@ -67,6 +67,48 @@ fn truncate_body(body: &str) -> String {
     format!("{}... ({} bytes total)", &body[..end], body.len())
 }
 
+/// Resolve the effective access token for a PostgREST request.
+///
+/// An explicit per-query token or a global `Authorization` header wins; else
+/// if a third-party `AccessTokenProvider` is attached to `http`, it is invoked
+/// and any error propagates out without falling back to the API key.
+pub(crate) async fn resolve_rest_access_token(
+    http: &HttpClient,
+    access_token: Option<&str>,
+) -> Result<Option<String>, SupabaseError> {
+    if let Some(tok) = access_token {
+        return Ok(Some(tok.to_string()));
+    }
+    if http.default_headers().contains_key(AUTHORIZATION) {
+        return Ok(None);
+    }
+    if let Some(provider) = http.access_token_provider() {
+        return provider.get_token().await;
+    }
+    Ok(None)
+}
+
+/// Add `features=typed-api` to `X-Client-Info` when `parts.typed_api` is true.
+fn apply_typed_api_client_info(
+    headers: &mut HeaderMap,
+    globals: &HeaderMap,
+    typed_api: bool,
+) -> Result<(), SupabaseError> {
+    if !typed_api {
+        return Ok(());
+    }
+    let base = headers
+        .get(supabase_client_core::http::X_CLIENT_INFO)
+        .or_else(|| globals.get(supabase_client_core::http::X_CLIENT_INFO))
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .unwrap_or_else(supabase_client_core::client_info::default_client_info);
+    let merged = supabase_client_core::client_info::with_client_info_features(&base, &["typed-api"]);
+    let val = header_value(supabase_client_core::http::X_CLIENT_INFO, &merged)?;
+    headers.insert(supabase_client_core::http::X_CLIENT_INFO, val);
+    Ok(())
+}
+
 /// Add the auth headers and, when the query does not override the schema and
 /// the default schema is not `public`, the schema profile header:
 /// `Accept-Profile` for GET/HEAD and `Content-Profile` for every other method
@@ -105,6 +147,8 @@ fn apply_standard_headers(
             headers.entry(name).or_insert(value);
         }
     }
+
+    apply_typed_api_client_info(headers, globals, parts.typed_api)?;
 
     Ok(())
 }
@@ -158,13 +202,18 @@ pub async fn execute_rest_with_token<T: DeserializeOwned + Send>(
     schema: &str,
     parts: &SqlParts,
 ) -> SupabaseResponse<T> {
+    let resolved_token = match resolve_rest_access_token(http, access_token).await {
+        Ok(t) => t,
+        Err(e) => return SupabaseResponse::error(e),
+    };
+
     // Add standard auth + schema headers
     if let Err(e) = apply_standard_headers(
         &mut headers,
         http.default_headers(),
         &method,
         api_key,
-        access_token,
+        resolved_token.as_deref(),
         schema,
         parts,
     ) {
@@ -464,12 +513,15 @@ pub(crate) async fn execute_rest_raw(
     } else {
         reqwest::Method::GET
     };
+    let resolved_token = resolve_rest_access_token(http, access_token)
+        .await
+        .map_err(|e| (0, e))?;
     apply_standard_headers(
         &mut headers,
         http.default_headers(),
         &method,
         api_key,
-        access_token,
+        resolved_token.as_deref(),
         schema,
         parts,
     )

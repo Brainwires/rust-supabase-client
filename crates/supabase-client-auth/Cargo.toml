@@ -68,7 +68,7 @@ wasm-bindgen.workspace = true
 js-sys.workspace = true
 web-sys = { workspace = true, features = [
     "Window", "Storage", "BroadcastChannel", "MessageEvent", "Document",
-    "VisibilityState", "EventTarget",
+    "VisibilityState", "EventTarget", "Location", "History",
 ] }
 
 [dev-dependencies]

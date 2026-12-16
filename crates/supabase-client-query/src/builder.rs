@@ -196,7 +196,8 @@ impl<T: Table> TypedQueryBuilder<T> {
 
     /// Start a typed SELECT query (selects all columns by default).
     pub fn select(self) -> SelectBuilder<T> {
-        let parts = SqlParts::new(SqlOperation::Select, &self.schema, T::table_name());
+        let mut parts = SqlParts::new(SqlOperation::Select, &self.schema, T::table_name());
+        parts.typed_api = true;
         SelectBuilder {
             backend: self.backend,
             parts,
@@ -208,6 +209,7 @@ impl<T: Table> TypedQueryBuilder<T> {
     /// Start a typed SELECT with specific columns.
     pub fn select_columns(self, columns: &str) -> SelectBuilder<T> {
         let mut parts = SqlParts::new(SqlOperation::Select, &self.schema, T::table_name());
+        parts.typed_api = true;
         parts.select_columns = select_list(columns);
         SelectBuilder {
             backend: self.backend,
@@ -220,6 +222,7 @@ impl<T: Table> TypedQueryBuilder<T> {
     /// Start a typed INSERT from a struct instance.
     pub fn insert(self, value: &T) -> InsertBuilder<T> {
         let mut parts = SqlParts::new(SqlOperation::Insert, &self.schema, T::table_name());
+        parts.typed_api = true;
         let mut params = ParamStore::new();
 
         let columns = T::insertable_columns();
@@ -241,6 +244,7 @@ impl<T: Table> TypedQueryBuilder<T> {
     /// Start a typed UPDATE from a struct instance (updates non-PK columns).
     pub fn update(self, value: &T) -> UpdateBuilder<T> {
         let mut parts = SqlParts::new(SqlOperation::Update, &self.schema, T::table_name());
+        parts.typed_api = true;
         let mut params = ParamStore::new();
 
         // SET clauses: the updatable columns (non-PK, not auto-generated or
@@ -286,7 +290,8 @@ impl<T: Table> TypedQueryBuilder<T> {
 
     /// Start a typed DELETE.
     pub fn delete(self) -> DeleteBuilder<T> {
-        let parts = SqlParts::new(SqlOperation::Delete, &self.schema, T::table_name());
+        let mut parts = SqlParts::new(SqlOperation::Delete, &self.schema, T::table_name());
+        parts.typed_api = true;
         DeleteBuilder {
             backend: self.backend,
             parts,
@@ -298,6 +303,7 @@ impl<T: Table> TypedQueryBuilder<T> {
     /// Start a typed UPSERT from a struct instance.
     pub fn upsert(self, value: &T) -> UpsertBuilder<T> {
         let mut parts = SqlParts::new(SqlOperation::Upsert, &self.schema, T::table_name());
+        parts.typed_api = true;
         let mut params = ParamStore::new();
 
         let pk_cols = T::primary_key_columns();

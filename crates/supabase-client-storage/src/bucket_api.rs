@@ -121,7 +121,8 @@ impl StorageBucketApi {
 
         let req = self
             .client
-            .request(Method::POST, url)?
+            .request(Method::POST, url)
+            .await?
             .header("content-type", header_value(content_type)?)
             .body(data);
         let req = Self::apply_file_options(req, &options)?;
@@ -149,7 +150,8 @@ impl StorageBucketApi {
 
         let req = self
             .client
-            .request(Method::PUT, url)?
+            .request(Method::PUT, url)
+            .await?
             .header("content-type", header_value(content_type)?)
             .body(data);
         let req = Self::apply_file_options(req, &opts)?;
@@ -224,7 +226,8 @@ impl StorageBucketApi {
             .unwrap_or("application/octet-stream");
         let req = self
             .client
-            .request(method, url)?
+            .request(method, url)
+            .await?
             .header("content-type", header_value(content_type)?);
         let req = Self::apply_file_options(req, &options)?;
         let req = attach_progress_body(req, data, on_progress);
@@ -241,7 +244,7 @@ impl StorageBucketApi {
         let url = self.object_url(&["object"], path)?;
         let resp = self
             .client
-            .send_read_only(self.client.request(Method::GET, url)?)
+            .send_read_only(self.client.request(Method::GET, url).await?)
             .await?;
         self.client.handle_bytes_response(resp).await
     }
@@ -266,7 +269,7 @@ impl StorageBucketApi {
         let url = self.download_url(path, options)?;
         let resp = self
             .client
-            .send_read_only(self.client.request(Method::GET, url)?)
+            .send_read_only(self.client.request(Method::GET, url).await?)
             .await?;
         let status = resp.status().as_u16();
         if status >= 400 {
@@ -318,7 +321,7 @@ impl StorageBucketApi {
 
         let resp = self
             .client
-            .send_read_only(self.client.request(Method::POST, url)?.json(&body))
+            .send_read_only(self.client.request(Method::POST, url).await?.json(&body))
             .await?;
         self.client.handle_response(resp).await
     }
@@ -340,7 +343,7 @@ impl StorageBucketApi {
         let body = options.unwrap_or_default();
         let resp = self
             .client
-            .send_read_only(self.client.request(Method::POST, url)?.json(&body))
+            .send_read_only(self.client.request(Method::POST, url).await?.json(&body))
             .await?;
         self.client.handle_response(resp).await
     }
@@ -380,7 +383,8 @@ impl StorageBucketApi {
 
         let resp = self
             .client
-            .request(Method::POST, url)?
+            .request(Method::POST, url)
+            .await?
             .json(&body)
             .send()
             .await?;
@@ -434,7 +438,8 @@ impl StorageBucketApi {
 
         let resp = self
             .client
-            .request(Method::POST, url)?
+            .request(Method::POST, url)
+            .await?
             .json(&body)
             .send()
             .await?;
@@ -495,7 +500,8 @@ impl StorageBucketApi {
 
         let resp = self
             .client
-            .request(Method::DELETE, url)?
+            .request(Method::DELETE, url)
+            .await?
             .json(&body)
             .send()
             .await?;
@@ -529,7 +535,8 @@ impl StorageBucketApi {
         }
         let resp = self
             .client
-            .request(Method::DELETE, url)?
+            .request(Method::DELETE, url)
+            .await?
             .json(&json!({}))
             .send()
             .await?;
@@ -549,7 +556,8 @@ impl StorageBucketApi {
 
         let resp = self
             .client
-            .request(Method::POST, url)?
+            .request(Method::POST, url)
+            .await?
             .json(&body)
             .send()
             .await?;
@@ -580,7 +588,8 @@ impl StorageBucketApi {
 
         let resp = self
             .client
-            .request(Method::POST, url)?
+            .request(Method::POST, url)
+            .await?
             .json(&body)
             .send()
             .await?;
@@ -716,7 +725,8 @@ impl StorageBucketApi {
         }
         let resp = self
             .client
-            .request(Method::POST, url)?
+            .request(Method::POST, url)
+            .await?
             .json(&body)
             .send()
             .await?;
@@ -739,7 +749,7 @@ impl StorageBucketApi {
         let url = self.download_url(path, options)?;
         let resp = self
             .client
-            .send_read_only(self.client.request(Method::GET, url)?)
+            .send_read_only(self.client.request(Method::GET, url).await?)
             .await?;
         self.client.handle_bytes_response(resp).await
     }
@@ -802,7 +812,7 @@ impl StorageBucketApi {
         options: &SignedUploadUrlOptions,
     ) -> Result<SignedUploadUrlResponse, StorageError> {
         let url = self.object_url(&["object", "upload", "sign"], path)?;
-        let mut req = self.client.request(Method::POST, url)?.json(&json!({}));
+        let mut req = self.client.request(Method::POST, url).await?.json(&json!({}));
         if options.upsert {
             req = req.header("x-upsert", "true");
         }
@@ -850,7 +860,8 @@ impl StorageBucketApi {
 
         let req = self
             .client
-            .request(Method::PUT, url)?
+            .request(Method::PUT, url)
+            .await?
             .header("content-type", header_value(content_type)?)
             .body(data);
         let req = Self::apply_file_options(req, &opts)?;
@@ -903,7 +914,8 @@ impl StorageBucketApi {
 
         let req = self
             .client
-            .request(Method::PUT, url)?
+            .request(Method::PUT, url)
+            .await?
             .header("content-type", header_value(content_type)?);
         let req = Self::apply_file_options(req, &opts)?;
         let req = attach_progress_body(req, data, on_progress);
@@ -949,7 +961,7 @@ impl StorageBucketApi {
         }
         let resp = self
             .client
-            .send_read_only(self.client.request(Method::GET, url)?)
+            .send_read_only(self.client.request(Method::GET, url).await?)
             .await?;
         self.client.handle_response(resp).await
     }
@@ -967,7 +979,7 @@ impl StorageBucketApi {
         let url = self.object_url(&["object", "info", "authenticated"], path)?;
         let resp = self
             .client
-            .send_read_only(self.client.request(Method::GET, url)?)
+            .send_read_only(self.client.request(Method::GET, url).await?)
             .await?;
         let status = resp.status().as_u16();
         if status < 400 {
@@ -994,7 +1006,7 @@ impl StorageBucketApi {
         set_transform_query(&mut url, transform);
         let resp = self
             .client
-            .send_read_only(self.client.request(Method::GET, url)?)
+            .send_read_only(self.client.request(Method::GET, url).await?)
             .await?;
         self.client.handle_bytes_response(resp).await
     }
@@ -1029,7 +1041,8 @@ impl StorageBucketApi {
 
         let resp = self
             .client
-            .request(Method::POST, url)?
+            .request(Method::POST, url)
+            .await?
             .json(&body)
             .send()
             .await?;
@@ -1063,7 +1076,8 @@ impl StorageBucketApi {
 
         let resp = self
             .client
-            .request(Method::POST, url)?
+            .request(Method::POST, url)
+            .await?
             .json(&body)
             .send()
             .await?;

@@ -94,7 +94,7 @@ mod token_machine;
 
 // Re-exports for convenient access
 pub use admin::AdminClient;
-pub use client::{AuthClient, AuthClientOptions};
+pub use client::{AuthClient, AuthClientOptions, DetectSessionInUrl, RedirectUrlOutcome};
 pub use error::{AuthError, AuthErrorCode, GoTrueErrorResponse, WeakPassword};
 pub use jwt::{JwtHeader, JwtVerifyOptions, VerifiedClaims, JWT_LEEWAY_SECS};
 pub use oauth_grant::{

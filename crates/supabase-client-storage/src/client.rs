@@ -9,7 +9,7 @@ use supabase_client_core::http::{
     bearer_header, read_body_limited, read_error_body, sensitive_header, BodyReadError, HttpClient,
     RequestBuilder,
 };
-use supabase_client_core::AccessToken;
+use supabase_client_core::{AccessToken, AccessTokenProvider};
 use url::Url;
 
 use crate::bucket_api::StorageBucketApi;
@@ -176,6 +176,15 @@ impl StorageClient {
         self
     }
 
+    /// Set a third-party async JWT callback (e.g. Clerk, Auth0, Firebase).
+    ///
+    /// Called before each Storage request unless overridden by
+    /// [`set_auth`](Self::set_auth) or a global `Authorization` header.
+    pub fn with_access_token_provider(mut self, provider: AccessTokenProvider) -> Self {
+        self.http = self.http.with_access_token_provider(Some(provider));
+        self
+    }
+
     /// Use `token` (normally a user JWT) as the bearer token for subsequent
     /// requests, so storage policies see the user instead of the API key.
     ///
@@ -237,14 +246,14 @@ impl StorageClient {
     #[tracing::instrument(name = "storage.list_buckets", skip_all)]
     pub async fn list_buckets(&self) -> Result<Vec<Bucket>, StorageError> {
         let url = self.endpoint(&["bucket"]);
-        let resp = self.send_read_only(self.request(Method::GET, url)?).await?;
+        let resp = self.send_read_only(self.request(Method::GET, url).await?).await?;
         self.handle_response(resp).await
     }
 
     /// Get a bucket by ID.
     pub async fn get_bucket(&self, id: &str) -> Result<Bucket, StorageError> {
         let url = self.endpoint(&["bucket", bucket_segment(id)?]);
-        let resp = self.send_read_only(self.request(Method::GET, url)?).await?;
+        let resp = self.send_read_only(self.request(Method::GET, url).await?).await?;
         self.handle_response(resp).await
     }
 
@@ -261,7 +270,7 @@ impl StorageClient {
         if let Some(t) = &options.bucket_type {
             body["type"] = json!(t);
         }
-        let resp = self.request(Method::POST, url)?.json(&body).send().await?;
+        let resp = self.request(Method::POST, url).await?.json(&body).send().await?;
         self.handle_response(resp).await
     }
 
@@ -276,7 +285,7 @@ impl StorageClient {
     ) -> Result<(), StorageError> {
         let url = self.endpoint(&["bucket", bucket_segment(id)?]);
         let body = bucket_body(id, &options);
-        let resp = self.request(Method::PUT, url)?.json(&body).send().await?;
+        let resp = self.request(Method::PUT, url).await?.json(&body).send().await?;
         self.handle_empty_response(resp).await
     }
 
@@ -284,7 +293,8 @@ impl StorageClient {
     pub async fn empty_bucket(&self, id: &str) -> Result<(), StorageError> {
         let url = self.endpoint(&["bucket", bucket_segment(id)?, "empty"]);
         let resp = self
-            .request(Method::POST, url)?
+            .request(Method::POST, url)
+            .await?
             .json(&json!({}))
             .send()
             .await?;
@@ -296,7 +306,8 @@ impl StorageClient {
     pub async fn delete_bucket(&self, id: &str) -> Result<(), StorageError> {
         let url = self.endpoint(&["bucket", bucket_segment(id)?]);
         let resp = self
-            .request(Method::DELETE, url)?
+            .request(Method::DELETE, url)
+            .await?
             .json(&json!({}))
             .send()
             .await?;
@@ -320,7 +331,8 @@ impl StorageClient {
             url.query_pairs_mut().append_pair("transformations", "true");
         }
         let resp = self
-            .request(Method::DELETE, url)?
+            .request(Method::DELETE, url)
+            .await?
             .json(&json!({}))
             .send()
             .await?;
@@ -342,7 +354,8 @@ impl StorageClient {
             url.query_pairs_mut().append_pair("transformations", "true");
         }
         let resp = self
-            .request(Method::DELETE, url)?
+            .request(Method::DELETE, url)
+            .await?
             .json(&json!({}))
             .send()
             .await?;
@@ -381,7 +394,7 @@ impl StorageClient {
         id: &str,
     ) -> Result<BucketLifecycleConfiguration, StorageError> {
         let url = self.endpoint(&["bucket", bucket_segment(id)?, "lifecycle"]);
-        let resp = self.send_read_only(self.request(Method::GET, url)?).await?;
+        let resp = self.send_read_only(self.request(Method::GET, url).await?).await?;
         self.handle_response(resp).await
     }
 
@@ -427,7 +440,7 @@ impl StorageClient {
         config: BucketLifecycleConfiguration,
     ) -> Result<BucketLifecycleConfiguration, StorageError> {
         let url = self.endpoint(&["bucket", bucket_segment(id)?, "lifecycle"]);
-        let resp = self.request(Method::PUT, url)?.json(&config).send().await?;
+        let resp = self.request(Method::PUT, url).await?.json(&config).send().await?;
         self.handle_response(resp).await
     }
 
@@ -441,7 +454,8 @@ impl StorageClient {
     pub async fn delete_bucket_lifecycle(&self, id: &str) -> Result<(), StorageError> {
         let url = self.endpoint(&["bucket", bucket_segment(id)?, "lifecycle"]);
         let resp = self
-            .request(Method::DELETE, url)?
+            .request(Method::DELETE, url)
+            .await?
             .json(&json!({}))
             .send()
             .await?;
@@ -494,17 +508,29 @@ impl StorageClient {
     /// session token cannot be encoded as an HTTP header value, so a malformed
     /// user token can never silently fall back to the default API key (which
     /// may be a privileged `service_role` key).
-    pub(crate) fn request(&self, method: Method, url: Url) -> Result<RequestBuilder, StorageError> {
+    pub(crate) async fn request(
+        &self,
+        method: Method,
+        url: Url,
+    ) -> Result<RequestBuilder, StorageError> {
         let mut req = self.http.request(method, url);
-        // `set_auth` wins; the session token is used unless a global
-        // `Authorization` header is set (supabase-js parity).
-        let token = self.auth_override.get().or_else(|| {
-            if self.global_authorization {
-                None
-            } else {
-                self.session_token.as_ref().and_then(|t| t.get())
-            }
-        });
+        // `set_auth` wins; then global `Authorization`; then a third-party
+        // `AccessTokenProvider` (propagating errors without falling back to
+        // the API key); then the shared session token; else the API key.
+        let token = if let Some(tok) = self.auth_override.get() {
+            Some(tok)
+        } else if self.global_authorization {
+            None
+        } else if let Some(provider) = self.http.access_token_provider() {
+            provider.get_token().await.map_err(|e| {
+                StorageError::InvalidConfig(format!(
+                    "Failed to resolve third-party access token: {}",
+                    e
+                ))
+            })?
+        } else {
+            self.session_token.as_ref().and_then(|t| t.get())
+        };
         if let Some(token) = token {
             let v = bearer_header(&token).map_err(|e| {
                 StorageError::InvalidConfig(format!("Invalid authorization token: {}", e))

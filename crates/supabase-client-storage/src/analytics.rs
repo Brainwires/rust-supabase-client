@@ -126,7 +126,8 @@ impl StorageAnalyticsClient {
         let url = self.client.endpoint(&["iceberg", "bucket"]);
         let resp = self
             .client
-            .request(Method::POST, url)?
+            .request(Method::POST, url)
+            .await?
             .json(&json!({ "name": name }))
             .send()
             .await?;
@@ -164,7 +165,7 @@ impl StorageAnalyticsClient {
         }
         let resp = self
             .client
-            .send_read_only(self.client.request(Method::GET, url)?)
+            .send_read_only(self.client.request(Method::GET, url).await?)
             .await?;
         self.client.handle_response(resp).await
     }
@@ -188,7 +189,8 @@ impl StorageAnalyticsClient {
             .endpoint(&["iceberg", "bucket", bucket_segment(name)?]);
         let resp = self
             .client
-            .request(Method::DELETE, url)?
+            .request(Method::DELETE, url)
+            .await?
             .json(&json!({}))
             .send()
             .await?;
@@ -575,7 +577,7 @@ impl AnalyticsCatalog {
     async fn exists(&self, url: Url) -> Result<bool, StorageError> {
         let resp = self
             .client
-            .send_read_only(self.client.request(Method::HEAD, url)?)
+            .send_read_only(self.client.request(Method::HEAD, url).await?)
             .await?;
         let status = resp.status().as_u16();
         match status {
@@ -612,7 +614,7 @@ impl AnalyticsCatalog {
                 url.set_query(None);
             }
         }
-        self.send_read_only(self.client.request(Method::GET, url)?)
+        self.send_read_only(self.client.request(Method::GET, url).await?)
             .await
     }
 
@@ -628,7 +630,7 @@ impl AnalyticsCatalog {
         if let Some(p) = properties {
             body["properties"] = json!(p);
         }
-        self.send(self.client.request(Method::POST, url)?.json(&body))
+        self.send(self.client.request(Method::POST, url).await?.json(&body))
             .await
     }
 
@@ -638,7 +640,7 @@ impl AnalyticsCatalog {
         namespace: &[&str],
     ) -> Result<NamespaceMetadata, StorageError> {
         let url = self.namespace_url(namespace, &[])?;
-        self.send_read_only(self.client.request(Method::GET, url)?)
+        self.send_read_only(self.client.request(Method::GET, url).await?)
             .await
     }
 
@@ -656,14 +658,14 @@ impl AnalyticsCatalog {
     ) -> Result<UpdateNamespacePropertiesResponse, StorageError> {
         let url = self.namespace_url(namespace, &["properties"])?;
         let body = json!({ "removals": removals, "updates": updates });
-        self.send(self.client.request(Method::POST, url)?.json(&body))
+        self.send(self.client.request(Method::POST, url).await?.json(&body))
             .await
     }
 
     /// Drop an (empty) namespace.
     pub async fn drop_namespace(&self, namespace: &[&str]) -> Result<(), StorageError> {
         let url = self.namespace_url(namespace, &[])?;
-        self.send_empty(self.client.request(Method::DELETE, url)?)
+        self.send_empty(self.client.request(Method::DELETE, url).await?)
             .await
     }
 
@@ -690,7 +692,7 @@ impl AnalyticsCatalog {
                 url.set_query(None);
             }
         }
-        self.send_read_only(self.client.request(Method::GET, url)?)
+        self.send_read_only(self.client.request(Method::GET, url).await?)
             .await
     }
 
@@ -702,7 +704,7 @@ impl AnalyticsCatalog {
     ) -> Result<LoadTableResult, StorageError> {
         name_segment("table name", &request.name)?;
         let url = self.namespace_url(namespace, &["tables"])?;
-        self.send(self.client.request(Method::POST, url)?.json(request))
+        self.send(self.client.request(Method::POST, url).await?.json(request))
             .await
     }
 
@@ -713,7 +715,7 @@ impl AnalyticsCatalog {
         table: &str,
     ) -> Result<LoadTableResult, StorageError> {
         let url = self.table_url(namespace, table)?;
-        self.send_read_only(self.client.request(Method::GET, url)?)
+        self.send_read_only(self.client.request(Method::GET, url).await?)
             .await
     }
 
@@ -737,7 +739,7 @@ impl AnalyticsCatalog {
         commit: &Value,
     ) -> Result<CommitTableResponse, StorageError> {
         let url = self.table_url(namespace, table)?;
-        self.send(self.client.request(Method::POST, url)?.json(commit))
+        self.send(self.client.request(Method::POST, url).await?.json(commit))
             .await
     }
 
@@ -752,7 +754,7 @@ impl AnalyticsCatalog {
         let mut url = self.table_url(namespace, table)?;
         url.query_pairs_mut()
             .append_pair("purgeRequested", if purge { "true" } else { "false" });
-        self.send_empty(self.client.request(Method::DELETE, url)?)
+        self.send_empty(self.client.request(Method::DELETE, url).await?)
             .await
     }
 }

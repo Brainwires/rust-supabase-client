@@ -7,7 +7,8 @@ use sqlx::postgres::PgPoolOptions;
 #[cfg(feature = "direct-sql")]
 use sqlx::PgPool;
 
-use crate::auth_token::AccessToken;
+use crate::auth_token::{AccessToken, AccessTokenProvider};
+use crate::client_info::{append_client_info_params, default_client_info};
 use crate::config::SupabaseConfig;
 use crate::error::SupabaseResult;
 use crate::extensions::{Extension, Extensions};
@@ -35,6 +36,9 @@ pub struct SupabaseClient {
     /// The signed-in user's access token, shared by every clone and by the
     /// service clients created from this client.
     access_token: AccessToken,
+    /// Optional third-party auth token callback. When set, Supabase Auth is
+    /// disabled and downstream sub-clients resolve JWTs from this callback.
+    access_token_provider: Option<AccessTokenProvider>,
     extensions: Arc<Extensions>,
     #[cfg(feature = "direct-sql")]
     pool: Option<Arc<PgPool>>,
@@ -182,6 +186,30 @@ impl SupabaseClient {
             .unwrap_or_else(|| self.config.api_key().to_string())
     }
 
+    /// The third-party auth token callback configured on this client, if any.
+    pub fn access_token_provider(&self) -> Option<&AccessTokenProvider> {
+        self.access_token_provider.as_ref()
+    }
+
+    /// Whether this client uses a third-party auth token provider (which
+    /// disables the built-in Supabase Auth client).
+    pub fn has_third_party_auth(&self) -> bool {
+        self.access_token_provider.is_some()
+    }
+
+    /// Resolve the current access token for an outgoing request.
+    ///
+    /// When a third-party [`AccessTokenProvider`] is configured, invokes it
+    /// and propagates any error without falling back to the API key. Otherwise
+    /// returns the current session token from the shared [`AccessToken`] slot.
+    pub async fn resolve_access_token(&self) -> SupabaseResult<Option<String>> {
+        if let Some(provider) = &self.access_token_provider {
+            provider.get_token().await
+        } else {
+            Ok(self.access_token.get())
+        }
+    }
+
     /// Get the default schema.
     pub fn schema(&self) -> &str {
         self.config.default_schema()
@@ -255,9 +283,11 @@ pub struct ClientBuilder {
     read_timeout: Option<Duration>,
     headers: HeaderMap,
     invalid_header: Option<String>,
+    client_info_params: Vec<(String, String)>,
     http_client: Option<reqwest::Client>,
     retry: RetryConfig,
     allow_privileged_key: bool,
+    access_token_provider: Option<AccessTokenProvider>,
     extensions: Extensions,
 }
 
@@ -274,9 +304,11 @@ impl ClientBuilder {
             read_timeout: None,
             headers: HeaderMap::new(),
             invalid_header: None,
+            client_info_params: Vec::new(),
             http_client: None,
             retry: RetryConfig::default(),
             allow_privileged_key: false,
+            access_token_provider: None,
             extensions: Extensions::new(),
         }
     }
@@ -432,6 +464,73 @@ impl ClientBuilder {
         self
     }
 
+    /// Append a custom `key=value` parameter to the `X-Client-Info` header
+    /// (for libraries built on top of this SDK, e.g. `via` or `middleware`).
+    ///
+    /// Keys must match `^[A-Za-z0-9_-]+$`, must not collide with SDK-reserved
+    /// keys (`platform`, `platform-version`, `platform-architecture`,
+    /// `runtime`, `runtime-version`, `framework`, `framework-version`,
+    /// `features`) or existing keys (case-insensitively), and values must be
+    /// non-empty after trimming. Invalid parameters fail [`build`](Self::build)
+    /// with [`SupabaseError::Config`].
+    pub fn client_info_param(
+        mut self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.client_info_params.push((key.into(), value.into()));
+        self
+    }
+
+    /// Append multiple custom `key=value` parameters to the `X-Client-Info`
+    /// header (see [`client_info_param`](Self::client_info_param)).
+    pub fn client_info_params<I, K, V>(mut self, params: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        for (k, v) in params {
+            self.client_info_params.push((k.into(), v.into()));
+        }
+        self
+    }
+
+    /// Configure a third-party authentication provider callback (e.g. Clerk,
+    /// Auth0, Firebase) that resolves a JWT before each outgoing request.
+    ///
+    /// When set, `client.auth()` is disabled and returns an error, and
+    /// downstream sub-clients (query, storage, functions, GraphQL, realtime)
+    /// call this provider for every request. Returning `Ok(None)` uses the
+    /// project API key; returning `Err(e)` fails the request without falling
+    /// back to the API key.
+    pub fn access_token_provider(mut self, provider: AccessTokenProvider) -> Self {
+        self.access_token_provider = Some(provider);
+        self
+    }
+
+    /// Convenience wrapper around [`access_token_provider`](Self::access_token_provider)
+    /// accepting an async closure directly.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn access_token_callback<F, Fut>(self, callback: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = SupabaseResult<Option<String>>> + Send + 'static,
+    {
+        self.access_token_provider(AccessTokenProvider::new(callback))
+    }
+
+    /// Convenience wrapper around [`access_token_provider`](Self::access_token_provider)
+    /// accepting an async closure directly.
+    #[cfg(target_arch = "wasm32")]
+    pub fn access_token_callback<F, Fut>(self, callback: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = SupabaseResult<Option<String>>> + 'static,
+    {
+        self.access_token_provider(AccessTokenProvider::new(callback))
+    }
+
     /// Pre-seed the client's [`Extensions`] with `value`. Service crates use
     /// this for their options (for example `.auth_options(...)` from the
     /// auth crate stores the options the shared auth client is built with).
@@ -518,6 +617,18 @@ impl ClientBuilder {
                 "invalid global header {bad}"
             )));
         }
+        if !self.client_info_params.is_empty() {
+            let base = self
+                .headers
+                .get(crate::http::X_CLIENT_INFO)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+                .unwrap_or_else(default_client_info);
+            let combined = append_client_info_params(&base, &self.client_info_params)?;
+            HeaderValue::from_str(&combined).map_err(|e| {
+                SupabaseError::Config(format!("invalid X-Client-Info header value: {e}"))
+            })?;
+        }
         Ok(())
     }
 
@@ -553,8 +664,21 @@ impl ClientBuilder {
                 })?
             }
         };
-        let defaults = crate::http::merge_headers(&crate::http::default_headers(), &self.headers);
-        let http = HttpClient::with_options(client, defaults, self.timeout, self.retry);
+        let mut defaults = crate::http::merge_headers(&crate::http::default_headers(), &self.headers);
+        if !self.client_info_params.is_empty() {
+            let base = defaults
+                .get(crate::http::X_CLIENT_INFO)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+                .unwrap_or_else(default_client_info);
+            let combined = append_client_info_params(&base, &self.client_info_params)?;
+            let value = HeaderValue::from_str(&combined).map_err(|e| {
+                SupabaseError::Config(format!("invalid X-Client-Info header value: {e}"))
+            })?;
+            defaults.insert(crate::http::X_CLIENT_INFO, value);
+        }
+        let http = HttpClient::with_options(client, defaults, self.timeout, self.retry)
+            .with_access_token_provider(self.access_token_provider.clone());
 
         // wasm32 is single-threaded and extension values need not be Send/Sync
         // there (see `Extensions`); on native targets they are.
@@ -565,6 +689,7 @@ impl ClientBuilder {
             connect_timeout,
             read_timeout,
             access_token: AccessToken::new(),
+            access_token_provider: self.access_token_provider,
             extensions: Arc::new(self.extensions),
             #[cfg(feature = "direct-sql")]
             pool: pool.map(Arc::new),
@@ -635,7 +760,7 @@ fn mark_if_secret(name: &HeaderName, value: &mut HeaderValue) {
 mod tests {
     use super::*;
     use crate::config::SupabaseConfig;
-    use crate::http::{CLIENT_INFO, X_CLIENT_INFO};
+    use crate::http::X_CLIENT_INFO;
 
     fn test_config() -> SupabaseConfig {
         SupabaseConfig::new("http://localhost:54321", "test-anon-key")
@@ -692,7 +817,7 @@ mod tests {
         let _inner: &reqwest::Client = client.http().inner();
         assert_eq!(
             client.global_headers().get(X_CLIENT_INFO).unwrap(),
-            CLIENT_INFO
+            default_client_info().as_str()
         );
         assert_eq!(client.global_headers().len(), 1);
         assert_eq!(client.timeout(), None);
@@ -763,7 +888,10 @@ mod tests {
         // Globals are still applied per request on a custom client.
         let req = client.http().get("http://localhost/x").build().unwrap();
         assert_eq!(req.headers().get("x-one").unwrap(), "1");
-        assert_eq!(req.headers().get(X_CLIENT_INFO).unwrap(), CLIENT_INFO);
+        assert_eq!(
+            req.headers().get(X_CLIENT_INFO).unwrap(),
+            default_client_info().as_str()
+        );
     }
 
     #[test]
@@ -1037,5 +1165,79 @@ mod tests {
         assert_eq!(client.read_timeout(), Some(Duration::from_secs(15)));
         #[cfg(target_arch = "wasm32")]
         assert_eq!(client.read_timeout(), None);
+    }
+
+    #[test]
+    fn test_client_info_params_append_and_validate() {
+        let client = SupabaseClient::builder("https://example.supabase.co", "key")
+            .client_info_param("via", "my-lib/1.2.0")
+            .client_info_param("middleware", "oauth-protected-resource")
+            .build()
+            .unwrap();
+        let hdr = client
+            .global_headers()
+            .get(X_CLIENT_INFO)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(hdr.starts_with(&default_client_info()), "{hdr}");
+        assert!(
+            hdr.ends_with("; via=my-lib/1.2.0; middleware=oauth-protected-resource"),
+            "{hdr}"
+        );
+
+        // Appends onto an application-supplied X-Client-Info header too.
+        let custom = SupabaseClient::builder("https://example.supabase.co", "key")
+            .header(X_CLIENT_INFO, "custom-app/2.0")
+            .client_info_param("via", "wrapper/0.1")
+            .build()
+            .unwrap();
+        assert_eq!(
+            custom.global_headers().get(X_CLIENT_INFO).unwrap(),
+            "custom-app/2.0; via=wrapper/0.1"
+        );
+
+        // Reserved key rejected at build time.
+        assert!(matches!(
+            SupabaseClient::builder("https://example.supabase.co", "key")
+                .client_info_param("platform", "FakeOS")
+                .build(),
+            Err(SupabaseError::Config(_))
+        ));
+        // Duplicate key rejected at build time.
+        assert!(matches!(
+            SupabaseClient::builder("https://example.supabase.co", "key")
+                .client_info_param("via", "a/1")
+                .client_info_param("VIA", "b/2")
+                .build(),
+            Err(SupabaseError::Config(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_access_token_provider_resolve_and_propagate_errors() {
+        let client = SupabaseClient::builder("https://example.supabase.co", "key")
+            .access_token_callback(|| async { Ok(Some("clerk-jwt".to_string())) })
+            .build()
+            .unwrap();
+        assert!(client.has_third_party_auth());
+        assert_eq!(
+            client.resolve_access_token().await.unwrap().as_deref(),
+            Some("clerk-jwt")
+        );
+
+        let unauth = SupabaseClient::builder("https://example.supabase.co", "key")
+            .access_token_callback(|| async { Ok(None) })
+            .build()
+            .unwrap();
+        assert_eq!(unauth.resolve_access_token().await.unwrap(), None);
+
+        let failing = SupabaseClient::builder("https://example.supabase.co", "key")
+            .access_token_callback(|| async {
+                Err(SupabaseError::Config("token expired".into()))
+            })
+            .build()
+            .unwrap();
+        assert!(failing.resolve_access_token().await.is_err());
     }
 }
