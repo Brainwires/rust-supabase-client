@@ -1,0 +1,61 @@
+name: Publish WASM npm package
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run build, tests, and npm pack without publishing"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish-wasm-npm:
+    name: Build & publish @brainwires/supabase-client-wasm
+    if: ${{ github.repository_owner == 'Brainwires' }}
+    # runners-first: holds NPM_TOKEN / OIDC provenance; publishing stays on ephemeral GitHub-hosted VMs
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Install wasm-pack
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+
+      - name: Build dual-target @brainwires/supabase-client-wasm package
+        run: node scripts/build-wasm-npm.mjs
+
+      - name: Verify Node WASM integration suite against built package
+        run: |
+          mkdir -p pkg
+          ln -sfn npm/node pkg/node
+          npm ci --prefix tests/wasm-node --ignore-scripts --no-audit --no-fund
+          node --test tests/wasm-node/*.test.js
+
+      - name: Pack tarball preview
+        working-directory: pkg/npm
+        run: npm pack --dry-run
+
+      - name: Publish @brainwires/supabase-client-wasm to npm
+        if: ${{ github.event_name == 'release' || inputs.dry_run == false }}
+        working-directory: pkg/npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public --provenance

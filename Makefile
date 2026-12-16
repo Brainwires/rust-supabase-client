@@ -65,6 +65,10 @@ wasm-node:
 # Build both WASM targets
 wasm: wasm-web wasm-node
 
+# Assemble dual-target `@brainwires/supabase-client-wasm` npm package in pkg/npm/
+wasm-npm:
+	node scripts/build-wasm-npm.mjs
+
 # The Node test harness's dev dependencies (`ws`, for the mock realtime
 # server), from tests/wasm-node/package-lock.json.
 wasm-test-deps:

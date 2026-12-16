@@ -267,6 +267,13 @@ pub struct WasmAuthClient {
     inner: AuthClient,
 }
 
+impl WasmAuthClient {
+    #[cfg(feature = "ssr")]
+    pub(crate) fn from_inner(inner: AuthClient) -> Self {
+        Self { inner }
+    }
+}
+
 #[wasm_bindgen]
 impl WasmSupabaseClient {
     /// The auth client. Created on first call (with the `auth` options the
