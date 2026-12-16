@@ -1,0 +1,71 @@
+name: Stats archive
+
+# Archives GitHub traffic (which GitHub otherwise drops after 14 days),
+# repository counts, and crates.io per-version daily downloads onto an orphan
+# `stats` branch so history accumulates without touching `main` or triggering CI.
+#
+# Optional secret:
+#   TRAFFIC_TOKEN — a fine-grained PAT on this repo with Administration: Read
+#   (or classic PAT with `repo` scope). GitHub's default GITHUB_TOKEN cannot
+#   read `/traffic/*` endpoints; without TRAFFIC_TOKEN, crates.io downloads and
+#   repo stars/forks are still archived.
+
+on:
+  schedule:
+    - cron: "17 7 * * 1" # Mondays 07:17 UTC (well inside GitHub's 14-day window)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: stats-archive
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    name: Collect adoption & traffic stats
+    # runners-first: holds contents-write + optional TRAFFIC_TOKEN; lightweight 10s Python job stays on ephemeral GitHub-hosted VM
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout main (for collector script)
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          sparse-checkout: scripts/collect_stats.py
+          path: collector
+
+      - name: Checkout stats branch (or initialize orphan)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p stats-branch
+          cd stats-branch
+          git init
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git ls-remote --exit-code --heads origin stats >/dev/null 2>&1; then
+            git fetch --depth=1 origin stats
+            git checkout -B stats FETCH_HEAD
+          else
+            git checkout --orphan stats
+          fi
+
+      - name: Collect stats
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TRAFFIC_TOKEN: ${{ secrets.TRAFFIC_TOKEN }}
+        run: python3 collector/scripts/collect_stats.py --out stats-branch
+
+      - name: Commit and push stats branch
+        working-directory: stats-branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No stats changes to commit."
+            exit 0
+          fi
+          git commit -m "stats: update $(date -u +%Y-%m-%d)"
+          git push origin stats
