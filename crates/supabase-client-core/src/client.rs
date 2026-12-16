@@ -473,11 +473,7 @@ impl ClientBuilder {
     /// `features`) or existing keys (case-insensitively), and values must be
     /// non-empty after trimming. Invalid parameters fail [`build`](Self::build)
     /// with [`SupabaseError::Config`].
-    pub fn client_info_param(
-        mut self,
-        key: impl Into<String>,
-        value: impl Into<String>,
-    ) -> Self {
+    pub fn client_info_param(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.client_info_params.push((key.into(), value.into()));
         self
     }
@@ -664,7 +660,8 @@ impl ClientBuilder {
                 })?
             }
         };
-        let mut defaults = crate::http::merge_headers(&crate::http::default_headers(), &self.headers);
+        let mut defaults =
+            crate::http::merge_headers(&crate::http::default_headers(), &self.headers);
         if !self.client_info_params.is_empty() {
             let base = defaults
                 .get(crate::http::X_CLIENT_INFO)
@@ -1233,9 +1230,7 @@ mod tests {
         assert_eq!(unauth.resolve_access_token().await.unwrap(), None);
 
         let failing = SupabaseClient::builder("https://example.supabase.co", "key")
-            .access_token_callback(|| async {
-                Err(SupabaseError::Config("token expired".into()))
-            })
+            .access_token_callback(|| async { Err(SupabaseError::Config("token expired".into())) })
             .build()
             .unwrap();
         assert!(failing.resolve_access_token().await.is_err());

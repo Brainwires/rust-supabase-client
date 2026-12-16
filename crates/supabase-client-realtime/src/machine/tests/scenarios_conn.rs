@@ -706,6 +706,7 @@ fn pending_replies_fail_on_lost_and_on_disconnect() {
         join.broadcast = BroadcastConfig {
             ack: true,
             self_send: false,
+            replay: None,
         };
         let op = h.subscribe_with("realtime:room", join, vec![], JOIN_TIMEOUT);
         let frame = h.expect_join("realtime:room");
@@ -905,4 +906,323 @@ fn command_op_accessor_names_every_variant() {
     assert_eq!(Command::Connect { op }.op(), op);
     assert_eq!(Command::Disconnect { op }.op(), op);
     assert_eq!(Command::SetAuth { op, token: None }.op(), op);
+    assert_eq!(Command::ApplyProviderToken { op, token: None }.op(), op);
+    assert_eq!(Command::ForegroundSignal { op }.op(), op);
+    assert_eq!(Command::NetworkPathWake { op }.op(), op);
+}
+
+// ── Deferred disconnect, foreground liveness probe, network wake, provider ────
+
+fn join_room(h: &mut Harness, topic: &str) -> ChannelId {
+    let op = h.subscribe_with(topic, spec(), vec![], JOIN_TIMEOUT);
+    let frame = h.expect_join(topic);
+    let id = h.channel_id(topic).expect("registered");
+    h.reply_ok(&frame, json!({}));
+    h.expect_status(id, SubscriptionStatus::Subscribed);
+    assert_eq!(h.expect_subscribed(op), id);
+    h.expect_nothing();
+    id
+}
+
+#[test]
+fn deferred_disconnect_closes_idle_socket_after_delay() {
+    let cfg = Harness::default_config()
+        .with_heartbeat_interval(secs(30))
+        .with_disconnect_delay(secs(5));
+    let mut h = Harness::new(&cfg);
+    h.connect_ok();
+
+    let ch1 = join_room(&mut h, "realtime:a");
+    let ch2 = join_room(&mut h, "realtime:b");
+
+    // Removing the first channel leaves one active -> no deferred disconnect.
+    let u1 = h.command(|op| Command::Unsubscribe { op, channel: ch1 });
+    h.expect_sent("phx_leave", "realtime:a");
+    h.expect_status(ch1, SubscriptionStatus::Closed);
+    h.expect_complete_ok(u1);
+    h.expect_nothing();
+
+    h.advance(secs(6));
+    assert!(h.machine.is_open(), "still open with one channel");
+
+    // Removing the last channel arms DeferredDisconnect at now + 5 s.
+    let u2 = h.command(|op| Command::Unsubscribe { op, channel: ch2 });
+    h.expect_sent("phx_leave", "realtime:b");
+    h.expect_status(ch2, SubscriptionStatus::Closed);
+    h.expect_complete_ok(u2);
+    h.expect_nothing();
+
+    h.advance(secs(4));
+    assert!(h.machine.is_open(), "still open before disconnect_delay");
+
+    h.advance(secs(1));
+    h.expect_snapshot_connected(false);
+    h.expect_close_socket();
+    h.expect_nothing();
+    assert_eq!(h.machine.conn(), &ConnState::Disconnected);
+    assert_eq!(h.machine.poll_timeout(), None, "no reconnect scheduled");
+    h.assert_all_ops_completed_once();
+}
+
+#[test]
+fn deferred_disconnect_cancelled_when_new_channel_subscribes() {
+    let cfg = Harness::default_config()
+        .with_heartbeat_interval(secs(30))
+        .with_disconnect_delay(secs(5));
+    let mut h = Harness::new(&cfg);
+    h.connect_ok();
+
+    let ch1 = join_room(&mut h, "realtime:a");
+    let u1 = h.command(|op| Command::Unsubscribe { op, channel: ch1 });
+    h.expect_sent("phx_leave", "realtime:a");
+    h.expect_status(ch1, SubscriptionStatus::Closed);
+    h.expect_complete_ok(u1);
+    h.expect_nothing();
+
+    // After 3 s, subscribe to a new channel before the 5 s deadline fires.
+    h.advance(secs(3));
+    let _ch2 = join_room(&mut h, "realtime:b");
+
+    // Advance well past the original 5 s deadline: socket stays open.
+    h.advance(secs(5));
+    h.expect_nothing();
+    assert!(h.machine.is_open());
+    h.assert_all_ops_completed_once();
+}
+
+#[test]
+fn foreground_liveness_probe_sends_heartbeat_and_recovers_on_ack() {
+    let cfg = Harness::default_config().with_heartbeat_interval(secs(25));
+    let mut h = Harness::new(&cfg);
+    h.connect_ok();
+
+    h.advance(secs(10));
+    h.expect_nothing();
+
+    // Foreground signal with no in-flight heartbeat: sends immediately, resets
+    // regular heartbeat to now + 25 s, arms 5 s probe.
+    let fg = h.command(|op| Command::ForegroundSignal { op });
+    let hb_ref = h.expect_heartbeat();
+    h.expect_complete_ok(fg);
+    h.expect_nothing();
+
+    // Reply arrives after 2 s -> probe cancelled, regular heartbeat stays at 10 + 25 = 35 s.
+    h.advance(secs(2));
+    h.ack_heartbeat(&hb_ref);
+    h.expect_nothing();
+
+    // Crossing the 5 s probe mark (15 s) does nothing.
+    h.advance(secs(4));
+    h.expect_nothing();
+    assert!(h.machine.is_open());
+
+    // Next regular heartbeat fires at 35 s (19 s later).
+    h.advance(secs(19));
+    let hb2 = h.expect_heartbeat();
+    h.ack_heartbeat(&hb2);
+    h.expect_nothing();
+    h.assert_all_ops_completed_once();
+}
+
+#[test]
+fn foreground_liveness_probe_pauses_schedule_when_heartbeat_already_unacked() {
+    let cfg = Harness::default_config().with_heartbeat_interval(secs(10));
+    let mut h = Harness::new(&cfg);
+    h.connect_ok();
+
+    // Regular heartbeat fires at t=10 s (unacked); next scheduled tick is t=20 s.
+    h.advance(secs(10));
+    let hb1 = h.expect_heartbeat();
+    h.expect_nothing();
+
+    // At t=19 s (only 1 s before regular heartbeat timeout!), app comes to foreground.
+    // Must send NO second heartbeat, pause the regular timer, and allow 5 s (until t=24 s).
+    h.advance(secs(9));
+    let fg = h.command(|op| Command::ForegroundSignal { op });
+    h.expect_complete_ok(fg);
+    h.expect_nothing();
+
+    // Crossing t=20 s does NOT trigger HeartbeatTimeout because regular schedule is paused!
+    h.advance(secs(3)); // now = 22 s
+    h.expect_nothing();
+    assert!(h.machine.is_open());
+
+    // Reply arrives at t=22 s -> probe ends and regular schedule restarts from t=22 s (next at t=32 s).
+    h.ack_heartbeat(&hb1);
+    h.expect_nothing();
+
+    h.advance(secs(9)); // now = 31 s
+    h.expect_nothing();
+    h.advance(secs(1)); // now = 32 s
+    let _hb2 = h.expect_heartbeat();
+    h.expect_nothing();
+    h.assert_all_ops_completed_once();
+}
+
+#[test]
+fn foreground_liveness_probe_timeout_reconnects_immediately_without_backoff() {
+    let cfg = Harness::default_config()
+        .with_heartbeat_interval(secs(25))
+        .with_reconnect(ReconnectConfig {
+            intervals: vec![secs(10)],
+            fallback: secs(10),
+            max_attempts: None,
+        });
+    let mut h = Harness::new(&cfg);
+    h.connect_ok();
+
+    let fg = h.command(|op| Command::ForegroundSignal { op });
+    let _hb = h.expect_heartbeat();
+    h.expect_complete_ok(fg);
+    h.expect_nothing();
+
+    // No reply for 5 s -> closes socket and reconnects immediately with zero backoff!
+    h.advance(secs(5));
+    h.expect_snapshot_connected(false);
+    h.expect_close_socket();
+    h.expect_open_socket();
+    h.expect_nothing();
+    assert!(matches!(h.machine.conn(), ConnState::Connecting { .. }));
+
+    // If that immediate attempt fails, normal backoff applies.
+    h.connect_refused();
+    h.expect_nothing();
+    assert!(matches!(
+        h.machine.conn(),
+        ConnState::Backoff { attempt: 1, .. }
+    ));
+    h.assert_all_ops_completed_once();
+}
+
+#[test]
+fn foreground_liveness_probe_ignored_when_not_open() {
+    let mut h = Harness::with_defaults();
+    let fg1 = h.command(|op| Command::ForegroundSignal { op });
+    h.expect_complete_ok(fg1);
+    h.expect_nothing();
+
+    let c = h.connect();
+    h.expect_open_socket();
+    let fg2 = h.command(|op| Command::ForegroundSignal { op });
+    h.expect_complete_ok(fg2);
+    h.expect_nothing();
+
+    h.connected();
+    h.expect_snapshot_connected(true);
+    h.expect_complete_ok(c);
+    h.drop_connection(LostReason::Eof);
+    h.expect_snapshot_connected(false);
+    h.expect_close_socket();
+
+    // In Backoff: ignored.
+    let fg3 = h.command(|op| Command::ForegroundSignal { op });
+    h.expect_complete_ok(fg3);
+    h.expect_nothing();
+    assert!(matches!(h.machine.conn(), ConnState::Backoff { .. }));
+    h.assert_all_ops_completed_once();
+}
+
+#[test]
+fn network_path_wake_respects_cooldown_and_never_lengthens_backoff() {
+    let cfg = Harness::default_config().with_reconnect(ReconnectConfig {
+        intervals: vec![secs(1), secs(10)],
+        fallback: secs(10),
+        max_attempts: None,
+    });
+    let mut h = Harness::new(&cfg);
+    h.connect_ok(); // last_attempt_started = 0 s
+
+    // Drop immediately at t=0 s -> Backoff(attempt=0, until=1 s).
+    // Cooldown earliest is 0 + 2 s = 2 s > until (1 s): wake must NOT lengthen wait!
+    h.drop_connection(LostReason::Eof);
+    h.expect_snapshot_connected(false);
+    h.expect_close_socket();
+    let w0 = h.command(|op| Command::NetworkPathWake { op });
+    h.expect_complete_ok(w0);
+    h.expect_nothing();
+    assert_eq!(h.machine.poll_timeout(), Some(secs(1)));
+
+    // Attempt 0 starts at t=1 s and fails -> Backoff(attempt=1, until=11 s).
+    h.advance(secs(1));
+    h.expect_open_socket();
+    h.connect_refused();
+    assert_eq!(h.machine.poll_timeout(), Some(secs(11)));
+
+    // Wake at t=1.5 s: last_attempt_started = 1 s, earliest = 3 s < 11 s -> shortens to 3 s!
+    h.advance(ms(500));
+    let w1 = h.command(|op| Command::NetworkPathWake { op });
+    h.expect_complete_ok(w1);
+    h.expect_nothing();
+    assert_eq!(h.machine.poll_timeout(), Some(secs(3)));
+
+    // Attempt 1 fires at t=3 s and fails -> Backoff(attempt=2, until=13 s).
+    h.advance(ms(1500));
+    h.expect_open_socket();
+    h.connect_refused();
+    assert_eq!(h.machine.poll_timeout(), Some(secs(13)));
+
+    // Advance 2 s to t=5 s (>= earliest = 5 s): wake retries immediately!
+    h.advance(secs(2));
+    let w2 = h.command(|op| Command::NetworkPathWake { op });
+    h.expect_open_socket();
+    h.expect_complete_ok(w2);
+    h.expect_nothing();
+    assert!(matches!(h.machine.conn(), ConnState::Connecting { .. }));
+
+    // Connect succeeds; wake while Open is ignored.
+    h.connected();
+    h.expect_snapshot_connected(true);
+    let w3 = h.command(|op| Command::NetworkPathWake { op });
+    h.expect_complete_ok(w3);
+    h.expect_nothing();
+    h.assert_all_ops_completed_once();
+}
+
+#[test]
+fn provider_token_apply_clear_and_join_without_token() {
+    let cfg = Harness::default_config().with_access_token_callback(|| async { Ok(None) });
+    let mut h = Harness::new(&cfg);
+    h.connect_ok();
+
+    // Clearing when no token is stored sends nothing.
+    let op0 = h.command(|op| Command::ApplyProviderToken { op, token: None });
+    h.expect_complete_ok(op0);
+    h.expect_nothing();
+
+    // Joining with provider configured and no stored token omits `access_token`.
+    let sub = h.subscribe_with("realtime:priv", spec(), vec![], JOIN_TIMEOUT);
+    let join = h.expect_join("realtime:priv");
+    assert!(
+        join.payload.get("access_token").is_none(),
+        "phx_join must omit access_token when provider has no token: {}",
+        join.payload
+    );
+    let id = h.channel_id("realtime:priv").expect("registered");
+    h.reply_ok(&join, json!({}));
+    h.expect_status(id, SubscriptionStatus::Subscribed);
+    h.expect_subscribed(sub);
+    h.expect_nothing();
+
+    // Provider resolves a JWT -> pushed to joined channel.
+    let op1 = h.command(|op| Command::ApplyProviderToken {
+        op,
+        token: Some("jwt-provider".to_string()),
+    });
+    let tok_msg = h.expect_sent("access_token", "realtime:priv");
+    assert_eq!(tok_msg.payload["access_token"], "jwt-provider");
+    h.expect_complete_ok(op1);
+    h.expect_nothing();
+
+    // Provider resolves None -> clears stored token and pushes API key to joined channel.
+    let op2 = h.command(|op| Command::ApplyProviderToken { op, token: None });
+    let clear_msg = h.expect_sent("access_token", "realtime:priv");
+    assert_eq!(clear_msg.payload["access_token"], "anon-key");
+    h.expect_complete_ok(op2);
+    h.expect_nothing();
+
+    // Second None is a no-op (nothing stored anymore).
+    let op3 = h.command(|op| Command::ApplyProviderToken { op, token: None });
+    h.expect_complete_ok(op3);
+    h.expect_nothing();
+    h.assert_all_ops_completed_once();
 }

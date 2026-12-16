@@ -18,12 +18,28 @@ use crate::{
 
 #[wasm_bindgen(typescript_custom_section)]
 const TS_REALTIME: &'static str = r#"
+/** Replay configuration for persisted broadcasts on a private channel. */
+export interface RealtimeBroadcastReplayConfig {
+  /** Unix epoch timestamp in milliseconds to start replaying from. */
+  since: number;
+  /** Optional maximum number of messages to replay. */
+  limit?: number;
+}
+
 /** Broadcast options of `realtime.channel(name, { config: { broadcast } })`. */
 export interface RealtimeBroadcastConfig {
   /** Wait for server acknowledgement when calling `sendBroadcast`. */
   ack?: boolean;
   /** Receive broadcasts sent by this client itself. */
   self?: boolean;
+  /** Replay persisted messages on join (requires `private: true`). */
+  replay?: RealtimeBroadcastReplayConfig;
+}
+
+/** Per-message options for `httpSend` / `sendBroadcast`. */
+export interface RealtimeBroadcastSendOptions {
+  /** Persist the message on a private channel (`true` for max retention, or `{ ttl }` in seconds). */
+  persist?: boolean | { ttl?: number };
 }
 
 /** Presence options of `realtime.channel(name, { config: { presence } })`. */
@@ -101,6 +117,14 @@ export type RealtimeSubscribeCallback = (
 
 // ── JS option structs ────────────────────────────────────────────────────────
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsBroadcastReplayConfig {
+    since: u64,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct JsBroadcastConfig {
@@ -108,6 +132,40 @@ struct JsBroadcastConfig {
     ack: Option<bool>,
     #[serde(default, rename = "self")]
     self_send: Option<bool>,
+    #[serde(default)]
+    replay: Option<JsBroadcastReplayConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum JsBroadcastPersist {
+    Bool(bool),
+    Object {
+        #[serde(default)]
+        ttl: Option<u64>,
+    },
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsBroadcastSendOptions {
+    #[serde(default)]
+    persist: Option<JsBroadcastPersist>,
+}
+
+fn parse_broadcast_send_options(options: JsValue) -> Result<BroadcastSendOptions, JsValue> {
+    let opts: JsBroadcastSendOptions = from_js_or_default(options)?;
+    let mut out = BroadcastSendOptions::new();
+    match opts.persist {
+        Some(JsBroadcastPersist::Bool(true)) | Some(JsBroadcastPersist::Object { ttl: None }) => {
+            out = out.persist();
+        }
+        Some(JsBroadcastPersist::Object { ttl: Some(ttl) }) => {
+            out = out.persist_ttl(ttl);
+        }
+        Some(JsBroadcastPersist::Bool(false)) | None => {}
+    }
+    Ok(out)
 }
 
 #[derive(Default, Deserialize)]
@@ -328,6 +386,13 @@ impl WasmRealtimeClient {
                 if let Some(self_send) = bc.self_send {
                     builder = builder.broadcast_self(self_send);
                 }
+                if let Some(replay) = bc.replay {
+                    let mut cfg = BroadcastReplayConfig::new(replay.since);
+                    if let Some(limit) = replay.limit {
+                        cfg = cfg.limit(limit);
+                    }
+                    builder = builder.broadcast_replay(cfg);
+                }
             }
             if let Some(pr) = cfg.presence {
                 if let Some(key) = pr.key {
@@ -396,6 +461,20 @@ impl WasmRealtimeClient {
             .broadcast(topic, event, payload)
             .await
             .map_err(js_err)
+    }
+
+    /// Trigger a 5-second foreground liveness probe when connected (e.g. from
+    /// a `visibilitychange` listener).
+    #[wasm_bindgen(js_name = notifyForeground)]
+    pub async fn notify_foreground(&self) -> Result<(), JsValue> {
+        self.inner.notify_foreground().await.map_err(js_err)
+    }
+
+    /// Notify the client that the network is available again (e.g. from a
+    /// browser `online` listener) to shorten reconnect backoff.
+    #[wasm_bindgen(js_name = notifyNetworkAvailable)]
+    pub async fn notify_network_available(&self) -> Result<(), JsValue> {
+        self.inner.notify_network_available().await.map_err(js_err)
     }
 }
 
@@ -648,27 +727,44 @@ impl WasmRealtimeChannel {
     /// Send a broadcast message on this channel (over WebSocket while joined,
     /// falling back to HTTP when not joined).
     #[wasm_bindgen(js_name = sendBroadcast)]
-    pub async fn send_broadcast(&self, event: &str, payload: JsValue) -> Result<(), JsValue> {
+    pub async fn send_broadcast(
+        &self,
+        event: &str,
+        payload: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "RealtimeBroadcastSendOptions | null | undefined")]
+        options: JsValue,
+    ) -> Result<(), JsValue> {
         let payload: JsonValue = if payload.is_undefined() || payload.is_null() {
             JsonValue::Object(Default::default())
         } else {
             from_js(payload)?
         };
+        let opts = parse_broadcast_send_options(options)?;
         self.inner
-            .send_broadcast(event, payload)
+            .send_broadcast_with_options(event, payload, opts)
             .await
             .map_err(js_err)
     }
 
     /// Send a broadcast message on this channel over HTTP even while joined.
     #[wasm_bindgen(js_name = httpSend)]
-    pub async fn http_send(&self, event: &str, payload: JsValue) -> Result<(), JsValue> {
+    pub async fn http_send(
+        &self,
+        event: &str,
+        payload: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "RealtimeBroadcastSendOptions | null | undefined")]
+        options: JsValue,
+    ) -> Result<(), JsValue> {
         let payload: JsonValue = if payload.is_undefined() || payload.is_null() {
             JsonValue::Object(Default::default())
         } else {
             from_js(payload)?
         };
-        self.inner.http_send(event, payload).await.map_err(js_err)
+        let opts = parse_broadcast_send_options(options)?;
+        self.inner
+            .http_send_with_options(event, payload, opts)
+            .await
+            .map_err(js_err)
     }
 
     /// Track presence state on this channel.

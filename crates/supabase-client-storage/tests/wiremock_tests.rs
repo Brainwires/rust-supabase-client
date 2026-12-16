@@ -88,7 +88,7 @@ async fn malformed_json_on_success_is_a_decode_error() {
                 .set_body_string(body),
         )
         .await;
-        let st = client(&server);
+        let st = client(&server).with_auto_retry(false);
         assert_decode_error(
             st.list_buckets().await.unwrap_err(),
             &format!("list_buckets {body:?}"),
@@ -133,7 +133,7 @@ async fn wrong_json_shape_on_success_is_a_decode_error() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"name": "x"})))
         .mount(&server)
         .await;
-    let st = client(&server);
+    let st = client(&server).with_auto_retry(false);
     assert_decode_error(st.list_buckets().await.unwrap_err(), "list_buckets");
     assert_decode_error(
         st.create_bucket("b", BucketOptions::new())
@@ -168,7 +168,7 @@ async fn json_4xx_body_maps_to_api_error() {
         })))
         .mount(&server)
         .await;
-    let st = client(&server);
+    let st = client(&server).with_auto_retry(false);
 
     match st
         .create_bucket("b", BucketOptions::new())
@@ -233,7 +233,11 @@ async fn json_5xx_body_maps_to_api_error_without_retry() {
         .expect(1)
         .mount(&server)
         .await;
-    let err = client(&server).get_bucket("b").await.unwrap_err();
+    let err = client(&server)
+        .with_auto_retry(false)
+        .get_bucket("b")
+        .await
+        .unwrap_err();
     assert_eq!(err.status(), Some(503));
     assert_eq!(err.code(), Some("ServiceUnavailable"));
     assert!(err.to_string().contains("Database is down"), "{err}");
@@ -247,7 +251,7 @@ async fn non_json_5xx_body_maps_to_status_only_api_error() {
         ResponseTemplate::new(502).set_body_string("Bad Gateway"),
     )
     .await;
-    let st = client(&server);
+    let st = client(&server).with_auto_retry(false);
     for err in [
         st.list_buckets().await.unwrap_err(),
         st.from("b").download("f.txt").await.unwrap_err(),
@@ -286,7 +290,7 @@ async fn create_signed_urls_rejects_traversal_and_normalizes_paths() {
         ])))
         .mount(&server)
         .await;
-    let st = client(&server);
+    let st = client(&server).with_auto_retry(false);
 
     for bad in [
         vec!["../other/secret.txt"],
@@ -331,7 +335,7 @@ async fn signed_url_rejects_non_http_scheme_from_server() {
 #[tokio::test]
 async fn analytics_namespace_rejects_unit_separator() {
     let server = MockServer::start().await;
-    let st = client(&server);
+    let st = client(&server).with_auto_retry(false);
     let err = st
         .analytics()
         .from("wh")

@@ -276,8 +276,13 @@ impl StorageBucketApi {
             return Err(self.client.parse_error(status, resp).await);
         }
         let total_bytes = download_total_bytes(&resp);
-        read_download_with_progress(resp, self.client.max_download_bytes(), total_bytes, on_progress)
-            .await
+        read_download_with_progress(
+            resp,
+            self.client.max_download_bytes(),
+            total_bytes,
+            on_progress,
+        )
+        .await
     }
 
     /// List files in the bucket.
@@ -812,7 +817,11 @@ impl StorageBucketApi {
         options: &SignedUploadUrlOptions,
     ) -> Result<SignedUploadUrlResponse, StorageError> {
         let url = self.object_url(&["object", "upload", "sign"], path)?;
-        let mut req = self.client.request(Method::POST, url).await?.json(&json!({}));
+        let mut req = self
+            .client
+            .request(Method::POST, url)
+            .await?
+            .json(&json!({}));
         if options.upsert {
             req = req.header("x-upsert", "true");
         }
@@ -2740,7 +2749,9 @@ mod tests {
         .unwrap();
         let up = up_events.lock().unwrap().clone();
         assert!(up.len() >= 2, "expected multiple chunks, got {up:?}");
-        assert!(up.windows(2).all(|w| w[0].bytes_transferred <= w[1].bytes_transferred));
+        assert!(up
+            .windows(2)
+            .all(|w| w[0].bytes_transferred <= w[1].bytes_transferred));
         assert_eq!(
             up.last(),
             Some(&TransferProgress {
@@ -2769,9 +2780,15 @@ mod tests {
         let signed_events = Arc::new(Mutex::new(Vec::new()));
         let signed_events_c = Arc::clone(&signed_events);
         let res = api
-            .upload_to_signed_url_with_progress("tok", "signed.bin", b"abc".to_vec(), None, move |p| {
-                signed_events_c.lock().unwrap().push(p);
-            })
+            .upload_to_signed_url_with_progress(
+                "tok",
+                "signed.bin",
+                b"abc".to_vec(),
+                None,
+                move |p| {
+                    signed_events_c.lock().unwrap().push(p);
+                },
+            )
             .await
             .unwrap();
         assert_eq!(res.full_path.as_deref(), Some("b/signed.bin"));
@@ -2795,7 +2812,9 @@ mod tests {
         assert_eq!(got, payload);
         let dl = dl_events.lock().unwrap().clone();
         assert!(!dl.is_empty());
-        assert!(dl.windows(2).all(|w| w[0].bytes_transferred <= w[1].bytes_transferred));
+        assert!(dl
+            .windows(2)
+            .all(|w| w[0].bytes_transferred <= w[1].bytes_transferred));
         assert_eq!(
             dl.last(),
             Some(&TransferProgress {

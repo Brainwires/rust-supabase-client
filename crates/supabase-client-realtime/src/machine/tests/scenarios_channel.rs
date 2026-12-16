@@ -117,6 +117,7 @@ fn join_frame_carries_exact_config() {
     join_spec.broadcast = BroadcastConfig {
         ack: true,
         self_send: true,
+        replay: None,
     };
     let op = h.subscribe_with("realtime:db", join_spec, bindings, JOIN_TIMEOUT);
     let join = h.expect_join("realtime:db");

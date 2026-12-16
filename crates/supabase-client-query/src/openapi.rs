@@ -214,7 +214,12 @@ mod tests {
         }
 
         // Empty schema override is rejected before hitting the network.
-        let err = client.openapi_spec().schema("  ").execute().await.unwrap_err();
+        let err = client
+            .openapi_spec()
+            .schema("  ")
+            .execute()
+            .await
+            .unwrap_err();
         assert!(matches!(err, SupabaseError::QueryBuilder(_)));
     }
 }

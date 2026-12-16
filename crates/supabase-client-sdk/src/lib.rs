@@ -97,8 +97,9 @@ pub use supabase_client_core::row;
 pub use supabase_client_core::PoolConfig;
 pub use supabase_client_core::{http, platform, retry, RetryConfig};
 pub use supabase_client_core::{
-    AccessToken, BoxError, ClientBuilder, Extension, Extensions, HttpClient, Row, StatusCode,
-    SupabaseClient, SupabaseConfig, SupabaseError, SupabaseResponse, SupabaseResult,
+    AccessToken, AccessTokenProvider, BoxError, ClientBuilder, Extension, Extensions, HttpClient,
+    Row, StatusCode, SupabaseClient, SupabaseConfig, SupabaseError, SupabaseResponse,
+    SupabaseResult,
 };
 
 /// The core crate (client, config, errors, HTTP transport).
@@ -297,14 +298,14 @@ pub mod prelude {
     #[cfg(feature = "direct-sql")]
     pub use supabase_client_core::PoolConfig;
     pub use supabase_client_core::{
-        AccessToken, ClientBuilder, RetryConfig, Row, SupabaseClient, SupabaseConfig,
-        SupabaseError, SupabaseResponse, SupabaseResult,
+        AccessToken, AccessTokenProvider, ClientBuilder, RetryConfig, Row, SupabaseClient,
+        SupabaseConfig, SupabaseError, SupabaseResponse, SupabaseResult,
     };
 
     #[cfg(feature = "query")]
     pub use supabase_client_query::{
         CountOption, CsvResponse, CsvSelectBuilder, ExplainFormat, ExplainOptions, Filterable,
-        GeoJsonResponse, GeoJsonSelectBuilder, IsValue, Modifiable, OrderDirection,
+        GeoJsonResponse, GeoJsonSelectBuilder, IsValue, Modifiable, OpenApiBuilder, OrderDirection,
         PatternQuantifier, RpcMethod, SupabaseClientQueryExt, Table, TextSearchType,
     };
 
@@ -331,6 +332,7 @@ pub mod prelude {
         AutoRefreshConfig,
         ClientBuilderAuthExt,
         CreateOAuthClientParams,
+        DetectSessionInUrl,
         FactorStatus,
         FactorType,
         FlowType,
@@ -381,6 +383,7 @@ pub mod prelude {
         // OAuth Client-Side Flow types
         PkceCodeVerifier,
         PkcePair,
+        RedirectUrlOutcome,
         // Resend
         ResendParams,
         ResendType,
@@ -413,9 +416,11 @@ pub mod prelude {
 
     #[cfg(feature = "realtime")]
     pub use supabase_client_realtime::{
-        ChannelBuilder, ChannelState, PostgresChangePayload, PostgresChangesEvent,
-        PostgresChangesFilter, PresenceMeta, PresenceState, RealtimeChannel, RealtimeClient,
-        RealtimeConfig, RealtimeError, SubscriptionStatus, SupabaseClientRealtimeExt,
+        BroadcastPersist, BroadcastReplayConfig, BroadcastSendOptions, ChannelBuilder,
+        ChannelState, PostgresChangePayload, PostgresChangesEvent, PostgresChangesFilter,
+        PostgresRowFilter, PresenceMeta, PresenceState, RealtimeChannel, RealtimeClient,
+        RealtimeConfig, RealtimeError, ReconnectConfig, SubscriptionStatus,
+        SupabaseClientRealtimeExt,
     };
 
     #[cfg(feature = "storage")]
@@ -425,6 +430,7 @@ pub mod prelude {
         BucketOptions,
         CopyObjectMetadata,
         CopyOptions,
+        DeleteObjectEntry,
         DownloadOptions,
         FileInfo,
         FileObject,
@@ -454,8 +460,10 @@ pub mod prelude {
         StorageError,
         SupabaseClientStorageExt,
         // Phase 7: Storage enhancements
+        TransferProgress,
         TransformOptions,
         UploadResponse,
+        VersionFilter,
         VersioningStatus,
     };
 

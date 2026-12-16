@@ -103,7 +103,8 @@ fn apply_typed_api_client_info(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string)
         .unwrap_or_else(supabase_client_core::client_info::default_client_info);
-    let merged = supabase_client_core::client_info::with_client_info_features(&base, &["typed-api"]);
+    let merged =
+        supabase_client_core::client_info::with_client_info_features(&base, &["typed-api"]);
     let val = header_value(supabase_client_core::http::X_CLIENT_INFO, &merged)?;
     headers.insert(supabase_client_core::http::X_CLIENT_INFO, val);
     Ok(())

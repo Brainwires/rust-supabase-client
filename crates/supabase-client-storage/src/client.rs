@@ -246,14 +246,18 @@ impl StorageClient {
     #[tracing::instrument(name = "storage.list_buckets", skip_all)]
     pub async fn list_buckets(&self) -> Result<Vec<Bucket>, StorageError> {
         let url = self.endpoint(&["bucket"]);
-        let resp = self.send_read_only(self.request(Method::GET, url).await?).await?;
+        let resp = self
+            .send_read_only(self.request(Method::GET, url).await?)
+            .await?;
         self.handle_response(resp).await
     }
 
     /// Get a bucket by ID.
     pub async fn get_bucket(&self, id: &str) -> Result<Bucket, StorageError> {
         let url = self.endpoint(&["bucket", bucket_segment(id)?]);
-        let resp = self.send_read_only(self.request(Method::GET, url).await?).await?;
+        let resp = self
+            .send_read_only(self.request(Method::GET, url).await?)
+            .await?;
         self.handle_response(resp).await
     }
 
@@ -270,7 +274,12 @@ impl StorageClient {
         if let Some(t) = &options.bucket_type {
             body["type"] = json!(t);
         }
-        let resp = self.request(Method::POST, url).await?.json(&body).send().await?;
+        let resp = self
+            .request(Method::POST, url)
+            .await?
+            .json(&body)
+            .send()
+            .await?;
         self.handle_response(resp).await
     }
 
@@ -285,7 +294,12 @@ impl StorageClient {
     ) -> Result<(), StorageError> {
         let url = self.endpoint(&["bucket", bucket_segment(id)?]);
         let body = bucket_body(id, &options);
-        let resp = self.request(Method::PUT, url).await?.json(&body).send().await?;
+        let resp = self
+            .request(Method::PUT, url)
+            .await?
+            .json(&body)
+            .send()
+            .await?;
         self.handle_empty_response(resp).await
     }
 
@@ -394,7 +408,9 @@ impl StorageClient {
         id: &str,
     ) -> Result<BucketLifecycleConfiguration, StorageError> {
         let url = self.endpoint(&["bucket", bucket_segment(id)?, "lifecycle"]);
-        let resp = self.send_read_only(self.request(Method::GET, url).await?).await?;
+        let resp = self
+            .send_read_only(self.request(Method::GET, url).await?)
+            .await?;
         self.handle_response(resp).await
     }
 
@@ -440,7 +456,12 @@ impl StorageClient {
         config: BucketLifecycleConfiguration,
     ) -> Result<BucketLifecycleConfiguration, StorageError> {
         let url = self.endpoint(&["bucket", bucket_segment(id)?, "lifecycle"]);
-        let resp = self.request(Method::PUT, url).await?.json(&config).send().await?;
+        let resp = self
+            .request(Method::PUT, url)
+            .await?
+            .json(&config)
+            .send()
+            .await?;
         self.handle_response(resp).await
     }
 
@@ -1091,7 +1112,10 @@ mod tests {
             .await;
 
         let st = mock_client(&server);
-        assert_eq!(st.get_bucket("no-ra").await.unwrap_err().status(), Some(429));
+        assert_eq!(
+            st.get_bucket("no-ra").await.unwrap_err().status(),
+            Some(429)
+        );
         assert_eq!(
             st.get_bucket("long-ra").await.unwrap_err().status(),
             Some(429)

@@ -152,9 +152,53 @@ impl PostgresChangesFilter {
         self
     }
 
-    /// Add a row-level filter (e.g., "id=eq.1").
+    /// Add a row-level filter (e.g., `"id=eq.1"`).
+    ///
+    /// Replaces any previously set filter. To combine multiple row filters
+    /// with `AND`, use [`and_filter`](Self::and_filter) or
+    /// [`with_filters`](Self::with_filters).
     pub fn with_filter(mut self, filter: impl Into<String>) -> Self {
         self.filter = Some(filter.into());
+        self
+    }
+
+    /// Combine an additional row-level filter condition with `AND`
+    /// (comma-separated, e.g. `id=eq.200,status=eq.active`).
+    ///
+    /// Accepts either a raw filter string (`"status=eq.active"`) or a
+    /// [`PostgresRowFilter`].
+    pub fn and_filter(mut self, filter: impl Into<String>) -> Self {
+        let next = filter.into();
+        if next.is_empty() {
+            return self;
+        }
+        match self.filter.as_mut() {
+            Some(existing) if !existing.is_empty() => {
+                existing.push(',');
+                existing.push_str(&next);
+            }
+            _ => self.filter = Some(next),
+        }
+        self
+    }
+
+    /// Set multiple row-level filter conditions combined with `AND`
+    /// (comma-separated in the Realtime `filter` field).
+    pub fn with_filters<I, S>(mut self, filters: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let joined: Vec<String> = filters
+            .into_iter()
+            .map(Into::into)
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.filter = if joined.is_empty() {
+            None
+        } else {
+            Some(joined.join(","))
+        };
         self
     }
 
@@ -163,6 +207,150 @@ impl PostgresChangesFilter {
     pub fn with_table(mut self, table: impl Into<String>) -> Self {
         self.table = Some(table.into());
         self
+    }
+}
+
+/// Typed helper for building PostgREST-style `postgres_changes` row filter
+/// conditions (single or comma-combined `AND` filters), automatically quoting
+/// values containing `,`, `(`, `)`, `"`, or `\`.
+///
+/// Converts into `String` so it can be passed directly to
+/// [`PostgresChangesFilter::with_filter`],
+/// [`PostgresChangesFilter::and_filter`], or
+/// [`PostgresChangesFilter::with_filters`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostgresRowFilter {
+    column: String,
+    operator: &'static str,
+    value: String,
+    negated: bool,
+}
+
+impl PostgresRowFilter {
+    fn new(column: impl Into<String>, operator: &'static str, value: impl fmt::Display) -> Self {
+        Self {
+            column: column.into(),
+            operator,
+            value: quote_pg_filter_value(&value.to_string()),
+            negated: false,
+        }
+    }
+
+    /// `column=eq.<value>`
+    pub fn eq(column: impl Into<String>, value: impl fmt::Display) -> Self {
+        Self::new(column, "eq", value)
+    }
+    /// `column=neq.<value>`
+    pub fn neq(column: impl Into<String>, value: impl fmt::Display) -> Self {
+        Self::new(column, "neq", value)
+    }
+    /// `column=lt.<value>`
+    pub fn lt(column: impl Into<String>, value: impl fmt::Display) -> Self {
+        Self::new(column, "lt", value)
+    }
+    /// `column=lte.<value>`
+    pub fn lte(column: impl Into<String>, value: impl fmt::Display) -> Self {
+        Self::new(column, "lte", value)
+    }
+    /// `column=gt.<value>`
+    pub fn gt(column: impl Into<String>, value: impl fmt::Display) -> Self {
+        Self::new(column, "gt", value)
+    }
+    /// `column=gte.<value>`
+    pub fn gte(column: impl Into<String>, value: impl fmt::Display) -> Self {
+        Self::new(column, "gte", value)
+    }
+    /// `column=like.<pattern>`
+    pub fn like(column: impl Into<String>, pattern: impl fmt::Display) -> Self {
+        Self::new(column, "like", pattern)
+    }
+    /// `column=ilike.<pattern>`
+    pub fn ilike(column: impl Into<String>, pattern: impl fmt::Display) -> Self {
+        Self::new(column, "ilike", pattern)
+    }
+    /// `column=is.<value>` (e.g. `"null"`, `"true"`, `"false"`)
+    pub fn is(column: impl Into<String>, value: impl fmt::Display) -> Self {
+        Self::new(column, "is", value)
+    }
+    /// `column=match.<pattern>` (case-sensitive POSIX regex)
+    pub fn match_regex(column: impl Into<String>, pattern: impl fmt::Display) -> Self {
+        Self::new(column, "match", pattern)
+    }
+    /// `column=imatch.<pattern>` (case-insensitive POSIX regex)
+    pub fn imatch_regex(column: impl Into<String>, pattern: impl fmt::Display) -> Self {
+        Self::new(column, "imatch", pattern)
+    }
+    /// `column=isdistinct.<value>`
+    pub fn is_distinct(column: impl Into<String>, value: impl fmt::Display) -> Self {
+        Self::new(column, "isdistinct", value)
+    }
+    /// `column=in.(v1,v2,...)`
+    pub fn in_<I, V>(column: impl Into<String>, values: I) -> Self
+    where
+        I: IntoIterator<Item = V>,
+        V: fmt::Display,
+    {
+        let list: Vec<String> = values
+            .into_iter()
+            .map(|v| quote_pg_filter_value(&v.to_string()))
+            .collect();
+        Self {
+            column: column.into(),
+            operator: "in",
+            value: format!("({})", list.join(",")),
+            negated: false,
+        }
+    }
+
+    /// Negate this filter with the `not.` prefix (e.g. `id=not.eq.5`).
+    ///
+    /// Also implements [`std::ops::Not`], so `!filter` is equivalent.
+    #[allow(clippy::should_implement_trait)]
+    pub fn not(mut self) -> Self {
+        self.negated = !self.negated;
+        self
+    }
+}
+
+impl std::ops::Not for PostgresRowFilter {
+    type Output = Self;
+
+    fn not(self) -> Self::Output {
+        PostgresRowFilter::not(self)
+    }
+}
+
+impl fmt::Display for PostgresRowFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.negated {
+            write!(f, "{}=not.{}.{}", self.column, self.operator, self.value)
+        } else {
+            write!(f, "{}={}.{}", self.column, self.operator, self.value)
+        }
+    }
+}
+
+impl From<PostgresRowFilter> for String {
+    fn from(filter: PostgresRowFilter) -> Self {
+        filter.to_string()
+    }
+}
+
+fn quote_pg_filter_value(value: &str) -> String {
+    const SPECIAL: &[char] = &[',', '(', ')', '"', '\\'];
+    if value.contains(SPECIAL) {
+        let mut out = String::with_capacity(value.len() + 2);
+        out.push('"');
+        for c in value.chars() {
+            if c == '"' || c == '\\' {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out.push('"');
+        out
+    } else {
+        value.to_string()
     }
 }
 
@@ -268,6 +456,74 @@ pub(crate) struct JoinConfig {
     pub private: bool,
 }
 
+/// Replay options for historical broadcast messages on a private channel
+/// (`config.broadcast.replay` in `phx_join`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct BroadcastReplayConfig {
+    /// Epoch timestamp in milliseconds from which persisted messages should be
+    /// replayed.
+    pub since: u64,
+    /// Optional maximum number of replayed messages to receive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+impl BroadcastReplayConfig {
+    /// Replay persisted messages created since `since_ms` (Unix epoch
+    /// milliseconds).
+    pub fn new(since_ms: u64) -> Self {
+        Self {
+            since: since_ms,
+            limit: None,
+        }
+    }
+
+    /// Cap the number of replayed messages.
+    pub fn limit(mut self, limit: u32) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+}
+
+/// Persistence mode for a broadcast message sent on a private channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BroadcastPersist {
+    /// Store the message for the server's maximum retention (`persist=true`).
+    MaxRetention,
+    /// Store the message for `ttl` seconds (`persist[ttl]=<ttl>`).
+    Ttl(u64),
+}
+
+/// Per-message options for [`RealtimeChannel::send_broadcast_with_options`](crate::RealtimeChannel::send_broadcast_with_options)
+/// and [`RealtimeChannel::http_send_with_options`](crate::RealtimeChannel::http_send_with_options).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BroadcastSendOptions {
+    /// Persist the broadcast message on a private channel so subscribers can
+    /// replay it later.
+    pub persist: Option<BroadcastPersist>,
+}
+
+impl BroadcastSendOptions {
+    /// Empty options (ephemeral broadcast).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Persist the message for the server's maximum retention.
+    pub fn persist(mut self) -> Self {
+        self.persist = Some(BroadcastPersist::MaxRetention);
+        self
+    }
+
+    /// Persist the message for `ttl_seconds` seconds.
+    pub fn persist_ttl(mut self, ttl_seconds: u64) -> Self {
+        self.persist = Some(BroadcastPersist::Ttl(ttl_seconds));
+        self
+    }
+}
+
 /// Broadcast feature configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct BroadcastConfig {
@@ -276,6 +532,9 @@ pub(crate) struct BroadcastConfig {
     /// Receive broadcasts this client sent itself.
     #[serde(rename = "self")]
     pub self_send: bool,
+    /// Replay persisted messages from a private channel on join.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<BroadcastReplayConfig>,
 }
 
 /// Presence feature configuration.
@@ -341,6 +600,13 @@ pub struct RealtimeConfig {
     /// Connect on demand (default: `true` since 0.6.0). See
     /// [`with_auto_connect`](Self::with_auto_connect).
     pub auto_connect: bool,
+    /// Optional delay before automatically disconnecting the WebSocket after
+    /// the last channel is removed (deferred socket disconnect). `None` (the
+    /// default) keeps the socket open until [`RealtimeClient::disconnect`](crate::RealtimeClient::disconnect).
+    pub disconnect_delay: Option<Duration>,
+    /// Optional async callback providing the current JWT on connect and each
+    /// heartbeat (dynamic access token callback / third-party auth).
+    pub access_token_provider: Option<supabase_client_core::AccessTokenProvider>,
 }
 
 impl RealtimeConfig {
@@ -356,6 +622,8 @@ impl RealtimeConfig {
             connect_timeout: Duration::from_secs(10),
             send_timeout: Duration::from_secs(10),
             auto_connect: true,
+            disconnect_delay: None,
+            access_token_provider: None,
         }
     }
 
@@ -453,6 +721,49 @@ impl RealtimeConfig {
         self.auto_connect = auto_connect;
         self
     }
+
+    /// Delay automatic WebSocket disconnection by `delay` after the last
+    /// channel is removed. If a new channel subscribes before `delay` elapses,
+    /// the disconnect is cancelled and the existing socket is reused.
+    pub fn with_disconnect_delay(mut self, delay: Duration) -> Self {
+        self.disconnect_delay = Some(delay);
+        self
+    }
+
+    /// Supply a dynamic async JWT provider invoked on connect and on each
+    /// heartbeat to keep WebSocket authorization current.
+    pub fn with_access_token_provider(
+        mut self,
+        provider: supabase_client_core::AccessTokenProvider,
+    ) -> Self {
+        self.access_token_provider = Some(provider);
+        self
+    }
+
+    /// Convenience wrapper around [`with_access_token_provider`](Self::with_access_token_provider)
+    /// taking an async closure directly.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_access_token_callback<F, Fut>(self, callback: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = supabase_client_core::SupabaseResult<Option<String>>>
+            + Send
+            + 'static,
+    {
+        self.with_access_token_provider(supabase_client_core::AccessTokenProvider::new(callback))
+    }
+
+    /// Convenience wrapper around [`with_access_token_provider`](Self::with_access_token_provider)
+    /// taking an async closure directly.
+    #[cfg(target_arch = "wasm32")]
+    pub fn with_access_token_callback<F, Fut>(self, callback: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = supabase_client_core::SupabaseResult<Option<String>>>
+            + 'static,
+    {
+        self.with_access_token_provider(supabase_client_core::AccessTokenProvider::new(callback))
+    }
 }
 
 /// Empty `url` and `api_key` (set them with [`with_url`](RealtimeConfig::with_url)
@@ -477,6 +788,8 @@ impl fmt::Debug for RealtimeConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("send_timeout", &self.send_timeout)
             .field("auto_connect", &self.auto_connect)
+            .field("disconnect_delay", &self.disconnect_delay)
+            .field("access_token_provider", &self.access_token_provider)
             .finish()
     }
 }
@@ -710,6 +1023,7 @@ mod tests {
                 broadcast: BroadcastConfig {
                     ack: true,
                     self_send: false,
+                    replay: None,
                 },
                 presence: PresenceConfig {
                     key: "user-1".into(),
@@ -812,5 +1126,90 @@ mod tests {
         assert_eq!(decoded.join_ref, None);
         // Missing required fields are a decode error, not a panic.
         assert!(serde_json::from_str::<PhoenixMessage>(r#"{"event":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn postgres_row_filter_operators_negation_quoting_and_combining() {
+        assert_eq!(PostgresRowFilter::eq("id", 42).to_string(), "id=eq.42");
+        assert_eq!(
+            PostgresRowFilter::neq("status", "deleted").to_string(),
+            "status=neq.deleted"
+        );
+        assert_eq!(
+            PostgresRowFilter::eq("id", 5).not().to_string(),
+            "id=not.eq.5"
+        );
+        assert_eq!(
+            PostgresRowFilter::in_("role", ["admin", "mod,ops"]).to_string(),
+            r#"role=in.(admin,"mod,ops")"#
+        );
+        assert_eq!(
+            PostgresRowFilter::eq("note", r#"a,"b"(c)\d"#).to_string(),
+            r#"note=eq."a,\"b\"(c)\\d""#
+        );
+        assert_eq!(
+            PostgresRowFilter::is_distinct("x", "null").to_string(),
+            "x=isdistinct.null"
+        );
+        assert_eq!(
+            PostgresRowFilter::match_regex("name", "^foo").to_string(),
+            "name=match.^foo"
+        );
+        assert_eq!(
+            PostgresRowFilter::imatch_regex("name", "^foo").to_string(),
+            "name=imatch.^foo"
+        );
+
+        let multi = PostgresChangesFilter::new("public", "messages")
+            .with_filter(PostgresRowFilter::eq("room_id", 10))
+            .and_filter(PostgresRowFilter::neq("status", "archived"))
+            .and_filter("user_id=eq.7");
+        assert_eq!(
+            multi.filter.as_deref(),
+            Some("room_id=eq.10,status=neq.archived,user_id=eq.7")
+        );
+
+        let via_iter = PostgresChangesFilter::new("public", "messages").with_filters([
+            PostgresRowFilter::gte("score", 100),
+            PostgresRowFilter::is("deleted_at", "null"),
+        ]);
+        assert_eq!(
+            via_iter.filter.as_deref(),
+            Some("score=gte.100,deleted_at=is.null")
+        );
+    }
+
+    #[test]
+    fn broadcast_replay_config_wire_format() {
+        let payload = JoinPayload {
+            config: JoinConfig {
+                broadcast: BroadcastConfig {
+                    ack: false,
+                    self_send: false,
+                    replay: Some(BroadcastReplayConfig::new(1_700_000_000_000).limit(25)),
+                },
+                presence: PresenceConfig::default(),
+                postgres_changes: vec![],
+                private: true,
+            },
+            access_token: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&payload).unwrap()["config"]["broadcast"],
+            serde_json::json!({
+                "ack": false,
+                "self": false,
+                "replay": {
+                    "since": 1_700_000_000_000u64,
+                    "limit": 25
+                }
+            })
+        );
+
+        let without_limit = BroadcastReplayConfig::new(1_700_000_000_000);
+        assert_eq!(
+            serde_json::to_value(&without_limit).unwrap(),
+            serde_json::json!({ "since": 1_700_000_000_000u64 })
+        );
     }
 }

@@ -161,6 +161,7 @@ impl Machine {
             return;
         }
 
+        self.cancel_deferred_disconnect();
         let id = ChannelId(self.next_channel_id);
         self.next_channel_id += 1;
         let token = join.access_token.clone();
@@ -195,7 +196,7 @@ impl Machine {
             self.send_join(now, id);
         } else {
             if idle {
-                self.start_auto_connect();
+                self.start_auto_connect(now);
             }
             debug!(?id, state = ?self.conn, "Subscribe while connecting; join deferred");
         }
@@ -210,7 +211,6 @@ impl Machine {
     /// subscribe still waiting completes with `ChannelNotFound`, as its
     /// late reply would have made it (`unsubscribe_during_join_does_not_resurrect_channel`).
     pub(super) fn cmd_unsubscribe(&mut self, now: Now, op: OpId, id: ChannelId) {
-        let _ = now;
         let Some(sm) = self.channels.get(&id) else {
             debug!(?id, "Unsubscribe of an unregistered channel; nothing to do");
             self.complete(op, Ok(OpOk::Unit));
@@ -242,6 +242,7 @@ impl Machine {
                 }
             }
         }
+        self.arm_deferred_disconnect_if_idle(now);
         self.complete(op, Ok(OpOk::Unit));
     }
 
@@ -255,6 +256,54 @@ impl Machine {
         if let Some(token) = token {
             self.apply_token(&token);
             self.tokens.synced = Some(token);
+        }
+        self.complete(op, Ok(OpOk::Unit));
+    }
+
+    /// `ApplyProviderToken`: apply a result from the dynamic
+    /// `access_token_provider` callback.
+    ///
+    /// - `Some(jwt)` stores `jwt`, pushes it to joined channels, and records it
+    ///   as synced.
+    /// - `None` clears any stored token; if a token was previously stored and
+    ///   an API key is present, pushes the API key to joined channels and clears
+    ///   stored channel tokens so future joins omit `access_token`. If no token
+    ///   was previously stored, changes nothing and sends nothing.
+    pub(super) fn cmd_apply_provider_token(&mut self, now: Now, op: OpId, token: Option<String>) {
+        let _ = now;
+        match token {
+            Some(jwt) => {
+                self.tokens.set_auth = Some(jwt.clone());
+                self.apply_token(&jwt);
+                self.tokens.synced = Some(jwt);
+            }
+            None => {
+                let had_token = self.tokens.set_auth.take().is_some();
+                if had_token {
+                    self.tokens.synced = None;
+                    let open = self.is_open();
+                    let push_key = (!self.api_key.is_empty()).then(|| self.api_key.clone());
+                    let ids: Vec<ChannelId> = self.channels.keys().copied().collect();
+                    for id in ids {
+                        let sm = self.channels.get_mut(&id).expect("listed");
+                        sm.token = None;
+                        if !open || sm.state != ChannelState::Joined {
+                            continue;
+                        }
+                        let (Some(key), Some(join_ref)) = (&push_key, sm.join_ref_string()) else {
+                            continue;
+                        };
+                        let topic = sm.topic.clone();
+                        let msg = protocol::build_access_token(
+                            &topic,
+                            key,
+                            &join_ref,
+                            &mut self.next_ref,
+                        );
+                        self.send(msg);
+                    }
+                }
+            }
         }
         self.complete(op, Ok(OpOk::Unit));
     }
@@ -360,9 +409,11 @@ impl Machine {
             return;
         };
         let managed_join_token = managed.clone();
-        let token = managed
-            .or_else(|| sm.token.clone())
-            .unwrap_or_else(|| self.api_key.clone());
+        let token = match managed.or_else(|| sm.token.clone()) {
+            Some(tok) => Some(tok),
+            None if self.has_token_provider => None,
+            None => Some(self.api_key.clone()),
+        };
         let payload = JoinPayload {
             config: JoinConfig {
                 broadcast: sm.join.broadcast.clone(),
@@ -370,12 +421,12 @@ impl Machine {
                 postgres_changes: sm.join.postgres_changes.clone(),
                 private: sm.join.private,
             },
-            access_token: Some(token.clone()),
+            access_token: token.clone(),
         };
         let reference = self.next_ref;
         let msg = protocol::build_join(&sm.topic, &payload, &mut self.next_ref);
-        sm.token = Some(token.clone());
-        sm.join_token = Some(token);
+        sm.token = token.clone();
+        sm.join_token = token;
         sm.join_ref = Some(reference);
         sm.join_gen = conn_gen;
         let timeout = sm.timeout;
@@ -405,7 +456,6 @@ impl Machine {
         reference: u64,
         msg: &PhoenixMessage,
     ) {
-        let _ = now;
         let outcome = {
             let Some(sm) = self.channels.get(&id) else {
                 debug!(
@@ -436,7 +486,7 @@ impl Machine {
                         .pg_id_map
                         .clear();
                 }
-                self.fail_join_reply(id, reason, mismatch);
+                self.fail_join_reply(now, id, reason, mismatch);
             }
             Ok(map) => {
                 self.channels.get_mut(&id).expect("registered").pg_id_map =
@@ -478,7 +528,7 @@ impl Machine {
     /// not match, `leave == true`): `Errored`, `ChannelError`; a first
     /// subscribe completes with the error and is unregistered, a rejoin is
     /// not retried (realtime-js `CHANNEL_ERROR`).
-    fn fail_join_reply(&mut self, id: ChannelId, reason: String, leave: bool) {
+    fn fail_join_reply(&mut self, now: Now, id: ChannelId, reason: String, leave: bool) {
         self.set_state(id, ChannelState::Errored);
         if leave {
             let sm = &self.channels[&id];
@@ -496,6 +546,7 @@ impl Machine {
         );
         if self.channels[&id].subscribe_op.is_some() {
             let op = self.unregister(id).subscribe_op.expect("checked");
+            self.arm_deferred_disconnect_if_idle(now);
             self.complete(op, Err(RealtimeError::ServerError(reason)));
         }
     }
@@ -604,7 +655,7 @@ impl Machine {
     /// is closed, unregistered and reported `Closed`, so the topic can be
     /// subscribed again; a first subscribe still waiting completes with
     /// `ChannelNotFound`. A close for an older join is ignored.
-    pub(super) fn on_phx_close(&mut self, msg: &PhoenixMessage) {
+    pub(super) fn on_phx_close(&mut self, now: Now, msg: &PhoenixMessage) {
         let Some(&id) = self.topics.get(&msg.topic) else {
             return;
         };
@@ -621,6 +672,7 @@ impl Machine {
         }
         let subscribe_op = self.unregister(id).subscribe_op;
         self.status(id, SubscriptionStatus::Closed, None);
+        self.arm_deferred_disconnect_if_idle(now);
         if let Some(op) = subscribe_op {
             self.complete(op, Err(RealtimeError::ChannelNotFound(topic)));
         }

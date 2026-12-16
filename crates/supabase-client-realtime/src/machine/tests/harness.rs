@@ -73,6 +73,10 @@ pub(super) struct Harness {
     pub completions: BTreeMap<OpId, Vec<String>>,
     /// The API key, for the token check.
     api_key: String,
+    /// Whether the config has an `access_token_provider` (allows `phx_join`
+    /// to omit `access_token` when no token is stored, and clearing to push
+    /// `api_key`).
+    has_token_provider: bool,
     /// Set by `command` for a `Subscribe`: the topic and the spec's token.
     subscribing: Option<(String, Option<String>)>,
     /// Set by `command` for an `UpdateChannelToken`: the channel and token.
@@ -90,6 +94,7 @@ impl Harness {
             next_op: 1,
             completions: BTreeMap::new(),
             api_key: config.api_key.clone(),
+            has_token_provider: config.access_token_provider.is_some(),
             subscribing: None,
             updating_token: None,
         }
@@ -171,13 +176,17 @@ impl Harness {
         for msg in sent {
             match msg.event.as_str() {
                 "phx_join" => {
-                    let expected = managed_before
+                    let expected = match managed_before
                         .map(str::to_owned)
                         .or_else(|| tokens_before.get(&msg.topic).cloned().flatten())
-                        .unwrap_or_else(|| self.api_key.clone());
+                    {
+                        Some(tok) => Some(tok),
+                        None if self.has_token_provider => None,
+                        None => Some(self.api_key.clone()),
+                    };
                     assert_eq!(
                         msg.payload.get("access_token").and_then(Value::as_str),
-                        Some(expected.as_str()),
+                        expected.as_deref(),
                         "join token on {}: managed {managed_before:?}, channel {:?}",
                         msg.topic,
                         tokens_before.get(&msg.topic)
@@ -194,7 +203,7 @@ impl Harness {
                     );
                     assert_eq!(
                         sm.token.as_deref(),
-                        Some(expected.as_str()),
+                        expected.as_deref(),
                         "the channel stores the token it joined with"
                     );
                 }
@@ -211,8 +220,14 @@ impl Harness {
                         .filter(|(id, _)| *id == sm.id)
                         .map(|(_, token)| token.as_str());
                     let managed_after = self.machine.managed_token();
+                    let provider_cleared_to_key = self.has_token_provider
+                        && managed_after.is_none()
+                        && got == Some(self.api_key.as_str());
                     assert!(
-                        got.is_some() && (got == managed_after || got == from_update),
+                        got.is_some()
+                            && (got == managed_after
+                                || got == from_update
+                                || provider_cleared_to_key),
                         "access_token push on {} carries {got:?}; managed {managed_after:?}, update {from_update:?}",
                         msg.topic
                     );
@@ -221,10 +236,11 @@ impl Harness {
                         sm.join_ref.map(|r| r.to_string()),
                         "access_token push uses the current join_ref"
                     );
+                    let expected_stored = if provider_cleared_to_key { None } else { got };
                     assert_eq!(
                         sm.token.as_deref(),
-                        got,
-                        "the channel stores the pushed token"
+                        expected_stored,
+                        "the channel stores the pushed token (or None when provider cleared it)"
                     );
                 }
                 _ => {}

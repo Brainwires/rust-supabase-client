@@ -166,6 +166,10 @@ pub(crate) struct Driver {
     /// A write failed during the current drain: reported to the machine
     /// once the drain is over.
     lost: Option<LostReason>,
+    /// Whether the socket has been opened at least once (used to trigger a
+    /// non-blocking `access_token_provider` refresh on reconnects without
+    /// duplicating the initial `connect()` refresh).
+    has_connected_once: bool,
 }
 
 impl Driver {
@@ -189,6 +193,7 @@ impl Driver {
             subscribes: HashMap::new(),
             retired: Vec::new(),
             lost: None,
+            has_connected_once: false,
         }
     }
 
@@ -247,7 +252,12 @@ impl Driver {
                         Ok((sink, read)) => {
                             self.sink = Some(sink);
                             self.read = Some(read);
+                            let is_reconnect = self.has_connected_once;
+                            self.has_connected_once = true;
                             self.step(|m| m.handle_connected(now)).await;
+                            if is_reconnect {
+                                self.spawn_provider_refresh();
+                            }
                         }
                         Err(e) => self.step(|m| m.handle_connect_failed(now, e)).await,
                     }
@@ -346,8 +356,11 @@ impl Driver {
     async fn execute(&mut self, output: Output, send_err: &mut Option<RealtimeError>) {
         match output {
             Output::Send(msg) => {
+                let is_heartbeat = msg.event == "heartbeat" && msg.topic == "phoenix";
                 if let Err(err) = self.send(msg).await {
                     send_err.get_or_insert(err);
+                } else if is_heartbeat {
+                    self.spawn_provider_refresh();
                 }
             }
             Output::OpenSocket => self.open_socket(),
@@ -393,6 +406,20 @@ impl Driver {
                 };
                 entry.shared.notify_status(status, error);
             }
+        }
+    }
+
+    /// Spawn a non-blocking refresh of the dynamic `access_token_provider`
+    /// callback (if configured). Latest-call-wins ordering is enforced inside
+    /// `Shared::refresh_access_token_from_provider`.
+    fn spawn_provider_refresh(&self) {
+        if self.config.access_token_provider.is_none() {
+            return;
+        }
+        if let Some(shared) = self.shared.upgrade() {
+            platform::spawn(async move {
+                let _ = shared.refresh_access_token_from_provider().await;
+            });
         }
     }
 

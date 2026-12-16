@@ -383,10 +383,7 @@ impl StorageBucketApi {
                                 total_bytes,
                             });
                         }
-                        Some((
-                            Ok(bytes),
-                            (inner, seen, reported_any, done, on_progress),
-                        ))
+                        Some((Ok(bytes), (inner, seen, reported_any, done, on_progress)))
                     }
                     None => {
                         if !reported_any {
@@ -588,7 +585,9 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/storage/v1/object/b/up.bin"))
             .and(body_bytes(b"abcdef".to_vec()))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"Key": "b/up.bin"})))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"Key": "b/up.bin"})),
+            )
             .expect(1)
             .mount(&server)
             .await;

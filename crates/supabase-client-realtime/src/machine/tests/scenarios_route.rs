@@ -60,6 +60,7 @@ fn ack_spec() -> JoinSpec {
         broadcast: BroadcastConfig {
             ack: true,
             self_send: false,
+            replay: None,
         },
         ..spec()
     }

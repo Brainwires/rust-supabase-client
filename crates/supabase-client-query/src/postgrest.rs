@@ -3097,7 +3097,10 @@ mod encoding_proptests {
             query_pairs(&url),
             vec![
                 ("select".to_string(), "id".to_string()),
-                ("status".to_string(), "not.in.(deleted,archived)".to_string()),
+                (
+                    "status".to_string(),
+                    "not.in.(deleted,archived)".to_string()
+                ),
                 ("code".to_string(), "match.^[A-Z]+$".to_string()),
                 ("email".to_string(), "imatch.@example\\.com$".to_string()),
             ]
@@ -3178,7 +3181,12 @@ mod encoding_proptests {
             "application/json;nulls=stripped"
         );
 
-        let del_single = qb().delete().eq("id", 1).select().maybe_single().strip_nulls();
+        let del_single = qb()
+            .delete()
+            .eq("id", 1)
+            .select()
+            .maybe_single()
+            .strip_nulls();
         let (_, headers) =
             build_postgrest_delete("http://localhost", &del_single.parts, &del_single.params)
                 .unwrap();

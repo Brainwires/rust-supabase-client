@@ -61,7 +61,8 @@ pub use channel::{ChannelBuilder, RealtimeChannel};
 pub use client::RealtimeClient;
 pub use error::RealtimeError;
 pub use types::{
-    ChannelState, ColumnInfo, PostgresChangePayload, PostgresChangesEvent, PostgresChangesFilter,
+    BroadcastPersist, BroadcastReplayConfig, BroadcastSendOptions, ChannelState, ColumnInfo,
+    PostgresChangePayload, PostgresChangesEvent, PostgresChangesFilter, PostgresRowFilter,
     PresenceMeta, PresenceState, RealtimeConfig, ReconnectConfig, SubscriptionStatus,
 };
 
@@ -96,9 +97,14 @@ impl SupabaseClientRealtimeExt for SupabaseClient {
         if let Some(t) = self.timeout() {
             config = config.with_send_timeout(t);
         }
-        Ok(RealtimeClient::with_config(config)?
-            .with_http_client(self.http().clone())
-            .with_session_token(self.access_token_handle()))
+        if let Some(provider) = self.access_token_provider() {
+            config = config.with_access_token_provider(provider.clone());
+            Ok(RealtimeClient::with_config(config)?.with_http_client(self.http().clone()))
+        } else {
+            Ok(RealtimeClient::with_config(config)?
+                .with_http_client(self.http().clone())
+                .with_session_token(self.access_token_handle()))
+        }
     }
 }
 

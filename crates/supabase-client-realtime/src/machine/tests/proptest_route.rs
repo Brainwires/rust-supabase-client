@@ -100,6 +100,7 @@ fn join_spec(ack: bool) -> JoinSpec {
         broadcast: BroadcastConfig {
             ack,
             self_send: false,
+            replay: None,
         },
         postgres_changes: vec![
             PostgresChangesFilter::new("public", "a").event(PostgresChangesEvent::Insert),

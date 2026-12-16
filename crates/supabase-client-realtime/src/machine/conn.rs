@@ -7,6 +7,8 @@
 //! side of each event (rejoin on connect, close on disconnect, error on
 //! give-up, token sync on heartbeat) lives in `channel.rs`.
 
+use std::time::Duration;
+
 use tracing::{debug, info, trace, warn};
 
 use super::{
@@ -14,6 +16,13 @@ use super::{
 };
 use crate::error::RealtimeError;
 use crate::protocol;
+
+/// Deadline for a foreground liveness probe heartbeat reply (spec: 5 s).
+const FOREGROUND_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Minimum cooldown between reconnect attempts when woken by a network-path
+/// signal (spec: 2 s).
+const NETWORK_WAKE_COOLDOWN: Duration = Duration::from_secs(2);
 
 /// Why the open socket went away, as reported by the driver (or, for
 /// `HeartbeatTimeout`, decided by the machine).
@@ -69,10 +78,13 @@ pub(crate) enum ConnectKind {
 /// Heartbeat bookkeeping of an Open connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Heartbeat {
-    /// The armed heartbeat deadline.
-    pub(crate) timer: TimerId,
+    /// The armed regular heartbeat deadline (`None` only while paused during a
+    /// foreground liveness probe for an already-unacked heartbeat).
+    pub(crate) timer: Option<TimerId>,
     /// Ref of the last heartbeat the server has not acknowledged yet.
     pub(crate) unacked: Option<u64>,
+    /// The armed 5 s foreground liveness probe deadline, if a probe is active.
+    pub(crate) probe_timer: Option<TimerId>,
 }
 
 /// Connection state.
@@ -117,7 +129,7 @@ impl Machine {
     /// (`channel_lifecycle_and_double_connect`): the client already is, or
     /// keeps trying to be, connected.
     pub(super) fn cmd_connect(&mut self, now: Now, op: OpId) {
-        let _ = now;
+        self.cancel_deferred_disconnect();
         match &mut self.conn {
             ConnState::Disconnected | ConnState::GaveUp => {
                 debug!("Connecting");
@@ -127,6 +139,7 @@ impl Machine {
                         waiters: Vec::new(),
                     },
                 };
+                self.last_attempt_started = Some(now);
                 self.emit(Output::OpenSocket);
             }
             ConnState::Connecting {
@@ -150,6 +163,7 @@ impl Machine {
     pub(super) fn cmd_disconnect(&mut self, now: Now, op: OpId) {
         let _ = now;
         debug!(state = ?self.conn, "Disconnecting");
+        self.cancel_deferred_disconnect();
         match std::mem::replace(&mut self.conn, ConnState::Disconnected) {
             ConnState::Disconnected | ConnState::GaveUp => {}
             ConnState::Connecting { kind } => {
@@ -173,7 +187,12 @@ impl Machine {
                 }
             }
             ConnState::Open { heartbeat } => {
-                self.timers.cancel(heartbeat.timer);
+                if let Some(t) = heartbeat.timer {
+                    self.timers.cancel(t);
+                }
+                if let Some(p) = heartbeat.probe_timer {
+                    self.timers.cancel(p);
+                }
                 self.emit(Output::Snapshot(SnapshotDelta::Connected(false)));
                 self.emit(Output::CloseSocket);
             }
@@ -193,7 +212,7 @@ impl Machine {
 
     /// Start an initial connect on behalf of a `Subscribe` (`auto_connect`),
     /// as `Connect` would from Disconnected or GaveUp, without a caller op.
-    pub(super) fn start_auto_connect(&mut self) {
+    pub(super) fn start_auto_connect(&mut self, now: Now) {
         debug_assert!(matches!(
             self.conn,
             ConnState::Disconnected | ConnState::GaveUp
@@ -204,6 +223,7 @@ impl Machine {
                 waiters: Vec::new(),
             },
         };
+        self.last_attempt_started = Some(now);
         self.emit(Output::OpenSocket);
     }
 
@@ -224,8 +244,9 @@ impl Machine {
                     &mut self.conn,
                     ConnState::Open {
                         heartbeat: Heartbeat {
-                            timer,
+                            timer: Some(timer),
                             unacked: None,
+                            probe_timer: None,
                         },
                     },
                 ) else {
@@ -355,7 +376,7 @@ impl Machine {
         let ConnState::Open { heartbeat } = &mut self.conn else {
             return;
         };
-        if heartbeat.timer != id {
+        if heartbeat.timer != Some(id) {
             return;
         }
         if heartbeat.unacked.is_some() {
@@ -366,17 +387,19 @@ impl Machine {
         let reference = self.next_ref;
         let msg = protocol::build_heartbeat(&mut self.next_ref);
         heartbeat.unacked = Some(reference);
-        heartbeat.timer = self
-            .timers
-            .arm(deadline(now, self.heartbeat_interval), TimerKind::Heartbeat);
+        heartbeat.timer = Some(
+            self.timers
+                .arm(deadline(now, self.heartbeat_interval), TimerKind::Heartbeat),
+        );
         trace!(reference, "Heartbeat sent");
         self.send(msg);
         self.sync_managed_token();
     }
 
     /// A `phx_reply` on the `phoenix` topic: acknowledges the outstanding
-    /// heartbeat when the ref matches exactly.
-    pub(super) fn on_heartbeat_reply(&mut self, msg: &PhoenixMessage) {
+    /// heartbeat when the ref matches exactly. Also ends an active foreground
+    /// liveness probe and restarts a paused heartbeat schedule from `now`.
+    pub(super) fn on_heartbeat_reply(&mut self, now: Now, msg: &PhoenixMessage) {
         let ConnState::Open { heartbeat } = &mut self.conn else {
             return;
         };
@@ -384,9 +407,216 @@ impl Machine {
             Some(reference) if msg.msg_ref.as_deref() == Some(reference.to_string().as_str()) => {
                 trace!(reference, "Heartbeat acknowledged");
                 heartbeat.unacked = None;
+                if let Some(probe) = heartbeat.probe_timer.take() {
+                    self.timers.cancel(probe);
+                }
+                if heartbeat.timer.is_none() {
+                    heartbeat.timer = Some(
+                        self.timers
+                            .arm(deadline(now, self.heartbeat_interval), TimerKind::Heartbeat),
+                    );
+                }
             }
             _ => debug!(msg_ref = ?msg.msg_ref, "Reply on `phoenix` for no outstanding heartbeat"),
         }
+    }
+
+    // ── Foreground liveness probe, network wake, deferred disconnect ──────
+
+    /// App returned to foreground (or machine woke from sleep): while Open,
+    /// immediately verify socket liveness within 5 s.
+    ///
+    /// - If no heartbeat is in flight, send one immediately, restart the
+    ///   regular heartbeat interval from `now`, and arm the 5 s probe deadline.
+    /// - If a heartbeat is already unacked, send no second heartbeat, pause
+    ///   the regular heartbeat timer so an overdue tick cannot fail the socket
+    ///   before the probe deadline, and arm the 5 s probe deadline (if not
+    ///   already probing).
+    /// - In any non-Open state, this is a no-op.
+    pub(super) fn cmd_foreground_signal(&mut self, now: Now, op: OpId) {
+        if let ConnState::Open { heartbeat } = &mut self.conn {
+            if heartbeat.unacked.is_none() {
+                if let Some(old) = heartbeat.timer.take() {
+                    self.timers.cancel(old);
+                }
+                if let Some(old_probe) = heartbeat.probe_timer.take() {
+                    self.timers.cancel(old_probe);
+                }
+                let reference = self.next_ref;
+                let msg = protocol::build_heartbeat(&mut self.next_ref);
+                heartbeat.unacked = Some(reference);
+                heartbeat.timer = Some(
+                    self.timers
+                        .arm(deadline(now, self.heartbeat_interval), TimerKind::Heartbeat),
+                );
+                heartbeat.probe_timer = Some(self.timers.arm(
+                    deadline(now, FOREGROUND_PROBE_TIMEOUT),
+                    TimerKind::LivenessProbe,
+                ));
+                debug!(reference, "Foreground liveness probe: heartbeat sent");
+                self.send(msg);
+                self.sync_managed_token();
+            } else {
+                if let Some(old) = heartbeat.timer.take() {
+                    self.timers.cancel(old);
+                }
+                if heartbeat.probe_timer.is_none() {
+                    heartbeat.probe_timer = Some(self.timers.arm(
+                        deadline(now, FOREGROUND_PROBE_TIMEOUT),
+                        TimerKind::LivenessProbe,
+                    ));
+                    debug!("Foreground liveness probe: waiting on in-flight heartbeat");
+                }
+            }
+        }
+        self.complete(op, Ok(OpOk::Unit));
+    }
+
+    /// The 5 s foreground liveness probe deadline fired: if the heartbeat is
+    /// still unacknowledged, close the zombie socket and reconnect immediately
+    /// without backoff.
+    pub(super) fn on_liveness_probe_deadline(&mut self, now: Now, id: TimerId) {
+        let should_reconnect = match &mut self.conn {
+            ConnState::Open { heartbeat } if heartbeat.probe_timer == Some(id) => {
+                heartbeat.probe_timer = None;
+                if heartbeat.unacked.is_some() {
+                    true
+                } else {
+                    if heartbeat.timer.is_none() {
+                        heartbeat.timer = Some(
+                            self.timers
+                                .arm(deadline(now, self.heartbeat_interval), TimerKind::Heartbeat),
+                        );
+                    }
+                    false
+                }
+            }
+            _ => false,
+        };
+        if !should_reconnect {
+            return;
+        }
+        let ConnState::Open { heartbeat } =
+            std::mem::replace(&mut self.conn, ConnState::Disconnected)
+        else {
+            return;
+        };
+        warn!("Foreground liveness probe timed out; closing socket and reconnecting immediately");
+        if let Some(t) = heartbeat.timer {
+            self.timers.cancel(t);
+        }
+        self.cancel_deferred_disconnect();
+        self.emit(Output::Snapshot(SnapshotDelta::Connected(false)));
+        self.emit(Output::CloseSocket);
+        self.fail_pending();
+        self.cancel_rejoin_timers_on_loss();
+        if self.reconnect.max_attempts == Some(0) {
+            self.give_up(0);
+        } else {
+            self.conn = ConnState::Connecting {
+                kind: ConnectKind::Reconnect { attempt: 0 },
+            };
+            self.last_attempt_started = Some(now);
+            self.emit(Output::OpenSocket);
+        }
+    }
+
+    /// Network path became usable again: while waiting in `Backoff`, cut the
+    /// wait short subject to the 2 s flapping cooldown from the start of the
+    /// last attempt (never lengthening an existing shorter wait). Ignored in
+    /// every other connection state.
+    pub(super) fn cmd_network_path_wake(&mut self, now: Now, op: OpId) {
+        if let ConnState::Backoff {
+            attempt,
+            until,
+            timer,
+        } = self.conn
+        {
+            let earliest = self
+                .last_attempt_started
+                .map_or(now, |t| deadline(t, NETWORK_WAKE_COOLDOWN));
+            if now >= earliest {
+                self.timers.cancel(timer);
+                info!(
+                    attempt = attempt + 1,
+                    "Network path wake: retrying reconnect immediately"
+                );
+                self.conn = ConnState::Connecting {
+                    kind: ConnectKind::Reconnect { attempt },
+                };
+                self.last_attempt_started = Some(now);
+                self.emit(Output::OpenSocket);
+            } else if earliest < until {
+                self.timers.cancel(timer);
+                let new_timer = self.timers.arm(earliest, TimerKind::Backoff);
+                debug!(
+                    attempt = attempt + 1,
+                    delay_ms = earliest.saturating_sub(now).as_millis(),
+                    "Network path wake: shortened reconnect backoff to cooldown"
+                );
+                self.conn = ConnState::Backoff {
+                    attempt,
+                    until: earliest,
+                    timer: new_timer,
+                };
+            }
+        }
+        self.complete(op, Ok(OpOk::Unit));
+    }
+
+    /// Cancel an armed deferred-disconnect timer, if any.
+    pub(super) fn cancel_deferred_disconnect(&mut self) {
+        if let Some(id) = self.deferred_disconnect_timer.take() {
+            self.timers.cancel(id);
+        }
+    }
+
+    /// When `disconnect_delay` is configured and the connection is Open with
+    /// zero registered channels, arm the deferred-disconnect timer.
+    pub(super) fn arm_deferred_disconnect_if_idle(&mut self, now: Now) {
+        if !self.is_open() || !self.channels.is_empty() {
+            return;
+        }
+        let Some(delay) = self.disconnect_delay else {
+            return;
+        };
+        self.cancel_deferred_disconnect();
+        let id = self
+            .timers
+            .arm(deadline(now, delay), TimerKind::DeferredDisconnect);
+        self.deferred_disconnect_timer = Some(id);
+        debug!(
+            delay_ms = delay.as_millis(),
+            "Last channel removed; scheduling deferred socket disconnect"
+        );
+    }
+
+    /// The deferred-disconnect timer fired: if still Open with zero channels,
+    /// close the socket cleanly without scheduling a reconnect.
+    pub(super) fn on_deferred_disconnect_deadline(&mut self, _now: Now, id: TimerId) {
+        if self.deferred_disconnect_timer != Some(id) {
+            return;
+        }
+        self.deferred_disconnect_timer = None;
+        if !self.is_open() || !self.channels.is_empty() {
+            return;
+        }
+        let ConnState::Open { heartbeat } =
+            std::mem::replace(&mut self.conn, ConnState::Disconnected)
+        else {
+            return;
+        };
+        debug!("Deferred disconnect elapsed with no channels; closing socket");
+        if let Some(t) = heartbeat.timer {
+            self.timers.cancel(t);
+        }
+        if let Some(p) = heartbeat.probe_timer {
+            self.timers.cancel(p);
+        }
+        self.emit(Output::Snapshot(SnapshotDelta::Connected(false)));
+        self.emit(Output::CloseSocket);
+        self.fail_pending();
+        self.timers.clear();
     }
 
     // ── Loss and backoff ──────────────────────────────────────────────────
@@ -401,7 +631,13 @@ impl Machine {
             return;
         };
         warn!(?reason, "Connection lost; reconnecting");
-        self.timers.cancel(heartbeat.timer);
+        if let Some(t) = heartbeat.timer {
+            self.timers.cancel(t);
+        }
+        if let Some(p) = heartbeat.probe_timer {
+            self.timers.cancel(p);
+        }
+        self.cancel_deferred_disconnect();
         self.emit(Output::Snapshot(SnapshotDelta::Connected(false)));
         self.emit(Output::CloseSocket);
         self.fail_pending();
@@ -439,7 +675,6 @@ impl Machine {
 
     /// The backoff deadline fired: open the socket for the attempt.
     pub(super) fn on_backoff_deadline(&mut self, now: Now, id: TimerId) {
-        let _ = now;
         let ConnState::Backoff { attempt, timer, .. } = self.conn else {
             return;
         };
@@ -450,6 +685,7 @@ impl Machine {
         self.conn = ConnState::Connecting {
             kind: ConnectKind::Reconnect { attempt },
         };
+        self.last_attempt_started = Some(now);
         self.emit(Output::OpenSocket);
     }
 

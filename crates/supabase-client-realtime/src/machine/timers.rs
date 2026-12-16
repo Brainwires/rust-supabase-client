@@ -21,8 +21,15 @@ pub(crate) struct TimerId(u64);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TimerKind {
     /// Send the next heartbeat (or declare the connection dead if the last
-    /// one was not acknowledged). Exactly one exists while Open.
+    /// one was not acknowledged). At most one exists while Open.
     Heartbeat,
+    /// Foreground liveness probe deadline (5 s): if the outstanding heartbeat
+    /// is still unacknowledged when this fires, close the socket and reconnect
+    /// immediately without backoff.
+    LivenessProbe,
+    /// Deferred socket disconnect deadline: when the last channel was removed
+    /// and `disconnect_delay` is configured, close the socket if still idle.
+    DeferredDisconnect,
     /// Reconnect backoff elapsed: open the socket again. Exactly one exists
     /// while in Backoff.
     Backoff,

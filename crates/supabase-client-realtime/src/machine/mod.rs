@@ -193,6 +193,13 @@ pub(crate) enum Command {
         /// New token; `None` clears the `set_auth` override.
         token: Option<String>,
     },
+    /// Apply a token resolved by the dynamic `access_token_provider` callback.
+    ApplyProviderToken {
+        /// Pending result.
+        op: OpId,
+        /// Resolved token, or `None` when no user is signed in.
+        token: Option<String>,
+    },
     /// Set one channel's explicit access token.
     UpdateChannelToken {
         /// Pending result.
@@ -201,6 +208,18 @@ pub(crate) enum Command {
         channel: ChannelId,
         /// New token.
         token: String,
+    },
+    /// App moved to foreground / machine woke from sleep: probe liveness
+    /// immediately while Open.
+    ForegroundSignal {
+        /// Pending result.
+        op: OpId,
+    },
+    /// Network path became usable: shorten reconnect backoff subject to the
+    /// 2 s flapping cooldown.
+    NetworkPathWake {
+        /// Pending result.
+        op: OpId,
     },
 }
 
@@ -216,7 +235,10 @@ impl Command {
             | Command::Track { op, .. }
             | Command::Untrack { op, .. }
             | Command::SetAuth { op, .. }
-            | Command::UpdateChannelToken { op, .. } => *op,
+            | Command::ApplyProviderToken { op, .. }
+            | Command::UpdateChannelToken { op, .. }
+            | Command::ForegroundSignal { op }
+            | Command::NetworkPathWake { op } => *op,
         }
     }
 }
@@ -423,8 +445,19 @@ pub(crate) struct Machine {
     /// `RealtimeConfig::auto_connect`: a `Subscribe` while Disconnected or
     /// GaveUp starts the connection itself instead of failing.
     auto_connect: bool,
+    /// `RealtimeConfig::disconnect_delay`: delay before closing an idle Open
+    /// socket once the last channel is removed.
+    disconnect_delay: Option<Duration>,
+    /// Whether `RealtimeConfig::access_token_provider` is configured (when
+    /// true and no token is stored, `phx_join` omits `access_token`).
+    has_token_provider: bool,
     /// Connection state.
     conn: ConnState,
+    /// Armed deferred-disconnect deadline (only while Open with zero channels).
+    deferred_disconnect_timer: Option<TimerId>,
+    /// Monotonic timestamp when the most recent socket open attempt started
+    /// (used for the 2 s network-path wake flapping cooldown).
+    last_attempt_started: Option<Now>,
     /// Number of connections established so far (replaces `conn_gen`):
     /// a channel whose last join belongs to an older connection is
     /// rejoined on `connected`.
@@ -465,7 +498,11 @@ impl Machine {
             reconnect: config.reconnect.clone(),
             api_key: config.api_key.clone(),
             auto_connect: config.auto_connect,
+            disconnect_delay: config.disconnect_delay,
+            has_token_provider: config.access_token_provider.is_some(),
             conn: ConnState::Disconnected,
+            deferred_disconnect_timer: None,
+            last_attempt_started: None,
             conn_gen: 0,
             next_ref: 1,
             pending: BTreeMap::new(),
@@ -496,9 +533,14 @@ impl Machine {
             } => self.cmd_subscribe(now, op, topic, join, bindings, timeout),
             Command::Unsubscribe { op, channel } => self.cmd_unsubscribe(now, op, channel),
             Command::SetAuth { op, token } => self.cmd_set_auth(now, op, token),
+            Command::ApplyProviderToken { op, token } => {
+                self.cmd_apply_provider_token(now, op, token)
+            }
             Command::UpdateChannelToken { op, channel, token } => {
                 self.cmd_update_channel_token(now, op, channel, token)
             }
+            Command::ForegroundSignal { op } => self.cmd_foreground_signal(now, op),
+            Command::NetworkPathWake { op } => self.cmd_network_path_wake(now, op),
             Command::Track {
                 op,
                 channel,
@@ -541,7 +583,7 @@ impl Machine {
         trace!(topic = %msg.topic, event = %msg.event, "Frame");
         match msg.event.as_str() {
             "phx_reply" => self.on_reply(now, msg),
-            "phx_close" => self.on_phx_close(&msg),
+            "phx_close" => self.on_phx_close(now, &msg),
             "phx_error" => self.on_phx_error(now, &msg),
             "postgres_changes" => self.on_postgres_changes(&msg),
             "broadcast" => self.on_broadcast(&msg),
@@ -560,6 +602,8 @@ impl Machine {
         for (id, kind) in self.timers.take_due(now) {
             match kind {
                 TimerKind::Heartbeat => self.on_heartbeat_deadline(now, id),
+                TimerKind::LivenessProbe => self.on_liveness_probe_deadline(now, id),
+                TimerKind::DeferredDisconnect => self.on_deferred_disconnect_deadline(now, id),
                 TimerKind::Backoff => self.on_backoff_deadline(now, id),
                 TimerKind::JoinTimeout { channel, reference } => {
                     self.on_join_timeout(now, id, channel, reference)
@@ -698,7 +742,7 @@ impl Machine {
     /// everything else through the pending table.
     fn on_reply(&mut self, now: Now, msg: PhoenixMessage) {
         if msg.topic == "phoenix" {
-            self.on_heartbeat_reply(&msg);
+            self.on_heartbeat_reply(now, &msg);
             return;
         }
         let Some(reference) = msg.msg_ref.as_deref().and_then(parse_ref) else {
@@ -760,16 +804,43 @@ impl Machine {
 
         // 6: deadlines only for live things.
         let mut heartbeats = 0usize;
+        let mut probes = 0usize;
+        let mut deferred_disconnects = 0usize;
         let mut backoffs = 0usize;
         for (id, at, kind) in self.timers.iter() {
             match kind {
                 TimerKind::Heartbeat => {
                     heartbeats += 1;
                     match &self.conn {
-                        ConnState::Open { heartbeat } if heartbeat.timer == id => {}
+                        ConnState::Open { heartbeat } if heartbeat.timer == Some(id) => {}
                         other => {
                             return Err(format!("heartbeat timer {id:?} while {other:?}"));
                         }
+                    }
+                }
+                TimerKind::LivenessProbe => {
+                    probes += 1;
+                    match &self.conn {
+                        ConnState::Open { heartbeat }
+                            if heartbeat.probe_timer == Some(id) && heartbeat.unacked.is_some() => {
+                        }
+                        other => {
+                            return Err(format!("liveness probe timer {id:?} while {other:?}"));
+                        }
+                    }
+                }
+                TimerKind::DeferredDisconnect => {
+                    deferred_disconnects += 1;
+                    if !self.is_open()
+                        || !self.channels.is_empty()
+                        || self.deferred_disconnect_timer != Some(id)
+                    {
+                        return Err(format!(
+                            "deferred disconnect timer {id:?} while {:?} with {} channels (field {:?})",
+                            self.conn,
+                            self.channels.len(),
+                            self.deferred_disconnect_timer
+                        ));
                     }
                 }
                 TimerKind::Backoff => {
@@ -823,19 +894,60 @@ impl Machine {
                 }
             }
         }
-        if heartbeats != usize::from(self.is_open()) {
-            return Err(format!(
-                "{heartbeats} heartbeat timers while {:?}",
-                self.conn
-            ));
+        if !self.is_open() {
+            if heartbeats != 0 || probes != 0 || deferred_disconnects != 0 {
+                return Err(format!(
+                    "open-only timers (hb={heartbeats}, probe={probes}, deferred={deferred_disconnects}) while {:?}",
+                    self.conn
+                ));
+            }
+            if self.deferred_disconnect_timer.is_some() {
+                return Err(format!(
+                    "deferred_disconnect_timer armed while {:?}",
+                    self.conn
+                ));
+            }
         }
         let in_backoff = matches!(self.conn, ConnState::Backoff { .. });
         if backoffs != usize::from(in_backoff) {
             return Err(format!("{backoffs} backoff timers while {:?}", self.conn));
         }
         if let ConnState::Open { heartbeat } = &self.conn {
-            if self.timers.kind_of(heartbeat.timer) != Some(&TimerKind::Heartbeat) {
-                return Err("open without an armed heartbeat timer".to_string());
+            if heartbeat.timer.is_none() && heartbeat.probe_timer.is_none() {
+                return Err("open with neither heartbeat nor probe timer armed".to_string());
+            }
+            if let Some(t) = heartbeat.timer {
+                if self.timers.kind_of(t) != Some(&TimerKind::Heartbeat) {
+                    return Err("open heartbeat.timer not armed as Heartbeat".to_string());
+                }
+            }
+            if let Some(p) = heartbeat.probe_timer {
+                if self.timers.kind_of(p) != Some(&TimerKind::LivenessProbe) {
+                    return Err("open heartbeat.probe_timer not armed as LivenessProbe".to_string());
+                }
+                if heartbeat.unacked.is_none() {
+                    return Err("liveness probe active without unacked heartbeat".to_string());
+                }
+            }
+            if heartbeats != usize::from(heartbeat.timer.is_some()) {
+                return Err(format!(
+                    "{heartbeats} heartbeat timers, expected {}",
+                    usize::from(heartbeat.timer.is_some())
+                ));
+            }
+            if probes != usize::from(heartbeat.probe_timer.is_some()) {
+                return Err(format!(
+                    "{probes} probe timers, expected {}",
+                    usize::from(heartbeat.probe_timer.is_some())
+                ));
+            }
+        }
+        if let Some(d) = self.deferred_disconnect_timer {
+            if !self.is_open()
+                || !self.channels.is_empty()
+                || self.timers.kind_of(d) != Some(&TimerKind::DeferredDisconnect)
+            {
+                return Err("deferred_disconnect_timer out of sync with timers".to_string());
             }
         }
         for (reference, entry) in &self.pending {

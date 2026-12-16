@@ -715,7 +715,10 @@ impl AuthClient {
     /// `get_session()` can retry.
     pub async fn initialize(&self) -> Result<Option<Session>, AuthError> {
         #[cfg(target_arch = "wasm32")]
-        if !matches!(self.inner.detect_session_in_url, DetectSessionInUrl::Disabled) {
+        if !matches!(
+            self.inner.detect_session_in_url,
+            DetectSessionInUrl::Disabled
+        ) {
             if let Some(href) = browser_location_href() {
                 match self.handle_redirect_url(&href).await? {
                     RedirectUrlOutcome::Session(session) => {
@@ -8241,7 +8244,10 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/auth/v1/user"))
-            .and(wiremock::matchers::header("authorization", "Bearer imp-jwt"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer imp-jwt",
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "id": "u-2",
                 "email": "bob@example.com"

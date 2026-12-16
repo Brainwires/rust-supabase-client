@@ -5,13 +5,13 @@ use serde_json::{json, Value};
 use supabase_client_core::platform::{self, SpawnHandle};
 use supabase_client_core::AccessToken;
 use tokio::sync::{mpsc, oneshot};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::channel::{ChannelBuilder, ChannelShared, RealtimeChannel};
 use crate::driver::{Done, Driver, Request, SubscribeExtras};
 use crate::error::RealtimeError;
 use crate::machine::{ChannelId, Command, OpId};
-use crate::types::{BroadcastConfig, RealtimeConfig};
+use crate::types::{BroadcastConfig, BroadcastPersist, BroadcastSendOptions, RealtimeConfig};
 
 // ── ClientSender ──────────────────────────────────────────────────────────────
 
@@ -67,6 +67,9 @@ pub(crate) struct Shared {
     /// Client for the HTTP broadcast fallback: the `SupabaseClient`'s
     /// transport when created through it, else built on first use.
     http: OnceLock<supabase_client_core::HttpClient>,
+    /// Monotonic generation counter for latest-call-wins ordering of
+    /// overlapping `access_token_provider` invocations.
+    provider_gen: AtomicU64,
 }
 
 impl Shared {
@@ -83,7 +86,19 @@ impl Shared {
             access_token: RwLock::new(None),
             session_token: RwLock::new(None),
             http: OnceLock::new(),
+            provider_gen: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn is_driver_started(&self) -> bool {
+        self.cmd_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+    }
+
+    pub(crate) fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::SeqCst)
     }
 
     /// A fresh operation id.
@@ -166,40 +181,148 @@ impl Shared {
         Ok(self.http.get_or_init(|| client).clone())
     }
 
+    /// Invoke the configured `access_token_provider` (if any), bounded by
+    /// `config.send_timeout`, applying latest-call-wins ordering.
+    ///
+    /// - `Ok(Some(jwt))` stores `jwt` and (when `notify_driver` is true) pushes
+    ///   it to joined channels.
+    /// - `Ok(None)` clears the stored token and (when `notify_driver` is true
+    ///   and a token was previously stored) pushes the API key to joined
+    ///   channels.
+    /// - Errors and timeouts leave the stored token unchanged.
+    pub(crate) async fn refresh_access_token_from_provider(self: &Arc<Self>) {
+        self.refresh_access_token_inner(true).await;
+    }
+
+    async fn refresh_access_token_inner(self: &Arc<Self>, notify_driver: bool) {
+        let Some(provider) = self.config.access_token_provider.clone() else {
+            return;
+        };
+        let generation = self.provider_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let timeout_dur = self.config.send_timeout;
+        let outcome = platform::timeout(timeout_dur, provider.get_token()).await;
+        if self.provider_gen.load(Ordering::SeqCst) != generation {
+            debug!(
+                generation,
+                "Discarding stale access_token_provider result (newer call started)"
+            );
+            return;
+        }
+        match outcome {
+            Ok(Ok(token)) => {
+                *self.access_token.write().unwrap_or_else(|e| e.into_inner()) = token.clone();
+                if notify_driver {
+                    let op = self.next_op();
+                    let _ = self
+                        .request(Command::ApplyProviderToken { op, token }, None)
+                        .await;
+                }
+            }
+            Ok(Err(err)) => {
+                warn!(
+                    error = %err,
+                    "Realtime access_token_provider returned error; keeping stored token"
+                );
+            }
+            Err(_) => {
+                warn!(
+                    timeout_ms = timeout_dur.as_millis(),
+                    "Realtime access_token_provider timed out; keeping stored token"
+                );
+            }
+        }
+    }
+
     /// Broadcast through the REST endpoint (`POST /realtime/v1/api/broadcast`):
     /// the fallback for a channel that is not joined (realtime-js does the
     /// same), [`RealtimeChannel::http_send`] and [`RealtimeClient::broadcast`].
     /// Bounded by `config.send_timeout`, like a WebSocket write.
     pub(crate) async fn send_broadcast_http(
-        &self,
+        self: &Arc<Self>,
         sub_topic: &str,
         event: &str,
         payload: Value,
         is_private: bool,
     ) -> Result<(), RealtimeError> {
-        let timeout_dur = self.config.send_timeout;
-        let url = build_broadcast_http_url(&self.config.url)?;
-        let api_key = self.config.api_key.clone();
-        let token = self
-            .current_access_token()
-            .unwrap_or_else(|| api_key.clone());
-        let body = json!({
-            "messages": [{
-                "topic": sub_topic,
-                "event": event,
-                "payload": payload,
-                "private": is_private,
-            }]
-        });
-        let request = self
-            .http_client()?
-            .post(url)
-            .header("apikey", api_key)
-            .header("Authorization", format!("Bearer {token}"))
-            .json(&body)
-            .send();
+        self.send_broadcast_http_with_options(
+            sub_topic,
+            event,
+            payload,
+            is_private,
+            BroadcastSendOptions::default(),
+        )
+        .await
+    }
 
-        debug!(topic = sub_topic, event, "Sending broadcast over HTTP");
+    /// Broadcast over HTTP with optional per-message persistence.
+    pub(crate) async fn send_broadcast_http_with_options(
+        self: &Arc<Self>,
+        sub_topic: &str,
+        event: &str,
+        payload: Value,
+        is_private: bool,
+        options: BroadcastSendOptions,
+    ) -> Result<(), RealtimeError> {
+        if options.persist.is_some() && !is_private {
+            return Err(RealtimeError::InvalidConfig(
+                "broadcast persist can only be used on private channels".to_string(),
+            ));
+        }
+
+        if self.config.access_token_provider.is_some() {
+            self.refresh_access_token_inner(self.is_driver_started())
+                .await;
+        }
+
+        let timeout_dur = self.config.send_timeout;
+        let api_key = self.config.api_key.clone();
+        let bearer_token = if self.config.access_token_provider.is_some() {
+            // Per access_token_callback.md: when no token is stored, REST
+            // broadcasts carry only `apikey` and no `Authorization` header.
+            self.current_access_token()
+        } else {
+            Some(
+                self.current_access_token()
+                    .unwrap_or_else(|| api_key.clone()),
+            )
+        };
+
+        let (url, body) = match options.persist {
+            Some(persist) => {
+                let url = build_persisted_broadcast_http_url(
+                    &self.config.url,
+                    sub_topic,
+                    event,
+                    persist,
+                )?;
+                (url, payload)
+            }
+            None => {
+                let url = build_broadcast_http_url(&self.config.url)?;
+                let body = json!({
+                    "messages": [{
+                        "topic": sub_topic,
+                        "event": event,
+                        "payload": payload,
+                        "private": is_private,
+                    }]
+                });
+                (url, body)
+            }
+        };
+
+        let mut req = self.http_client()?.post(url).header("apikey", api_key);
+        if let Some(token) = bearer_token {
+            req = req.header("Authorization", format!("Bearer {token}"));
+        }
+        let request = req.json(&body).send();
+
+        debug!(
+            topic = sub_topic,
+            event,
+            persist = ?options.persist,
+            "Sending broadcast over HTTP"
+        );
         let response = platform::timeout(timeout_dur, request)
             .await
             .map_err(|_| RealtimeError::SendTimeout(timeout_dur))??;
@@ -207,6 +330,14 @@ impl Shared {
         if status.is_success() {
             Ok(())
         } else {
+            let text = response.text().await.unwrap_or_default();
+            if let Ok(json_body) = serde_json::from_str::<Value>(&text) {
+                if let Some(msg) = json_body.get("message").and_then(|v| v.as_str()) {
+                    if !msg.is_empty() {
+                        return Err(RealtimeError::ServerError(msg.to_string()));
+                    }
+                }
+            }
             Err(RealtimeError::ServerError(format!(
                 "broadcast rejected with HTTP {status}"
             )))
@@ -307,6 +438,7 @@ impl RealtimeClient {
     /// while the client is reconnecting on its own (between attempts or
     /// during one), is a no-op that returns `Ok(())` at once.
     pub async fn connect(&self) -> Result<(), RealtimeError> {
+        self.inner.refresh_access_token_from_provider().await;
         let op = self.inner.next_op();
         self.inner
             .request(Command::Connect { op }, None)
@@ -336,10 +468,15 @@ impl RealtimeClient {
     /// followed session slot, otherwise the API key.
     pub fn channel(&self, name: &str) -> ChannelBuilder {
         let topic = format!("realtime:{}", name);
-        let access_token = self
-            .inner
-            .current_access_token()
-            .unwrap_or_else(|| self.inner.config.api_key.clone());
+        let access_token = if self.inner.config.access_token_provider.is_some() {
+            self.inner.current_access_token()
+        } else {
+            Some(
+                self.inner
+                    .current_access_token()
+                    .unwrap_or_else(|| self.inner.config.api_key.clone()),
+            )
+        };
         ChannelBuilder {
             name: name.to_string(),
             topic,
@@ -350,7 +487,7 @@ impl RealtimeClient {
             bindings: Vec::new(),
             is_private: false,
             subscribe_timeout: self.inner.config.subscribe_timeout,
-            access_token: Some(access_token),
+            access_token,
             client_sender: ClientSender::new(Arc::downgrade(&self.inner)),
         }
     }
@@ -471,6 +608,63 @@ impl RealtimeClient {
             .await
     }
 
+    /// Send one broadcast message over HTTP with explicit privacy and
+    /// per-message options (such as [`BroadcastSendOptions::persist`]).
+    ///
+    /// When `options.persist` is `Some(_)`, `is_private` must be `true`
+    /// (otherwise returns [`RealtimeError::InvalidConfig`] without sending any
+    /// request) and posts to
+    /// `POST /realtime/v1/api/broadcast/{topic}/events/{event}` with
+    /// `persist=true` or `persist[ttl]=<seconds>` in the query string.
+    pub async fn broadcast_with_options(
+        &self,
+        topic: &str,
+        event: &str,
+        payload: Value,
+        is_private: bool,
+        options: BroadcastSendOptions,
+    ) -> Result<(), RealtimeError> {
+        self.inner
+            .send_broadcast_http_with_options(topic, event, payload, is_private, options)
+            .await
+    }
+
+    /// Notify the client that the app moved to the foreground or the machine
+    /// woke from sleep.
+    ///
+    /// While connected, triggers a 5-second foreground liveness probe: sends an
+    /// immediate heartbeat (or awaits an already-in-flight heartbeat while
+    /// pausing the regular heartbeat timer), and if no reply arrives within
+    /// 5 seconds closes the stale socket and reconnects immediately with zero
+    /// backoff. In any non-connected state this is a no-op.
+    pub async fn notify_foreground(&self) -> Result<(), RealtimeError> {
+        if !self.inner.is_driver_started() {
+            return Ok(());
+        }
+        let op = self.inner.next_op();
+        self.inner
+            .request(Command::ForegroundSignal { op }, None)
+            .await
+            .map(drop)
+    }
+
+    /// Notify the client that the network path became usable again.
+    ///
+    /// While waiting in reconnect backoff, cuts the remaining sleep short
+    /// subject to a 2-second flapping cooldown from the start of the previous
+    /// attempt (never lengthening an existing shorter wait). Ignored when
+    /// already connected, connecting, disconnected, or given up.
+    pub async fn notify_network_available(&self) -> Result<(), RealtimeError> {
+        if !self.inner.is_driver_started() {
+            return Ok(());
+        }
+        let op = self.inner.next_op();
+        self.inner
+            .request(Command::NetworkPathWake { op }, None)
+            .await
+            .map(drop)
+    }
+
     /// Check if the client is currently connected.
     pub fn is_connected(&self) -> bool {
         self.inner.connected.load(Ordering::SeqCst)
@@ -543,6 +737,32 @@ pub(crate) fn build_broadcast_http_url(base_url: &str) -> Result<String, Realtim
         parsed.set_path(&path);
     }
     parsed.set_query(None);
+    Ok(parsed.to_string())
+}
+
+/// The single-event persisted REST broadcast endpoint:
+/// `{url}/realtime/v1/api/broadcast/{topic}/events/{event}?persist=true` or
+/// `?persist[ttl]=<ttl>`.
+pub(crate) fn build_persisted_broadcast_http_url(
+    base_url: &str,
+    sub_topic: &str,
+    event: &str,
+    persist: BroadcastPersist,
+) -> Result<String, RealtimeError> {
+    let base = build_broadcast_http_url(base_url)?;
+    let mut parsed = url::Url::parse(&base)?;
+    {
+        let mut segments = parsed
+            .path_segments_mut()
+            .map_err(|()| RealtimeError::InvalidConfig("URL cannot be a base".to_string()))?;
+        segments.push(sub_topic);
+        segments.push("events");
+        segments.push(event);
+    }
+    match persist {
+        BroadcastPersist::MaxRetention => parsed.set_query(Some("persist=true")),
+        BroadcastPersist::Ttl(ttl) => parsed.set_query(Some(&format!("persist[ttl]={ttl}"))),
+    }
     Ok(parsed.to_string())
 }
 
@@ -812,5 +1032,270 @@ mod tests {
         assert_eq!(config.delay_for(0), Duration::from_secs(1));
         assert_eq!(config.delay_for(3), Duration::from_secs(10));
         assert_eq!(config.delay_for(99), config.fallback);
+    }
+
+    #[test]
+    fn test_build_persisted_broadcast_http_url() {
+        assert_eq!(
+            build_persisted_broadcast_http_url(
+                "https://example.supabase.co",
+                "room-1",
+                "chat",
+                BroadcastPersist::MaxRetention,
+            )
+            .unwrap(),
+            "https://example.supabase.co/realtime/v1/api/broadcast/room-1/events/chat?persist=true"
+        );
+        assert_eq!(
+            build_persisted_broadcast_http_url(
+                "ws://localhost:54321/",
+                "org/room 1",
+                "msg sent",
+                BroadcastPersist::Ttl(3600),
+            )
+            .unwrap(),
+            "http://localhost:54321/realtime/v1/api/broadcast/org%2Froom%201/events/msg%20sent?persist[ttl]=3600"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn test_broadcast_replay_requires_private_channel() {
+        use crate::types::BroadcastReplayConfig;
+
+        let client = RealtimeClient::new("http://localhost:54321", "test-key").unwrap();
+        let err = client
+            .channel("public-room")
+            .broadcast_replay(BroadcastReplayConfig::new(1_700_000_000_000))
+            .subscribe(|_, _| {})
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RealtimeError::InvalidConfig(_)),
+            "expected InvalidConfig, got {err:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn test_persisted_http_broadcast_public_rejected_locally() {
+        let server = wiremock::MockServer::start().await;
+        let client = RealtimeClient::new(server.uri(), "test-key").unwrap();
+        let err = client
+            .broadcast_with_options(
+                "public-room",
+                "chat",
+                json!({"text": "hi"}),
+                false,
+                BroadcastSendOptions::new().persist(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RealtimeError::InvalidConfig(_)));
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "must send nothing when persist is used on a public channel"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn test_persisted_http_broadcast_endpoint_query_body_and_422_message() {
+        use wiremock::matchers::{body_json, header, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let client = RealtimeClient::new(server.uri(), "test-key").unwrap();
+
+        // 1. persist=true hits single-event endpoint with raw payload (no persist key in body).
+        Mock::given(method("POST"))
+            .and(path("/realtime/v1/api/broadcast/room-1/events/chat"))
+            .and(query_param("persist", "true"))
+            .and(header("apikey", "test-key"))
+            .and(body_json(json!({"text": "hello"})))
+            .respond_with(ResponseTemplate::new(202))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        client
+            .broadcast_with_options(
+                "room-1",
+                "chat",
+                json!({"text": "hello"}),
+                true,
+                BroadcastSendOptions::new().persist(),
+            )
+            .await
+            .unwrap();
+
+        // 2. persist[ttl]=3600
+        Mock::given(method("POST"))
+            .and(path("/realtime/v1/api/broadcast/room-1/events/ttl_evt"))
+            .and(query_param("persist[ttl]", "3600"))
+            .and(body_json(json!({"v": 1})))
+            .respond_with(ResponseTemplate::new(202))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        client
+            .broadcast_with_options(
+                "room-1",
+                "ttl_evt",
+                json!({"v": 1}),
+                true,
+                BroadcastSendOptions::new().persist_ttl(3600),
+            )
+            .await
+            .unwrap();
+
+        // 3. HTTP 422 JSON message is surfaced cleanly in RealtimeError::ServerError.
+        Mock::given(method("POST"))
+            .and(path("/realtime/v1/api/broadcast/room-1/events/bad_ttl"))
+            .and(query_param("persist[ttl]", "0"))
+            .respond_with(ResponseTemplate::new(422).set_body_json(json!({
+                "message": "persist ttl must be a positive integer of seconds from 1 to 259200"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = client
+            .broadcast_with_options(
+                "room-1",
+                "bad_ttl",
+                json!({"v": 2}),
+                true,
+                BroadcastSendOptions::new().persist_ttl(0),
+            )
+            .await
+            .unwrap_err();
+        match err {
+            RealtimeError::ServerError(msg) => {
+                assert_eq!(
+                    msg,
+                    "persist ttl must be a positive integer of seconds from 1 to 259200"
+                );
+            }
+            other => panic!("expected ServerError, got {other:?}"),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn test_access_token_provider_http_and_error_preserves_token() {
+        use std::sync::atomic::AtomicUsize;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_cb = Arc::clone(&step);
+
+        let config =
+            RealtimeConfig::new(server.uri(), "test-key").with_access_token_callback(move || {
+                let s = step_cb.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    match s {
+                        0 => Ok(None),
+                        1 => Ok(Some("jwt-live".to_string())),
+                        _ => Err(supabase_client_core::SupabaseError::config(
+                            "transient token error",
+                        )),
+                    }
+                }
+            });
+        let client = RealtimeClient::with_config(config).unwrap();
+
+        Mock::given(method("POST"))
+            .and(path("/realtime/v1/api/broadcast"))
+            .and(header("apikey", "test-key"))
+            .respond_with(ResponseTemplate::new(202))
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        // Call 0: Ok(None) -> no Authorization header sent.
+        client.broadcast("room", "e0", json!({})).await.unwrap();
+        // Call 1: Ok(Some("jwt-live")) -> Authorization: Bearer jwt-live.
+        client.broadcast("room", "e1", json!({})).await.unwrap();
+        // Call 2: Err(...) -> keeps previous "jwt-live" token!
+        client.broadcast("room", "e2", json!({})).await.unwrap();
+
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(
+            reqs[0].headers.get("authorization").is_none(),
+            "no Authorization header when provider returned None"
+        );
+        assert_eq!(
+            reqs[1]
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer jwt-live")
+        );
+        assert_eq!(
+            reqs[2]
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer jwt-live"),
+            "provider error must keep stored token unchanged"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn test_access_token_provider_latest_call_wins() {
+        use std::sync::atomic::AtomicUsize;
+
+        let call = Arc::new(AtomicUsize::new(0));
+        let call_cb = Arc::clone(&call);
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let gate_cb = Arc::clone(&gate);
+
+        let config = RealtimeConfig::new("http://localhost:54321", "test-key")
+            .with_access_token_callback(move || {
+                let n = call_cb.fetch_add(1, Ordering::SeqCst);
+                let g = Arc::clone(&gate_cb);
+                async move {
+                    if n == 0 {
+                        // First call resolves slowly to a stale JWT.
+                        g.notified().await;
+                        Ok(Some("stale-jwt".to_string()))
+                    } else {
+                        // Second call resolves immediately to None.
+                        Ok(None)
+                    }
+                }
+            });
+        let client = RealtimeClient::with_config(config).unwrap();
+
+        // Pre-seed a token so we can confirm the second call (None) clears it.
+        *client.inner.access_token.write().unwrap() = Some("initial".to_string());
+
+        let inner1 = Arc::clone(&client.inner);
+        let t1 = tokio::spawn(async move {
+            inner1.refresh_access_token_inner(false).await;
+        });
+
+        // Wait briefly until call 0 has incremented provider_gen and parked on gate.
+        tokio::task::yield_now().await;
+        while client.inner.provider_gen.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        // Start and complete call 1 (returns None -> clears token).
+        client.inner.refresh_access_token_inner(false).await;
+        assert_eq!(client.inner.current_access_token(), None);
+
+        // Now release call 0 (stale JWT) and wait for it to finish.
+        gate.notify_one();
+        t1.await.unwrap();
+
+        // Stale result must have been discarded: token remains None!
+        assert_eq!(client.inner.current_access_token(), None);
     }
 }

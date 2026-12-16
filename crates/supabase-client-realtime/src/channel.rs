@@ -9,8 +9,8 @@ use crate::driver::{guarded, Done, SubscribeExtras};
 use crate::error::RealtimeError;
 use crate::machine::{ChannelId, Command, JoinSpec};
 use crate::types::{
-    BroadcastConfig, ChannelState, PostgresChangesEvent, PostgresChangesFilter, PresenceConfig,
-    PresenceState, SubscriptionStatus,
+    BroadcastConfig, BroadcastReplayConfig, BroadcastSendOptions, ChannelState,
+    PostgresChangesEvent, PostgresChangesFilter, PresenceConfig, PresenceState, SubscriptionStatus,
 };
 
 // ── ChannelBuilder ────────────────────────────────────────────────────────────
@@ -142,6 +142,15 @@ impl ChannelBuilder {
         self
     }
 
+    /// Replay persisted broadcast messages from this private channel on join.
+    ///
+    /// Requires [`private`](Self::private) to be enabled; [`subscribe`](Self::subscribe)
+    /// returns [`RealtimeError::InvalidConfig`] if `private` is not set.
+    pub fn broadcast_replay(mut self, replay: BroadcastReplayConfig) -> Self {
+        self.broadcast_config.replay = Some(replay);
+        self
+    }
+
     /// Set the presence key for this channel (also enables presence).
     pub fn presence_key(mut self, key: &str) -> Self {
         self.presence_enabled = true;
@@ -207,6 +216,15 @@ impl ChannelBuilder {
     where
         F: Fn(SubscriptionStatus, Option<RealtimeError>) + Send + Sync + 'static,
     {
+        if self.broadcast_config.replay.is_some() && !self.is_private {
+            return Err(RealtimeError::InvalidConfig(
+                "broadcast replay requires a private channel (call .private())".to_string(),
+            ));
+        }
+        let client = self.client_sender.upgrade()?;
+        if !client.is_connected() {
+            client.refresh_access_token_from_provider().await;
+        }
         let presence_enabled =
             self.presence_enabled || self.bindings.iter().any(Binding::is_presence);
         let join = JoinSpec {
@@ -220,7 +238,6 @@ impl ChannelBuilder {
             access_token: self.access_token,
         };
         let specs = self.bindings.iter().map(Binding::spec).collect();
-        let client = self.client_sender.upgrade()?;
         let cmd = Command::Subscribe {
             op: client.next_op(),
             topic: self.topic,
@@ -375,6 +392,40 @@ impl RealtimeChannel {
         }
     }
 
+    /// Send a broadcast message on this channel with per-message options
+    /// (such as [`BroadcastSendOptions::persist`]).
+    ///
+    /// When `options.persist` is `None`, behaves identically to
+    /// [`send_broadcast`](Self::send_broadcast).
+    ///
+    /// Per the Supabase Realtime broadcast persistence specification:
+    /// - `persist` on a public channel fails locally with
+    ///   [`RealtimeError::InvalidConfig`] without sending any frame.
+    /// - `persist` over WebSocket protocol `v1.0.0` (which cannot carry frame
+    ///   metadata) fails locally with [`RealtimeError::InvalidConfig`] without
+    ///   sending any frame or falling back to the batch HTTP endpoint. Use
+    ///   [`http_send_with_options`](Self::http_send_with_options) to persist
+    ///   broadcasts over HTTP.
+    pub async fn send_broadcast_with_options(
+        &self,
+        event: &str,
+        payload: Value,
+        options: BroadcastSendOptions,
+    ) -> Result<(), RealtimeError> {
+        if options.persist.is_none() {
+            return self.send_broadcast(event, payload).await;
+        }
+        if !self.inner.is_private {
+            return Err(RealtimeError::InvalidConfig(
+                "broadcast persist can only be used on private channels (call .private())"
+                    .to_string(),
+            ));
+        }
+        Err(RealtimeError::InvalidConfig(
+            "persisted broadcast over WebSocket requires Realtime protocol v2.0.0; use http_send_with_options() to persist broadcasts over HTTP".to_string(),
+        ))
+    }
+
     /// Send a broadcast message on this channel over HTTP
     /// (`POST /realtime/v1/api/broadcast`), even while the channel is joined.
     ///
@@ -391,10 +442,35 @@ impl RealtimeChannel {
     /// [`RealtimeError::ServerError`] when the server answers with a
     /// non-success status.
     pub async fn http_send(&self, event: &str, payload: Value) -> Result<(), RealtimeError> {
+        self.http_send_with_options(event, payload, BroadcastSendOptions::default())
+            .await
+    }
+
+    /// Send a broadcast message on this channel over HTTP with per-message
+    /// options (such as [`BroadcastSendOptions::persist`]).
+    ///
+    /// When `options.persist` is `Some(_)`, requires the channel to be
+    /// [`private`](ChannelBuilder::private) (otherwise fails locally with
+    /// [`RealtimeError::InvalidConfig`] without sending any request) and posts
+    /// to `POST /realtime/v1/api/broadcast/{topic}/events/{event}` with
+    /// `persist=true` or `persist[ttl]=<seconds>` in the query string (never
+    /// in the JSON payload).
+    pub async fn http_send_with_options(
+        &self,
+        event: &str,
+        payload: Value,
+        options: BroadcastSendOptions,
+    ) -> Result<(), RealtimeError> {
         self.inner
             .client
             .upgrade()?
-            .send_broadcast_http(&self.inner.name, event, payload, self.inner.is_private)
+            .send_broadcast_http_with_options(
+                &self.inner.name,
+                event,
+                payload,
+                self.inner.is_private,
+                options,
+            )
             .await
     }
 

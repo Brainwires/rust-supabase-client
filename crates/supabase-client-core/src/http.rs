@@ -316,7 +316,7 @@ impl HttpClient {
         }
     }
 
-    /// This transport with an optional third-party [`AccessTokenProvider`].
+    /// This transport with an optional third-party [`crate::AccessTokenProvider`].
     pub fn with_access_token_provider(
         &self,
         provider: Option<crate::auth_token::AccessTokenProvider>,
@@ -327,7 +327,7 @@ impl HttpClient {
         }
     }
 
-    /// The third-party [`AccessTokenProvider`] attached to this transport, if any.
+    /// The third-party [`crate::AccessTokenProvider`] attached to this transport, if any.
     pub fn access_token_provider(&self) -> Option<&crate::auth_token::AccessTokenProvider> {
         self.access_token_provider.as_ref()
     }

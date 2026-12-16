@@ -433,7 +433,10 @@ impl FunctionsClient {
                 headers.insert(
                     AUTHORIZATION,
                     bearer_header(&token).map_err(|e| {
-                        FunctionsError::InvalidConfig(format!("Invalid auth override header: {}", e))
+                        FunctionsError::InvalidConfig(format!(
+                            "Invalid auth override header: {}",
+                            e
+                        ))
                     })?,
                 );
             }

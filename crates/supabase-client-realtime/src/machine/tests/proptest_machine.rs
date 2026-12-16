@@ -254,11 +254,17 @@ fn clone_command(cmd: &Command) -> Command {
             op: *op,
             token: token.clone(),
         },
+        Command::ApplyProviderToken { op, token } => Command::ApplyProviderToken {
+            op: *op,
+            token: token.clone(),
+        },
         Command::UpdateChannelToken { op, channel, token } => Command::UpdateChannelToken {
             op: *op,
             channel: *channel,
             token: token.clone(),
         },
+        Command::ForegroundSignal { op } => Command::ForegroundSignal { op: *op },
+        Command::NetworkPathWake { op } => Command::NetworkPathWake { op: *op },
     }
 }
 
@@ -352,7 +358,11 @@ fn arb_subscription() -> impl Strategy<Value = (JoinSpec, Vec<BindingSpec>)> {
                     })
                     .collect();
                 let join = JoinSpec {
-                    broadcast: BroadcastConfig { ack, self_send },
+                    broadcast: BroadcastConfig {
+                        ack,
+                        self_send,
+                        replay: None,
+                    },
                     presence: PresenceConfig {
                         key: key.unwrap_or_default().to_string(),
                         enabled: presence,
@@ -899,10 +909,9 @@ fn before(h: &Harness) -> Before {
         })
         .collect();
     let heartbeat = match h.machine.conn() {
-        ConnState::Open { heartbeat } => h
-            .machine
-            .timers()
-            .deadline_of(heartbeat.timer)
+        ConnState::Open { heartbeat } => heartbeat
+            .timer
+            .and_then(|t| h.machine.timers().deadline_of(t))
             .map(|at| (at, heartbeat.unacked.is_some())),
         _ => None,
     };
