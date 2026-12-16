@@ -148,6 +148,42 @@ pub trait Filterable: Sized {
         self
     }
 
+    /// Filter: column matches POSIX regular expression case-sensitively
+    /// (PostgreSQL `~`, PostgREST `match`).
+    fn regex(mut self, column: &str, pattern: impl IntoSqlParam) -> Self {
+        if let Err(e) = validate_column_name(column) {
+            self.filters_mut().push(FilterCondition::Invalid(format!(
+                "Invalid column name in regex filter: {e}"
+            )));
+            return self;
+        }
+        let idx = self.params_mut().push_value(pattern);
+        self.filters_mut().push(FilterCondition::Pattern {
+            column: column.to_string(),
+            operator: PatternOperator::Regex,
+            param_index: idx,
+        });
+        self
+    }
+
+    /// Filter: column matches POSIX regular expression case-insensitively
+    /// (PostgreSQL `~*`, PostgREST `imatch`).
+    fn regex_icase(mut self, column: &str, pattern: impl IntoSqlParam) -> Self {
+        if let Err(e) = validate_column_name(column) {
+            self.filters_mut().push(FilterCondition::Invalid(format!(
+                "Invalid column name in regex_icase filter: {e}"
+            )));
+            return self;
+        }
+        let idx = self.params_mut().push_value(pattern);
+        self.filters_mut().push(FilterCondition::Pattern {
+            column: column.to_string(),
+            operator: PatternOperator::RegexIcase,
+            param_index: idx,
+        });
+        self
+    }
+
     /// Filter: column IS NULL / IS NOT NULL / IS TRUE / IS FALSE
     fn is(mut self, column: &str, value: IsValue) -> Self {
         if let Err(e) = validate_column_name(column) {
@@ -179,6 +215,26 @@ pub trait Filterable: Sized {
             column: column.to_string(),
             param_indices: indices,
         });
+        self
+    }
+
+    /// Filter: column NOT IN (val1, val2, ...) (PostgREST `not.in.(...)`).
+    fn not_in<V: IntoSqlParam>(mut self, column: &str, values: Vec<V>) -> Self {
+        if let Err(e) = validate_column_name(column) {
+            self.filters_mut().push(FilterCondition::Invalid(format!(
+                "Invalid column name in not_in filter: {e}"
+            )));
+            return self;
+        }
+        let indices: Vec<usize> = values
+            .into_iter()
+            .map(|v| self.params_mut().push_value(v))
+            .collect();
+        self.filters_mut()
+            .push(FilterCondition::Not(Box::new(FilterCondition::In {
+                column: column.to_string(),
+                param_indices: indices,
+            })));
         self
     }
 

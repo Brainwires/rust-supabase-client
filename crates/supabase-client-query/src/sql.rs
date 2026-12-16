@@ -443,6 +443,10 @@ impl PatternQuantifier {
 pub enum PatternOperator {
     Like,
     ILike,
+    /// Case-sensitive POSIX regular expression (`~`, PostgREST `match`).
+    Regex,
+    /// Case-insensitive POSIX regular expression (`~*`, PostgREST `imatch`).
+    RegexIcase,
 }
 
 impl PatternOperator {
@@ -450,6 +454,8 @@ impl PatternOperator {
         match self {
             Self::Like => "LIKE",
             Self::ILike => "ILIKE",
+            Self::Regex => "~",
+            Self::RegexIcase => "~*",
         }
     }
 }
@@ -672,6 +678,15 @@ pub struct SqlParts {
     /// Whether the client's retry policy applies to this query (REST `GET` /
     /// `HEAD` only). `false` after `.no_retry()`.
     pub retry: bool,
+    /// Run a mutation inside a rolled-back transaction (dry run).
+    /// REST: `Prefer: tx=rollback,handling=strict`.
+    pub rollback: bool,
+    /// Maximum number of rows a mutation (`UPDATE` / `DELETE` / `RPC`) may
+    /// affect. REST: `Prefer: max-affected=<N>,handling=strict`.
+    pub max_affected: Option<u64>,
+    /// Omit `null`-valued properties from JSON response objects (PostgREST
+    /// 11.2+ `Accept: ...;nulls=stripped`).
+    pub strip_nulls: bool,
 }
 
 /// Options for the EXPLAIN modifier.
@@ -844,6 +859,9 @@ impl SqlParts {
             referenced_limits: Vec::new(),
             referenced_offsets: Vec::new(),
             retry: true,
+            rollback: false,
+            max_affected: None,
+            strip_nulls: false,
         }
     }
 

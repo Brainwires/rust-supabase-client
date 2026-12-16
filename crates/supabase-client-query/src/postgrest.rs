@@ -221,14 +221,25 @@ fn push_returning_select(parts: &SqlParts, query_params: &mut Vec<String>) {
 }
 
 /// Prefer header for INSERT/UPDATE/DELETE (and the return/count part of UPSERT).
-fn mutation_prefer(parts: &SqlParts, prefer_parts: &mut Vec<&'static str>) {
+fn mutation_prefer(parts: &SqlParts, prefer_parts: &mut Vec<String>) {
     if parts.returning.is_some() {
-        prefer_parts.push("return=representation");
+        prefer_parts.push("return=representation".to_string());
     } else {
-        prefer_parts.push("return=minimal");
+        prefer_parts.push("return=minimal".to_string());
     }
     if let Some(count_val) = count_option_prefer(parts.count) {
-        prefer_parts.push(count_val);
+        prefer_parts.push(count_val.to_string());
+    }
+    if parts.rollback {
+        prefer_parts.push("tx=rollback".to_string());
+    }
+    if let Some(max) = parts.max_affected {
+        prefer_parts.push(format!("max-affected={}", max));
+    }
+    if parts.rollback || parts.max_affected.is_some() {
+        // handling=strict makes PostgREST enforce tx=rollback / max-affected
+        // (and reject or roll back) instead of silently ignoring them.
+        prefer_parts.push("handling=strict".to_string());
     }
 }
 
@@ -237,10 +248,10 @@ fn mutation_prefer(parts: &SqlParts, prefer_parts: &mut Vec<&'static str>) {
 fn push_insert_columns(
     parts: &SqlParts,
     query_params: &mut Vec<String>,
-    prefer_parts: &mut Vec<&'static str>,
+    prefer_parts: &mut Vec<String>,
 ) {
     if !parts.default_to_null {
-        prefer_parts.push("missing=default");
+        prefer_parts.push("missing=default".to_string());
     }
     if !parts.many_rows.is_empty() {
         // PostgREST decodes the query string before splitting `columns=` on
@@ -290,15 +301,31 @@ fn check_mutation_modifiers(parts: &SqlParts, operation: SqlOperation) -> Result
     Ok(())
 }
 
-/// `single()` / `maybe_single()` on a mutation: ask PostgREST for a single
-/// object. PostgREST then rolls the mutation back unless exactly one row is
-/// affected. No `limit` is sent, so the set of mutated rows is unchanged.
-fn apply_mutation_single(parts: &SqlParts, headers: &mut HeaderMap) {
-    if parts.single || parts.maybe_single {
-        headers.insert(
-            "Accept",
-            HeaderValue::from_static("application/vnd.pgrst.object+json"),
-        );
+/// `single()` / `maybe_single()` and `strip_nulls()` `Accept` header for
+/// mutations. PostgREST rolls a single-object mutation back unless exactly
+/// one row is affected. No `limit` is sent, so the set of mutated rows is
+/// unchanged.
+fn apply_mutation_accept(parts: &SqlParts, headers: &mut HeaderMap) {
+    match (parts.single || parts.maybe_single, parts.strip_nulls) {
+        (true, true) => {
+            headers.insert(
+                "Accept",
+                HeaderValue::from_static("application/vnd.pgrst.object+json;nulls=stripped"),
+            );
+        }
+        (true, false) => {
+            headers.insert(
+                "Accept",
+                HeaderValue::from_static("application/vnd.pgrst.object+json"),
+            );
+        }
+        (false, true) => {
+            headers.insert(
+                "Accept",
+                HeaderValue::from_static("application/json;nulls=stripped"),
+            );
+        }
+        (false, false) => {}
     }
 }
 
@@ -346,12 +373,27 @@ pub fn build_postgrest_select(
         headers.insert("Range-Unit", HeaderValue::from_static("items"));
     }
 
-    // Single row
-    if parts.single {
-        headers.insert(
-            "Accept",
-            HeaderValue::from_static("application/vnd.pgrst.object+json"),
-        );
+    // Single row and/or strip_nulls Accept header
+    match (parts.single, parts.strip_nulls) {
+        (true, true) => {
+            headers.insert(
+                "Accept",
+                HeaderValue::from_static("application/vnd.pgrst.object+json;nulls=stripped"),
+            );
+        }
+        (true, false) => {
+            headers.insert(
+                "Accept",
+                HeaderValue::from_static("application/vnd.pgrst.object+json"),
+            );
+        }
+        (false, true) => {
+            headers.insert(
+                "Accept",
+                HeaderValue::from_static("application/json;nulls=stripped"),
+            );
+        }
+        (false, false) => {}
     }
 
     // Prefer header (compose count + head)
@@ -408,7 +450,7 @@ pub fn build_postgrest_insert(
     let mut query_params = Vec::new();
 
     headers.insert("Content-Type", HeaderValue::from_static("application/json"));
-    apply_mutation_single(parts, &mut headers);
+    apply_mutation_accept(parts, &mut headers);
 
     // Prefer header (compose return + count + missing)
     let mut prefer_parts = Vec::new();
@@ -449,7 +491,7 @@ pub fn build_postgrest_update(
     let mut query_params = Vec::new();
 
     headers.insert("Content-Type", HeaderValue::from_static("application/json"));
-    apply_mutation_single(parts, &mut headers);
+    apply_mutation_accept(parts, &mut headers);
 
     // Prefer header (compose return + count)
     let mut prefer_parts = Vec::new();
@@ -495,7 +537,7 @@ pub fn build_postgrest_delete(
     );
     let mut headers = HeaderMap::new();
     let mut query_params = Vec::new();
-    apply_mutation_single(parts, &mut headers);
+    apply_mutation_accept(parts, &mut headers);
 
     // Prefer header (compose return + count)
     let mut prefer_parts = Vec::new();
@@ -539,16 +581,16 @@ pub fn build_postgrest_upsert(
     let mut headers = HeaderMap::new();
 
     headers.insert("Content-Type", HeaderValue::from_static("application/json"));
-    apply_mutation_single(parts, &mut headers);
+    apply_mutation_accept(parts, &mut headers);
 
     // Upsert resolution preference (compose resolution + return + count + missing)
-    let mut prefer_parts: Vec<&str> = Vec::new();
+    let mut prefer_parts: Vec<String> = Vec::new();
     let mut query_params = Vec::new();
 
     if parts.ignore_duplicates {
-        prefer_parts.push("resolution=ignore-duplicates");
+        prefer_parts.push("resolution=ignore-duplicates".to_string());
     } else {
-        prefer_parts.push("resolution=merge-duplicates");
+        prefer_parts.push("resolution=merge-duplicates".to_string());
     }
     mutation_prefer(parts, &mut prefer_parts);
     push_insert_columns(parts, &mut query_params, &mut prefer_parts);
@@ -649,28 +691,47 @@ pub fn build_postgrest_rpc_request(
     push_referenced_params(parts, &mut query_params);
     append_query(&mut url, &query_params);
 
-    let mut prefer_parts: Vec<&str> = Vec::new();
+    let mut prefer_parts: Vec<String> = Vec::new();
     if rollback {
-        // handling=strict makes PostgREST reject the request when it is not
-        // allowed to honour tx=rollback (db-tx-end not set to *-allow-override)
-        // instead of silently committing.
-        prefer_parts.push("tx=rollback");
-        prefer_parts.push("handling=strict");
+        prefer_parts.push("tx=rollback".to_string());
+    }
+    if let Some(max) = parts.max_affected {
+        prefer_parts.push(format!("max-affected={}", max));
+    }
+    if rollback || parts.max_affected.is_some() {
+        // handling=strict makes PostgREST enforce tx=rollback / max-affected
+        // instead of silently ignoring them.
+        prefer_parts.push("handling=strict".to_string());
     }
     if let Some(count_val) = count_option_prefer(parts.count) {
-        prefer_parts.push(count_val);
+        prefer_parts.push(count_val.to_string());
     } else if method == RpcMethod::Head || parts.head {
-        prefer_parts.push("count=exact");
+        prefer_parts.push("count=exact".to_string());
     }
     if !prefer_parts.is_empty() {
         headers.insert("Prefer", header_value("Prefer", &prefer_parts.join(","))?);
     }
 
-    if parts.single {
-        headers.insert(
-            "Accept",
-            HeaderValue::from_static("application/vnd.pgrst.object+json"),
-        );
+    match (parts.single, parts.strip_nulls) {
+        (true, true) => {
+            headers.insert(
+                "Accept",
+                HeaderValue::from_static("application/vnd.pgrst.object+json;nulls=stripped"),
+            );
+        }
+        (true, false) => {
+            headers.insert(
+                "Accept",
+                HeaderValue::from_static("application/vnd.pgrst.object+json"),
+            );
+        }
+        (false, true) => {
+            headers.insert(
+                "Accept",
+                HeaderValue::from_static("application/json;nulls=stripped"),
+            );
+        }
+        (false, false) => {}
     }
 
     let body = if method == RpcMethod::Post {
@@ -1026,6 +1087,8 @@ fn render_filter_depth(
             let op = match operator {
                 PatternOperator::Like => "like",
                 PatternOperator::ILike => "ilike",
+                PatternOperator::Regex => "match",
+                PatternOperator::RegexIcase => "imatch",
             };
             let param = param_at(params, *param_index)?;
             let val = render_value(param, ctx);
@@ -1106,6 +1169,8 @@ fn render_filter_depth(
             let op = match operator {
                 PatternOperator::Like => "like",
                 PatternOperator::ILike => "ilike",
+                PatternOperator::Regex => "match",
+                PatternOperator::RegexIcase => "imatch",
             };
             let param = param_at(params, *param_index)?;
             // Use `render_value(param, ctx)` so `FilterContext::List` quotes
@@ -3018,5 +3083,130 @@ mod encoding_proptests {
         assert_eq!(got.len(), 2, "{url}");
         assert_eq!(got[1], ("or".into(), "(a.eq.1,b.eq.2&limit=1#frag)".into()));
         assert!(!got.iter().any(|(k, _)| k == "limit"));
+    }
+
+    #[test]
+    fn not_in_regex_and_regex_icase_filters() {
+        let s = qb()
+            .select("id")
+            .not_in("status", vec!["deleted", "archived"])
+            .regex("code", "^[A-Z]+$")
+            .regex_icase("email", "@example\\.com$");
+        let (url, _) = build_postgrest_select("http://localhost", &s.parts, &s.params).unwrap();
+        assert_eq!(
+            query_pairs(&url),
+            vec![
+                ("select".to_string(), "id".to_string()),
+                ("status".to_string(), "not.in.(deleted,archived)".to_string()),
+                ("code".to_string(), "match.^[A-Z]+$".to_string()),
+                ("email".to_string(), "imatch.@example\\.com$".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn mutation_rollback_and_max_affected_headers() {
+        use super::{
+            build_postgrest_delete, build_postgrest_insert, build_postgrest_update,
+            build_postgrest_upsert,
+        };
+        let mut row = supabase_client_core::Row::new();
+        row.set("name", "Alice");
+
+        let ins = qb().insert(row.clone()).select().rollback();
+        let (_, headers, _) =
+            build_postgrest_insert("http://localhost", &ins.parts, &ins.params).unwrap();
+        assert_eq!(
+            headers.get("Prefer").unwrap().to_str().unwrap(),
+            "return=representation,tx=rollback,handling=strict"
+        );
+
+        let ups = qb().upsert(row.clone()).rollback();
+        let (_, headers, _) =
+            build_postgrest_upsert("http://localhost", &ups.parts, &ups.params).unwrap();
+        assert_eq!(
+            headers.get("Prefer").unwrap().to_str().unwrap(),
+            "resolution=merge-duplicates,return=minimal,tx=rollback,handling=strict"
+        );
+
+        let upd = qb().update(row).eq("id", 1).max_affected(5).rollback();
+        let (_, headers, _) =
+            build_postgrest_update("http://localhost", &upd.parts, &upd.params).unwrap();
+        assert_eq!(
+            headers.get("Prefer").unwrap().to_str().unwrap(),
+            "return=minimal,tx=rollback,max-affected=5,handling=strict"
+        );
+
+        let del = qb().delete().eq("active", false).max_affected(10);
+        let (_, headers) =
+            build_postgrest_delete("http://localhost", &del.parts, &del.params).unwrap();
+        assert_eq!(
+            headers.get("Prefer").unwrap().to_str().unwrap(),
+            "return=minimal,max-affected=10,handling=strict"
+        );
+    }
+
+    #[test]
+    fn strip_nulls_accept_headers() {
+        use super::{
+            build_postgrest_delete, build_postgrest_rpc_request, build_postgrest_update,
+            ParamStore, RpcMethod, SqlOperation, SqlParts,
+        };
+        use crate::Modifiable;
+        let s = qb().select("*").strip_nulls();
+        let (_, headers) = build_postgrest_select("http://localhost", &s.parts, &s.params).unwrap();
+        assert_eq!(
+            headers.get("Accept").unwrap().to_str().unwrap(),
+            "application/json;nulls=stripped"
+        );
+
+        let s_single = qb().select("*").single().strip_nulls();
+        let (_, headers) =
+            build_postgrest_select("http://localhost", &s_single.parts, &s_single.params).unwrap();
+        assert_eq!(
+            headers.get("Accept").unwrap().to_str().unwrap(),
+            "application/vnd.pgrst.object+json;nulls=stripped"
+        );
+
+        let mut row = supabase_client_core::Row::new();
+        row.set("name", "Bob");
+        let upd = qb().update(row).eq("id", 1).select().strip_nulls();
+        let (_, headers, _) =
+            build_postgrest_update("http://localhost", &upd.parts, &upd.params).unwrap();
+        assert_eq!(
+            headers.get("Accept").unwrap().to_str().unwrap(),
+            "application/json;nulls=stripped"
+        );
+
+        let del_single = qb().delete().eq("id", 1).select().maybe_single().strip_nulls();
+        let (_, headers) =
+            build_postgrest_delete("http://localhost", &del_single.parts, &del_single.params)
+                .unwrap();
+        assert_eq!(
+            headers.get("Accept").unwrap().to_str().unwrap(),
+            "application/vnd.pgrst.object+json;nulls=stripped"
+        );
+
+        let mut rpc_parts = SqlParts::new(SqlOperation::Select, "public", "my_fn");
+        rpc_parts.strip_nulls = true;
+        rpc_parts.max_affected = Some(3);
+        let (_, headers, _) = build_postgrest_rpc_request(
+            "http://localhost",
+            "my_fn",
+            &serde_json::json!({}),
+            true,
+            RpcMethod::Post,
+            &rpc_parts,
+            &ParamStore::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            headers.get("Accept").unwrap().to_str().unwrap(),
+            "application/json;nulls=stripped"
+        );
+        assert_eq!(
+            headers.get("Prefer").unwrap().to_str().unwrap(),
+            "tx=rollback,max-affected=3,handling=strict"
+        );
     }
 }

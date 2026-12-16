@@ -68,6 +68,26 @@ impl<T> UpdateBuilder<T> {
         self.parts.returning = Some(crate::builder::returning_list(columns));
         self
     }
+
+    /// Execute the UPDATE inside a transaction that is rolled back (dry run).
+    ///
+    /// Over REST this sends `Prefer: tx=rollback,handling=strict`. With direct
+    /// SQL the update runs inside `BEGIN` ... `ROLLBACK`.
+    pub fn rollback(mut self) -> Self {
+        self.parts.rollback = true;
+        self
+    }
+
+    /// Limit the maximum number of rows this UPDATE is allowed to affect.
+    ///
+    /// Over REST this sends `Prefer: max-affected=<max>,handling=strict` so
+    /// PostgREST aborts and rolls back if more than `max` rows would be
+    /// updated (`PGRST124`). With direct SQL the update runs in a transaction
+    /// and rolls back if `rows_affected > max`.
+    pub fn max_affected(mut self, max: u64) -> Self {
+        self.parts.max_affected = Some(max);
+        self
+    }
 }
 
 impl<T> UpdateBuilder<T>

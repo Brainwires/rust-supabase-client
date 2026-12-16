@@ -402,7 +402,7 @@ fn parse_count_from_headers(headers: &HeaderMap) -> Option<i64> {
         })
 }
 
-fn parse_error_response<T>(status_code: u16, body: &str) -> SupabaseResponse<T> {
+pub(crate) fn parse_error_response<T>(status_code: u16, body: &str) -> SupabaseResponse<T> {
     SupabaseResponse::error(parse_error(status_code, body))
 }
 

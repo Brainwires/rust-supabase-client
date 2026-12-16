@@ -89,6 +89,15 @@ impl<T> UpsertBuilder<T> {
         self.parts.returning = Some(crate::builder::returning_list(columns));
         self
     }
+
+    /// Execute the UPSERT inside a transaction that is rolled back (dry run).
+    ///
+    /// Over REST this sends `Prefer: tx=rollback,handling=strict`. With direct
+    /// SQL the upsert runs inside `BEGIN` ... `ROLLBACK`.
+    pub fn rollback(mut self) -> Self {
+        self.parts.rollback = true;
+        self
+    }
 }
 
 impl<T> UpsertBuilder<T>

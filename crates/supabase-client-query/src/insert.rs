@@ -69,6 +69,17 @@ impl<T> InsertBuilder<T> {
         self.parts.returning = Some(crate::builder::returning_list(columns));
         self
     }
+
+    /// Execute the INSERT inside a transaction that is rolled back (dry run).
+    ///
+    /// Over REST this sends `Prefer: tx=rollback,handling=strict`, so
+    /// PostgREST rejects the request instead of committing when transaction
+    /// overrides are not allowed. With direct SQL the insert runs inside
+    /// `BEGIN` ... `ROLLBACK`.
+    pub fn rollback(mut self) -> Self {
+        self.parts.rollback = true;
+        self
+    }
 }
 
 impl<T> InsertBuilder<T>

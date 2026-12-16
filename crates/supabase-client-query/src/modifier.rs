@@ -185,6 +185,15 @@ pub trait Modifiable: Sized {
         self.parts_mut().count = option;
         self
     }
+
+    /// Omit `null`-valued properties from response objects using PostgREST's
+    /// `nulls=stripped` media-type parameter (`Accept: ...;nulls=stripped`,
+    /// requires PostgREST 11.2+). With the direct-SQL backend, `null` column
+    /// values are stripped from each row object before deserialization.
+    fn strip_nulls(mut self) -> Self {
+        self.parts_mut().strip_nulls = true;
+        self
+    }
 }
 
 /// The limit for an inclusive `range(from, to)`, or an error message.

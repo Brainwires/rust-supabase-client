@@ -42,6 +42,8 @@ pub mod geojson_select;
 pub mod insert;
 /// Query modifiers (`order`, `limit`, `range`, `single`, ...).
 pub mod modifier;
+/// PostgREST OpenAPI specification retrieval (`GET /rest/v1/`).
+pub mod openapi;
 /// Translation of query parts into PostgREST URLs, headers and bodies.
 pub mod postgrest;
 /// Execution of queries over the PostgREST REST API.
@@ -74,6 +76,7 @@ pub use filter::{FilterCollector, Filterable};
 pub use geojson_select::{GeoJsonFormat, GeoJsonSelectBuilder};
 pub use insert::InsertBuilder;
 pub use modifier::Modifiable;
+pub use openapi::OpenApiBuilder;
 pub use rpc::{RpcBuilder, RpcMethod, TypedRpcBuilder};
 pub use select::{CsvResponse, FormattedResponse, GeoJsonResponse, SelectBuilder};
 pub use table::Table;
@@ -133,6 +136,10 @@ pub trait SupabaseClientQueryExt {
     ) -> Result<TypedRpcBuilder<T>, supabase_client_core::SupabaseError>
     where
         T: DeserializeOwned + Send;
+
+    /// Fetch the OpenAPI description PostgREST publishes for the schema
+    /// (`GET /rest/v1/` with `Accept: application/openapi+json`).
+    fn openapi_spec(&self) -> OpenApiBuilder;
 }
 
 impl SupabaseClientQueryExt for SupabaseClient {
@@ -180,6 +187,10 @@ impl SupabaseClientQueryExt for SupabaseClient {
             function.to_string(),
             args,
         )
+    }
+
+    fn openapi_spec(&self) -> OpenApiBuilder {
+        OpenApiBuilder::new(make_backend(self))
     }
 }
 

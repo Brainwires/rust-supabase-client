@@ -343,6 +343,18 @@ impl WasmSupabaseClient {
         Ok(WasmFilterBuilder::new(InnerBuilder::Rpc(builder)))
     }
 
+    /// Fetch the PostgREST OpenAPI specification for the default schema (or
+    /// `schema` when provided).
+    #[wasm_bindgen(js_name = openapiSpec)]
+    pub async fn openapi_spec(&self, schema: Option<String>) -> Result<JsValue, JsValue> {
+        let mut req = self.inner.openapi_spec();
+        if let Some(s) = schema.as_deref() {
+            req = req.schema(s);
+        }
+        let spec = req.execute().await.map_err(js_err)?;
+        to_js_value(&spec)
+    }
+
     /// Execute a SELECT query on a table. Resolves to an array of row
     /// objects.
     #[wasm_bindgen(js_name = fromSelect, unchecked_return_type = "Record<string, unknown>[]")]
@@ -780,6 +792,27 @@ impl WasmFilterBuilder {
         )
     }
 
+    /// Filter: `column ~ pattern` (case-sensitive POSIX regex, PostgREST `match`).
+    pub fn regex(&self, column: &str, pattern: &str) -> Result<WasmFilterBuilder, JsValue> {
+        self.apply_filter(
+            |b| b.regex(column, pattern),
+            |b| b.regex(column, pattern),
+            |b| b.regex(column, pattern),
+            |b| b.regex(column, pattern),
+        )
+    }
+
+    /// Filter: `column ~* pattern` (case-insensitive POSIX regex, PostgREST `imatch`).
+    #[wasm_bindgen(js_name = regexIcase)]
+    pub fn regex_icase(&self, column: &str, pattern: &str) -> Result<WasmFilterBuilder, JsValue> {
+        self.apply_filter(
+            |b| b.regex_icase(column, pattern),
+            |b| b.regex_icase(column, pattern),
+            |b| b.regex_icase(column, pattern),
+            |b| b.regex_icase(column, pattern),
+        )
+    }
+
     /// Filter: `column IS NULL` / `IS NOT NULL` / `IS TRUE` / `IS FALSE`.
     pub fn is(&self, column: &str, value: JsValue) -> Result<WasmFilterBuilder, JsValue> {
         let is_val = parse_is_value(value)?;
@@ -805,6 +838,23 @@ impl WasmFilterBuilder {
             |b| b.in_(column, params.clone()),
             |b| b.in_(column, params.clone()),
             |b| b.in_(column, params.clone()),
+        )
+    }
+
+    /// Filter: `column NOT IN (values...)` (PostgREST `not.in.(...)`).
+    #[wasm_bindgen(js_name = notIn)]
+    pub fn not_in_filter(
+        &self,
+        column: &str,
+        #[wasm_bindgen(unchecked_param_type = "unknown[]")] values: JsValue,
+    ) -> Result<WasmFilterBuilder, JsValue> {
+        let raw: Vec<JsonValue> = from_js(values)?;
+        let params: Vec<SqlParam> = raw.into_iter().map(json_to_sql_param).collect();
+        self.apply_filter(
+            |b| b.not_in(column, params.clone()),
+            |b| b.not_in(column, params.clone()),
+            |b| b.not_in(column, params.clone()),
+            |b| b.not_in(column, params.clone()),
         )
     }
 
@@ -1023,6 +1073,51 @@ impl WasmFilterBuilder {
             InnerBuilder::Select(b) => Ok(InnerBuilder::Select(b.head())),
             InnerBuilder::Rpc(b) => Ok(InnerBuilder::Rpc(b.head())),
             _ => Err(type_error("head() is only supported on SELECT and RPC")),
+        })
+    }
+
+    /// Omit `null`-valued properties from response objects (`Accept: ...;nulls=stripped`).
+    #[wasm_bindgen(js_name = stripNulls)]
+    pub fn strip_nulls(&self) -> Result<WasmFilterBuilder, JsValue> {
+        self.apply_modifier(
+            Modifiable::strip_nulls,
+            Modifiable::strip_nulls,
+            Modifiable::strip_nulls,
+            Modifiable::strip_nulls,
+            Modifiable::strip_nulls,
+            Modifiable::strip_nulls,
+        )
+    }
+
+    /// Run a mutation or RPC inside a rolled-back transaction (dry run).
+    pub fn rollback(&self) -> Result<WasmFilterBuilder, JsValue> {
+        self.map_inner(|inner| match inner {
+            InnerBuilder::Insert(b) => Ok(InnerBuilder::Insert(b.rollback())),
+            InnerBuilder::Upsert(b) => Ok(InnerBuilder::Upsert(b.rollback())),
+            InnerBuilder::Update(b) => Ok(InnerBuilder::Update(b.rollback())),
+            InnerBuilder::Delete(b) => Ok(InnerBuilder::Delete(b.rollback())),
+            InnerBuilder::Rpc(b) => Ok(InnerBuilder::Rpc(b.rollback())),
+            InnerBuilder::Select(_) => Err(type_error(
+                "rollback() is only supported on mutations and RPC",
+            )),
+        })
+    }
+
+    /// Limit the maximum number of rows an UPDATE, DELETE, or RPC may affect.
+    #[wasm_bindgen(js_name = maxAffected)]
+    pub fn max_affected(&self, max: f64) -> Result<WasmFilterBuilder, JsValue> {
+        let max = js_number_to_i64(max, "maxAffected")?;
+        if max < 0 {
+            return Err(type_error("maxAffected must be a non-negative integer"));
+        }
+        let max = max as u64;
+        self.map_inner(|inner| match inner {
+            InnerBuilder::Update(b) => Ok(InnerBuilder::Update(b.max_affected(max))),
+            InnerBuilder::Delete(b) => Ok(InnerBuilder::Delete(b.max_affected(max))),
+            InnerBuilder::Rpc(b) => Ok(InnerBuilder::Rpc(b.max_affected(max))),
+            _ => Err(type_error(
+                "maxAffected() is only supported on UPDATE, DELETE, and RPC",
+            )),
         })
     }
 

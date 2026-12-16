@@ -1215,4 +1215,18 @@ mod value_binding_proptests {
             assert_bound(&upd_sql, &upd.params, &[name, note, id])?;
         }
     }
+
+    #[test]
+    fn direct_sql_not_in_regex_and_regex_icase() {
+        let s = qb()
+            .select("id")
+            .not_in("status", vec!["deleted", "archived"])
+            .regex("code", "^[A-Z]+$")
+            .regex_icase("email", "@example\\.com$");
+        let sql = s.parts.build_sql().unwrap();
+        assert_eq!(
+            sql,
+            r#"SELECT "id" FROM "public"."t" WHERE NOT ("status" IN ($1, $2)) AND "code" ~ $3 AND "email" ~* $4"#
+        );
+    }
 }

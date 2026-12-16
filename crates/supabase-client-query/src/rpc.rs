@@ -245,7 +245,10 @@ impl RpcCall {
         let window_count = crate::execute::take_window_count(&self.parts, &mut objects);
 
         let mut data = Vec::with_capacity(objects.len());
-        for obj in objects {
+        for mut obj in objects {
+            if self.parts.strip_nulls {
+                obj.retain(|_, v| !v.is_null());
+            }
             match serde_json::from_value::<T>(JsonValue::Object(obj)) {
                 Ok(val) => data.push(val),
                 Err(e) => {
@@ -356,6 +359,13 @@ impl RpcBuilder {
         self
     }
 
+    /// Limit the maximum number of rows this RPC call is allowed to affect
+    /// (`Prefer: max-affected=<max>,handling=strict` over REST).
+    pub fn max_affected(mut self, max: u64) -> Self {
+        self.call.parts.max_affected = Some(max);
+        self
+    }
+
     /// Run the call as a signed-in user. See
     /// [`QueryBuilder::access_token`](crate::QueryBuilder::access_token).
     pub fn access_token(mut self, access_token: &str) -> Self {
@@ -441,6 +451,13 @@ where
     /// See [`RpcBuilder::rollback`].
     pub fn rollback(mut self) -> Self {
         self.call.rollback = true;
+        self
+    }
+
+    /// Limit the maximum number of rows this RPC call is allowed to affect
+    /// (`Prefer: max-affected=<max>,handling=strict` over REST).
+    pub fn max_affected(mut self, max: u64) -> Self {
+        self.call.parts.max_affected = Some(max);
         self
     }
 

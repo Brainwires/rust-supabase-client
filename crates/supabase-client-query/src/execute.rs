@@ -105,10 +105,12 @@ where
             | crate::sql::SqlOperation::Upsert
     );
 
-    // Mutations with `single()` or `maybe_single()` run inside a transaction
-    // so cardinality violations roll back instead of committing unintended
-    // multi-row changes (matching PostgREST's atomic rollback).
-    if is_mutation && (parts.single || parts.maybe_single) {
+    // Mutations with `single()`, `maybe_single()`, `rollback`, or
+    // `max_affected` run inside a transaction so violations (or dry runs) roll
+    // back cleanly instead of committing unintended changes.
+    if is_mutation
+        && (parts.single || parts.maybe_single || parts.rollback || parts.max_affected.is_some())
+    {
         let mut tx = match pool.begin().await {
             Ok(tx) => tx,
             Err(e) => return SupabaseResponse::error(SupabaseError::Database(Box::new(e))),
@@ -117,17 +119,34 @@ where
             match sqlx::query_with(sql, args).execute(&mut *tx).await {
                 Ok(result) => {
                     let affected = result.rows_affected();
+                    if let Some(max) = parts.max_affected {
+                        if affected > max {
+                            let _ = tx.rollback().await;
+                            return SupabaseResponse::error(SupabaseError::postgrest(
+                                400,
+                                format!(
+                                    "The query affects {} rows, which exceeds max_affected ({})",
+                                    affected, max
+                                ),
+                                Some("PGRST124".to_string()),
+                            ));
+                        }
+                    }
                     if parts.single && affected == 0 {
                         let _ = tx.rollback().await;
                         return SupabaseResponse::error(SupabaseError::NoRows);
                     }
-                    if affected > 1 {
+                    if (parts.single || parts.maybe_single) && affected > 1 {
                         let _ = tx.rollback().await;
                         return SupabaseResponse::error(SupabaseError::MultipleRows(
                             affected as usize,
                         ));
                     }
-                    if let Err(e) = tx.commit().await {
+                    if parts.rollback {
+                        if let Err(e) = tx.rollback().await {
+                            return SupabaseResponse::error(SupabaseError::Database(Box::new(e)));
+                        }
+                    } else if let Err(e) = tx.commit().await {
                         return SupabaseResponse::error(SupabaseError::Database(Box::new(e)));
                     }
                     let mut resp = SupabaseResponse::<T>::no_content();
@@ -145,10 +164,27 @@ where
             .await
         {
             Ok(rows) => {
+                if let Some(max) = parts.max_affected {
+                    if (rows.len() as u64) > max {
+                        let _ = tx.rollback().await;
+                        return SupabaseResponse::error(SupabaseError::postgrest(
+                            400,
+                            format!(
+                                "The query affects {} rows, which exceeds max_affected ({})",
+                                rows.len(),
+                                max
+                            ),
+                            Some("PGRST124".to_string()),
+                        ));
+                    }
+                }
                 let mut data = Vec::with_capacity(rows.len());
                 for row in rows {
-                    let obj: serde_json::Map<String, serde_json::Value> =
+                    let mut obj: serde_json::Map<String, serde_json::Value> =
                         row.into_inner().into_iter().collect();
+                    if parts.strip_nulls {
+                        obj.retain(|_, v| !v.is_null());
+                    }
                     match serde_json::from_value::<T>(serde_json::Value::Object(obj)) {
                         Ok(val) => data.push(val),
                         Err(e) => {
@@ -165,7 +201,11 @@ where
                     let _ = tx.rollback().await;
                     return resp;
                 }
-                if let Err(e) = tx.commit().await {
+                if parts.rollback {
+                    if let Err(e) = tx.rollback().await {
+                        return SupabaseResponse::error(SupabaseError::Database(Box::new(e)));
+                    }
+                } else if let Err(e) = tx.commit().await {
                     return SupabaseResponse::error(SupabaseError::Database(Box::new(e)));
                 }
                 return resp;
@@ -202,7 +242,10 @@ where
                 let window_count = take_window_count(parts, &mut objects);
 
                 let mut data = Vec::with_capacity(objects.len());
-                for obj in objects {
+                for mut obj in objects {
+                    if parts.strip_nulls {
+                        obj.retain(|_, v| !v.is_null());
+                    }
                     match serde_json::from_value::<T>(serde_json::Value::Object(obj)) {
                         Ok(val) => data.push(val),
                         Err(e) => {
