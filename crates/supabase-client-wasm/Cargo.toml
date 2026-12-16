@@ -20,7 +20,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["auth", "realtime", "storage", "functions", "graphql", "query"]
+default = ["auth", "realtime", "storage", "functions", "graphql", "query", "ssr"]
 ## GoTrue auth client (`client.auth()`).
 auth = ["supabase-client-sdk/auth", "dep:wasm-bindgen-futures"]
 ## Realtime WebSocket client (`client.realtime()`).
@@ -33,11 +33,14 @@ functions = ["supabase-client-sdk/functions", "dep:wasm-bindgen-futures"]
 graphql = ["supabase-client-sdk/graphql", "dep:wasm-bindgen-futures"]
 ## PostgREST query methods (`fromSelect`, `fromInsert`, ...).
 query = ["supabase-client-sdk/query", "dep:wasm-bindgen-futures"]
+## Cookie-based SSR authentication (`WasmSsrClient`, chunking, PKCE callback helpers).
+ssr = ["auth", "dep:supabase-client-ssr"]
 
 [dependencies]
 # Default features off: each service is pulled in by the feature of the same
 # name above, so bundles can leave out what they do not use.
 supabase-client-sdk = { workspace = true }
+supabase-client-ssr = { workspace = true, optional = true }
 wasm-bindgen.workspace = true
 # Needed by the `async` bindings of the service features (the `#[wasm_bindgen]`
 # expansion references it); the bare client has none.

@@ -85,6 +85,14 @@ mod storage;
 #[cfg(feature = "storage")]
 pub use storage::{WasmStorageBucket, WasmStorageClient};
 
+#[cfg(feature = "ssr")]
+mod ssr;
+#[cfg(feature = "ssr")]
+pub use ssr::{
+    decode_cookie_payload_wasm, encode_cookie_payload_wasm, is_safe_relative_path_wasm,
+    read_chunked_cookie_wasm, split_cookie_chunks_wasm, validate_next_redirect_wasm, WasmSsrClient,
+};
+
 // ── Value conversion ─────────────────────────────────────────────────────────
 
 /// Convert a Rust value to a plain JS value. `json_compatible()` turns maps
@@ -414,5 +422,19 @@ impl WasmSupabaseClient {
             #[cfg(feature = "auth")]
             auth_setup,
         })
+    }
+
+    #[cfg(feature = "ssr")]
+    pub(crate) fn from_server_client(inner: SupabaseClient, auth: AuthClient) -> Self {
+        let services = Services::default();
+        let _ = services.auth.set(auth);
+        Self {
+            inner,
+            services,
+            auth_setup: AuthSetup {
+                options: AuthClientOptions::new(),
+                auto_refresh: false,
+            },
+        }
     }
 }

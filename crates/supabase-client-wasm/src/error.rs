@@ -149,3 +149,26 @@ impl IntoJsError for RealtimeError {
         js_error("RealtimeError", &self.to_string(), None, None)
     }
 }
+
+#[cfg(feature = "ssr")]
+impl IntoJsError for supabase_client_ssr::SsrError {
+    fn into_js_error(self) -> JsValue {
+        match self {
+            supabase_client_ssr::SsrError::Auth(err) => err.into_js_error(),
+            supabase_client_ssr::SsrError::Core(err) => err.into_js_error(),
+            supabase_client_ssr::SsrError::Unauthenticated => js_error(
+                "AuthSessionMissingError",
+                "unauthenticated",
+                Some(401),
+                None,
+            ),
+            supabase_client_ssr::SsrError::InvalidCookie(msg) => {
+                js_error("SsrCookieError", &msg, Some(400), None)
+            }
+            supabase_client_ssr::SsrError::InvalidCallback(msg) => {
+                js_error("SsrCallbackError", &msg, Some(400), None)
+            }
+            other => js_error("SsrError", &other.to_string(), None, None),
+        }
+    }
+}

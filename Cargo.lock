@@ -3687,6 +3687,7 @@ dependencies = [
  "serde-wasm-bindgen",
  "serde_json",
  "supabase-client-sdk",
+ "supabase-client-ssr",
  "tokio",
  "wasm-bindgen",
  "wasm-bindgen-futures",
