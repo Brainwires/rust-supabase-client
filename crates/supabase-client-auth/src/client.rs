@@ -753,105 +753,114 @@ impl AuthClient {
         }
 
         let parsed = Url::parse(url)?;
-        let params = extract_redirect_params(&parsed);
+        let (query, frag) = extract_redirect_param_maps(&parsed);
 
-        // 1. Error redirect: do not alter session or PKCE verifier.
-        if params.contains_key("error")
-            || params.contains_key("error_code")
-            || params.contains_key("error_description")
-        {
-            let code_str = params
-                .get("error_code")
-                .or_else(|| params.get("error"))
-                .filter(|s| !s.is_empty());
-            let message = params
-                .get("error_description")
-                .or_else(|| params.get("error"))
-                .or_else(|| params.get("error_code"))
-                .cloned()
-                .unwrap_or_else(|| "Authentication redirect error".to_string());
-            let error_code = code_str.map(|c| AuthErrorCode::from(c.as_str()));
-            return Err(AuthError::api(400, message, error_code));
+        // Fragment takes strict precedence over query (rows 1-3).
+        if let Some(err) = redirect_error_from_map(&frag) {
+            return Err(err);
         }
-
-        // 2. Email change first-link confirmation: pending, no session change, no event.
-        if let Some(message) = params.get("message") {
+        if let Some(access_token) = frag.get("access_token").filter(|t| !t.is_empty()) {
+            return self
+                .handle_implicit_redirect_tokens(&frag, access_token)
+                .await;
+        }
+        if let Some(message) = frag.get("message") {
             return Ok(RedirectUrlOutcome::EmailChangePending {
                 message: message.clone(),
             });
         }
 
-        // 3. PKCE code exchange.
-        if let Some(code) = params.get("code").filter(|c| !c.is_empty()) {
+        // Query parameters (rows 4-6).
+        if let Some(err) = redirect_error_from_map(&query) {
+            return Err(err);
+        }
+        if let Some(code) = query
+            .get("code")
+            .or_else(|| frag.get("code"))
+            .filter(|c| !c.is_empty())
+        {
             let session = self.exchange_code_for_session(code, None).await?;
             return Ok(RedirectUrlOutcome::Session(Box::new(session)));
         }
-
-        // 4. Implicit tokens (opt-in for CSRF protection).
-        if let Some(access_token) = params.get("access_token").filter(|t| !t.is_empty()) {
-            if !self.inner.allow_implicit_redirect_tokens {
-                return Err(AuthError::InvalidConfig(
-                    "Implicit redirect tokens are disabled; enable \
-                     AuthClientOptions::allow_implicit_redirect_tokens(true) to accept them"
-                        .to_string(),
-                ));
-            }
-            let refresh_token = params
-                .get("refresh_token")
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    AuthError::InvalidConfig(
-                        "Incomplete redirect tokens: missing refresh_token".to_string(),
-                    )
-                })?;
-            let token_type = params
-                .get("token_type")
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    AuthError::InvalidConfig(
-                        "Incomplete redirect tokens: missing token_type".to_string(),
-                    )
-                })?;
-            let expires_in = params
-                .get("expires_in")
-                .and_then(|s| s.parse::<i64>().ok())
-                .ok_or_else(|| {
-                    AuthError::InvalidConfig(
-                        "Incomplete redirect tokens: missing or invalid expires_in".to_string(),
-                    )
-                })?;
-            let expires_at = params
-                .get("expires_at")
-                .and_then(|s| s.parse::<i64>().ok())
-                .or_else(|| Some(supabase_client_core::platform::now_unix_secs() + expires_in));
-
-            let user = self.get_user(access_token).await?;
-            let session = Session {
-                access_token: access_token.clone(),
-                refresh_token: refresh_token.clone(),
-                expires_in,
-                expires_at,
-                token_type: token_type.clone(),
-                user,
-            };
-            let event = if params.get("type").map(String::as_str) == Some("recovery") {
-                AuthChangeEvent::PasswordRecovery
-            } else {
-                AuthChangeEvent::SignedIn
-            };
-            self.store_session(&session, event).await;
-            return Ok(RedirectUrlOutcome::Session(Box::new(session)));
+        if let Some(message) = query.get("message") {
+            return Ok(RedirectUrlOutcome::EmailChangePending {
+                message: message.clone(),
+            });
+        }
+        if let Some(access_token) = query.get("access_token").filter(|t| !t.is_empty()) {
+            return self
+                .handle_implicit_redirect_tokens(&query, access_token)
+                .await;
         }
 
-        // 5. Bare `sb` marker without any result.
-        if params.contains_key("sb") {
+        // Bare `sb` marker without any result.
+        if frag.contains_key("sb") || query.contains_key("sb") {
             return Err(AuthError::InvalidConfig(
                 "Auth redirect URL contains 'sb' marker without a result".to_string(),
             ));
         }
 
-        // 6. Not an auth redirect.
+        // Not an auth redirect.
         Ok(RedirectUrlOutcome::NotAuthRedirect)
+    }
+
+    async fn handle_implicit_redirect_tokens(
+        &self,
+        params: &std::collections::HashMap<String, String>,
+        access_token: &str,
+    ) -> Result<RedirectUrlOutcome, AuthError> {
+        if !self.inner.allow_implicit_redirect_tokens {
+            return Err(AuthError::InvalidConfig(
+                "Implicit redirect tokens are disabled; enable \
+                 AuthClientOptions::allow_implicit_redirect_tokens(true) to accept them"
+                    .to_string(),
+            ));
+        }
+        let refresh_token = params
+            .get("refresh_token")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AuthError::InvalidConfig(
+                    "Incomplete redirect tokens: missing refresh_token".to_string(),
+                )
+            })?;
+        let token_type = params
+            .get("token_type")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AuthError::InvalidConfig(
+                    "Incomplete redirect tokens: missing token_type".to_string(),
+                )
+            })?;
+        let expires_in = params
+            .get("expires_in")
+            .and_then(|s| s.parse::<i64>().ok())
+            .ok_or_else(|| {
+                AuthError::InvalidConfig(
+                    "Incomplete redirect tokens: missing or invalid expires_in".to_string(),
+                )
+            })?;
+        let expires_at = params
+            .get("expires_at")
+            .and_then(|s| s.parse::<i64>().ok())
+            .or_else(|| Some(supabase_client_core::platform::now_unix_secs() + expires_in));
+
+        let user = self.get_user(access_token).await?;
+        let session = Session {
+            access_token: access_token.to_owned(),
+            refresh_token: refresh_token.clone(),
+            expires_in,
+            expires_at,
+            token_type: token_type.clone(),
+            user,
+        };
+        let event = if params.get("type").map(String::as_str) == Some("recovery") {
+            AuthChangeEvent::PasswordRecovery
+        } else {
+            AuthChangeEvent::SignedIn
+        };
+        self.store_session(&session, event).await;
+        Ok(RedirectUrlOutcome::Session(Box::new(session)))
     }
 
     /// Read the session from the [`SessionStore`] again and adopt what
@@ -3201,17 +3210,47 @@ fn assurance_level_from_claims(
 ///
 /// When a key appears in both the query string and the fragment, the fragment
 /// value wins (per the Supabase Auth redirect URL specification).
-fn extract_redirect_params(url: &Url) -> std::collections::HashMap<String, String> {
-    let mut params = std::collections::HashMap::new();
+fn extract_redirect_param_maps(
+    url: &Url,
+) -> (
+    std::collections::HashMap<String, String>,
+    std::collections::HashMap<String, String>,
+) {
+    let mut query = std::collections::HashMap::new();
     for (k, v) in url.query_pairs() {
-        params.insert(k.into_owned(), v.into_owned());
+        query.insert(k.into_owned(), v.into_owned());
     }
-    if let Some(frag) = url.fragment() {
-        for (k, v) in url::form_urlencoded::parse(frag.as_bytes()) {
-            params.insert(k.into_owned(), v.into_owned());
+    let mut frag = std::collections::HashMap::new();
+    if let Some(f) = url.fragment() {
+        for (k, v) in url::form_urlencoded::parse(f.as_bytes()) {
+            frag.insert(k.into_owned(), v.into_owned());
         }
     }
-    params
+    (query, frag)
+}
+
+fn redirect_error_from_map(
+    params: &std::collections::HashMap<String, String>,
+) -> Option<AuthError> {
+    if params.contains_key("error")
+        || params.contains_key("error_code")
+        || params.contains_key("error_description")
+    {
+        let code_str = params
+            .get("error_code")
+            .or_else(|| params.get("error"))
+            .filter(|s| !s.is_empty());
+        let message = params
+            .get("error_description")
+            .or_else(|| params.get("error"))
+            .or_else(|| params.get("error_code"))
+            .cloned()
+            .unwrap_or_else(|| "Authentication redirect error".to_string());
+        let error_code = code_str.map(|c| AuthErrorCode::from(c.as_str()));
+        Some(AuthError::api(400, message, error_code))
+    } else {
+        None
+    }
 }
 
 /// Auth redirect parameter names stripped from `window.location` after a

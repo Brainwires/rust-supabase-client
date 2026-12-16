@@ -1,0 +1,52 @@
+import SupabaseFormal
+
+/-!
+# Axiom Audit
+
+Prints the exact axioms used by every headline theorem in `SupabaseFormal`.
+CI runs `lake env lean check_axioms.lean` and asserts that `sorryAx` never
+appears and only standard Lean 4 core axioms (`propext`, `Quot.sound`,
+`Classical.choice`, `Lean.ofReduceBool`, `Lean.trustCompiler`) are referenced.
+-/
+
+-- Realtime Sans-IO Machine (13 theorems)
+#print axioms SupabaseFormal.RealtimeMachine.channel_step_within_graph
+#print axioms SupabaseFormal.RealtimeMachine.closed_cannot_skip_joining
+#print axioms SupabaseFormal.RealtimeMachine.heartbeat_init_wf
+#print axioms SupabaseFormal.RealtimeMachine.foreground_signal_preserves_wf
+#print axioms SupabaseFormal.RealtimeMachine.foreground_signal_no_double_send
+#print axioms SupabaseFormal.RealtimeMachine.heartbeat_reply_preserves_wf
+#print axioms SupabaseFormal.RealtimeMachine.heartbeat_deadline_preserves_wf
+#print axioms SupabaseFormal.RealtimeMachine.network_wake_never_lengthens_backoff
+#print axioms SupabaseFormal.RealtimeMachine.network_wake_respects_cooldown
+#print axioms SupabaseFormal.RealtimeMachine.network_wake_noop_outside_backoff
+#print axioms SupabaseFormal.RealtimeMachine.deferred_disconnect_only_when_idle_open
+#print axioms SupabaseFormal.RealtimeMachine.deferred_disconnect_enters_disconnected
+#print axioms SupabaseFormal.RealtimeMachine.set_auth_overrides_session
+#print axioms SupabaseFormal.RealtimeMachine.signed_out_falls_back_to_api_key
+
+-- Auth Redirect URL Precedence & Commit Guard (7 theorems)
+#print axioms SupabaseFormal.AuthRedirect.implicit_blocked_by_default
+#print axioms SupabaseFormal.AuthRedirect.fragment_error_beats_all
+#print axioms SupabaseFormal.AuthRedirect.fragment_token_beats_query
+#print axioms SupabaseFormal.AuthRedirect.query_error_beats_query_code
+#print axioms SupabaseFormal.AuthRedirect.sign_out_blocks_stale_refresh
+#print axioms SupabaseFormal.AuthRedirect.commit_refresh_gen_monotonic
+#print axioms SupabaseFormal.AuthRedirect.pkce_length_bounds
+
+-- Storage Read-Only Auto-Retry Policy (8 theorems)
+#print axioms SupabaseFormal.StorageRetry.writes_never_retry
+#print axioms SupabaseFormal.StorageRetry.disabled_never_retries
+#print axioms SupabaseFormal.StorageRetry.max_attempts_hard_ceiling
+#print axioms SupabaseFormal.StorageRetry.retry_count_header_in_one_or_two
+#print axioms SupabaseFormal.StorageRetry.status_429_without_retry_after_never_retries
+#print axioms SupabaseFormal.StorageRetry.status_429_out_of_range_never_retries
+#print axioms SupabaseFormal.StorageRetry.status_429_valid_retry_after_retries_exact
+#print axioms SupabaseFormal.StorageRetry.client_4xx_never_retries
+
+-- PostgREST / Realtime Filter Escaping & Depth Bounds (5 theorems)
+#print axioms SupabaseFormal.QueryFilter.quote_plain_identity
+#print axioms SupabaseFormal.QueryFilter.quote_special_wrapped_in_quotes
+#print axioms SupabaseFormal.QueryFilter.escape_chars_length_ge
+#print axioms SupabaseFormal.QueryFilter.quote_special_length_ge
+#print axioms SupabaseFormal.QueryFilter.filter_depth_exceeding_max_rejected

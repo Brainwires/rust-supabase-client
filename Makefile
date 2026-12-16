@@ -3,7 +3,7 @@
        wasm-test-realtime-transport \
        wasm-test-auth-machine wasm-test-browser test-machine-proptest test-auth-machine-proptest \
        ci-offline fmt-check clippy clippy-wasm test-offline test-offline-integration docs \
-       coverage-ci deny audit \
+       lean coverage-ci deny audit \
        live live-build live-test live-auth live-functions live-realtime live-storage \
        live-query live-sdk
 
@@ -185,6 +185,12 @@ test-auth-machine-proptest:
 	PROPTEST_CASES=$(MACHINE_PROPTEST_CASES) CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true \
 		CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true \
 		cargo test --locked --release -p supabase-client-auth --all-features --lib token_machine
+
+# Machine-checked Lean 4 proofs, axiom audit (0 sorry), and Rust differential oracle.
+lean:
+	./formal/lean/verify.sh
+	SUPABASE_LEAN_ORACLE="$$PWD/formal/lean/.lake/build/bin/supabase-oracle" \
+		cargo test --locked -p supabase-client-sdk --all-features --test lean_oracle
 
 # Advisories, licenses, bans and sources (deny.toml).
 deny:

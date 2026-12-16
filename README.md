@@ -1,6 +1,7 @@
 # supabase-client-sdk (Rust)
 
 [![CI](https://github.com/Brainwires/rust-supabase-client/actions/workflows/ci.yml/badge.svg)](https://github.com/Brainwires/rust-supabase-client/actions/workflows/ci.yml)
+[![Lean 4 Formal Verification](https://github.com/Brainwires/rust-supabase-client/actions/workflows/formal-lean.yml/badge.svg)](https://github.com/Brainwires/rust-supabase-client/actions/workflows/formal-lean.yml)
 [![crates.io](https://img.shields.io/crates/v/supabase-client-sdk.svg)](https://crates.io/crates/supabase-client-sdk)
 [![docs.rs](https://img.shields.io/docsrs/supabase-client-sdk)](https://docs.rs/supabase-client-sdk)
 [![MSRV](https://img.shields.io/crates/msrv/supabase-client-sdk)](#requirements)
@@ -9,6 +10,8 @@
 > Unofficial: this is a community client, not maintained by Supabase.
 
 A Rust client for [Supabase](https://supabase.com/) with a fluent, Supabase JS-like API. Uses the **PostgREST REST API by default** — no database connection needed. Opt into direct PostgreSQL access via [sqlx](https://github.com/launchbadge/sqlx) with the `direct-sql` feature flag.
+
+**Verification & Performance:** Machine-checked [Lean 4 formal proofs & differential oracle](formal/lean/README.md) (34 theorems, 0 `sorry`, 0 custom axioms) · [8-layer QA architecture](docs/QA.md) (≥ 90% coverage, `cargo-mutants`, 20k-case proptests, headless browser tests) · [Rust vs `@supabase/supabase-js` benchmarks](BENCHMARK.md) (up to 6.0× concurrent throughput, 2.6×–5.3× lower p99 latency).
 
 ## Features
 

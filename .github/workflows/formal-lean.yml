@@ -1,0 +1,68 @@
+name: Formal Verification (Lean 4)
+
+# Machine-checked Lean 4 formal verification (formal/lean/) and Rust differential
+# oracle tests against supabase-client-realtime, supabase-client-auth, and
+# supabase-client-storage.
+on:
+  pull_request:
+    paths:
+      - 'formal/lean/**'
+      - 'crates/supabase-client-realtime/**'
+      - 'crates/supabase-client-auth/**'
+      - 'crates/supabase-client-storage/**'
+      - 'crates/supabase-client-query/**'
+      - 'crates/supabase-client-sdk/tests/lean_oracle.rs'
+      - '.github/workflows/formal-lean.yml'
+  push:
+    branches: [ main ]
+    paths:
+      - 'formal/lean/**'
+      - 'crates/supabase-client-realtime/**'
+      - 'crates/supabase-client-auth/**'
+      - 'crates/supabase-client-storage/**'
+      - 'crates/supabase-client-query/**'
+      - 'crates/supabase-client-sdk/tests/lean_oracle.rs'
+      - '.github/workflows/formal-lean.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  lean-verify:
+    name: Lean 4 proofs & Rust differential oracle
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Install elan & pinned Lean 4 toolchain
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$(cat formal/lean/lean-toolchain)"
+
+      - name: Build Lean 4 proofs, supabase-oracle, and audit axioms (0 sorry)
+        run: ./formal/lean/verify.sh
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: formal-lean
+
+      - name: Run Rust differential tests against verified Lean 4 oracle
+        env:
+          SUPABASE_LEAN_ORACLE: ${{ github.workspace }}/formal/lean/.lake/build/bin/supabase-oracle
+        run: |
+          cargo test --locked -p supabase-client-sdk --all-features --test lean_oracle

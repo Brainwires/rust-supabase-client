@@ -1,0 +1,10 @@
+name = "supabase_formal"
+version = "0.7.0"
+defaultTargets = ["SupabaseFormal", "supabase-oracle"]
+
+[[lean_lib]]
+name = "SupabaseFormal"
+
+[[lean_exe]]
+name = "supabase-oracle"
+root = "Main"

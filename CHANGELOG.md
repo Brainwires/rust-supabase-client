@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-16
+
+Major Supabase SDK capability-matrix parity release across Core/Client, Database/PostgREST, Storage (100% / 75-of-75 matrix parity), and Realtime, plus machine-checked Lean 4 formal verification, head-to-head Rust vs `@supabase/supabase-js` benchmarks, and an 8-layer QA guide.
+
+### Added
+
+- **Core / Client (`#26`):**
+  - Structured `X-Client-Info` header (`supabase-rust/<ver>; platform=<Platform>; platform-architecture=<GOARCH>`) with validated custom library parameters (`ClientBuilder::client_info_param` / `client_info_params`) and automatic per-request `features=typed-api` tagging on typed query/RPC builders.
+  - Third-party auth `AccessTokenProvider` (`ClientBuilder::access_token_provider` / `access_token_callback`) propagated per request across PostgREST, Storage, Edge Functions, GraphQL, and Realtime (falling back to the API key on `Ok(None)`, failing closed on `Err`, and disabling `client.auth()` with `AuthError::InvalidConfig`).
+- **Auth (`#26`):**
+  - `DetectSessionInUrl` (`Disabled` / `Enabled` / `Predicate`), `RedirectUrlOutcome` (`NotAuthRedirect`, `Session`, `EmailChangePending`), `AuthClientOptions::{detect_session_in_url, detect_session_in_url_predicate, allow_implicit_redirect_tokens}` (defaults `false` for CSRF protection), and `AuthClient::handle_redirect_url(url)` implementing the 6-row fragment-over-query precedence spec, with `wasm32` auto-detection and `history.replaceState` cleanup in `initialize()` (plus `WasmAuthClient::handleRedirectUrl`).
+- **Database / PostgREST (`#27`):**
+  - `client.openapi_spec()` (`OpenApiBuilder` with `.schema()`, `.access_token()`, `.no_retry()`, requesting `Accept: application/openapi+json`).
+  - `Filterable::not_in`, `Filterable::regex` (`match` / SQL `~`), and `Filterable::regex_icase` (`imatch` / SQL `~*`).
+  - Mutation dry-run `.rollback()` on `InsertBuilder`, `UpsertBuilder`, `UpdateBuilder`, and `DeleteBuilder` (`Prefer: tx=rollback,handling=strict` on REST; `BEGIN ... ROLLBACK` on `direct-sql`).
+  - `.max_affected(u64)` on `UpdateBuilder`, `DeleteBuilder`, `RpcBuilder`, and `TypedRpcBuilder` (`Prefer: max-affected=N,handling=strict` on REST; transactional rollback with `PGRST124` on `direct-sql`).
+  - `Modifiable::strip_nulls()` (`;nulls=stripped` on REST `Accept`; null-key stripping on `direct-sql`).
+  - Matching `supabase-client-wasm` query bindings (`openapiSpec`, `notIn`, `regex`, `regexIcase`, `stripNulls`, `rollback`, `maxAffected`).
+- **Storage — 100% capability-matrix parity (`#28`):**
+  - `StorageClient::purge_project_cache(&PurgeCacheOptions)` (`DELETE /storage/v1/cdn[?transformations=true]`).
+  - `StorageBucketApi::remove_entries(Vec<DeleteObjectEntry>)` and `remove_version(path, version_id)`.
+  - Object versioning filters (`VersionFilter`, `noncurrent_versions`, `delete_markers`, `exact_match`) on `SearchOptions` and `SearchV2Options`, plus version metadata fields (`version`, `archived_at`, `is_delete_marker`, `is_versioned`) on `FileObject` and `SearchV2Object`.
+  - `TransferProgress` callbacks across upload/update/signed-upload/download (`*_with_progress` and native streaming `*_stream_with_progress`).
+  - Spec-compliant read-only `auto_retry` (`GET`, `HEAD`, `POST /object/list`, `POST /object/list-v2`, max 3 attempts, `X-Retry-Count: 1|2`, bounded `429 Retry-After` in `1..=20 s`, toggleable via `StorageClient::with_auto_retry(bool)`).
+  - Matching `supabase-client-wasm` storage bindings (`purgeProjectCache`, `removeVersion`, list version filters).
+- **Realtime (`#25`):**
+  - Multi-condition `postgres_changes` row filtering: `PostgresChangesFilter::and_filter`, `with_filters`, and typed `PostgresRowFilter` (all 13 PostgREST operators, `.not()` / `!`, automatic value quoting for `, ( ) " \`).
+  - Private channel broadcast replay (`ChannelBuilder::broadcast_replay(BroadcastReplayConfig)`) with local `private` validation.
+  - Per-message broadcast persistence (`BroadcastPersist`, `BroadcastSendOptions`, `RealtimeChannel::{send_broadcast_with_options, http_send_with_options}`, `RealtimeClient::broadcast_with_options`) hitting `POST /realtime/v1/api/broadcast/{topic}/events/{event}?persist=true|persist[ttl]=<ttl>` with local non-private / WS v1.0.0 rejection and HTTP 422 message surfacing.
+  - Deferred socket disconnect (`RealtimeConfig::with_disconnect_delay`), foreground 5-second liveness probe (`RealtimeClient::notify_foreground`), and network-path wake with 2-second flapping cooldown (`RealtimeClient::notify_network_available`).
+  - Dynamic `RealtimeConfig::with_access_token_provider` / `with_access_token_callback` (latest-call-wins, non-blocking heartbeat/reconnect refresh, `Ok(None)` clearing to API key on joined channels, error preserving stored token).
+  - Matching `supabase-client-wasm` realtime bindings (`replay`, `persist` options, `notifyForeground`, `notifyNetworkAvailable`).
+- **SDK Prelude:** re-exported `AccessTokenProvider`, `OpenApiBuilder`, `DetectSessionInUrl`, `RedirectUrlOutcome`, `BroadcastPersist`, `BroadcastReplayConfig`, `BroadcastSendOptions`, `PostgresRowFilter`, `ReconnectConfig`, `DeleteObjectEntry`, `TransferProgress`, and `VersionFilter`.
+- **Formal Verification (Lean 4):** Added [`formal/lean/`](formal/lean/README.md) with 34 machine-checked Lean 4 theorems (0 `sorry`, 0 custom axioms, zero Mathlib dependency) proving invariants of the Realtime Sans-IO machine, Auth redirect precedence & commit guard, Storage read-only retry policy, and PostgREST filter quoting, coupled with the `supabase-oracle` differential test suite (`make lean` + `.github/workflows/formal-lean.yml`).
+- **Benchmarks & QA:** Added reproducible Rust vs `@supabase/supabase-js` head-to-head benchmarks (`./benchmarks/run.sh`, [`BENCHMARK.md`](BENCHMARK.md)) and an 8-layer QA verification guide ([`docs/QA.md`](docs/QA.md)).
+
+### Fixed
+
+- auth: `AuthClient::handle_redirect_url` now evaluates fragment parameters strictly before query parameters (caught across all 128 combinations by the new Lean 4 differential oracle), preventing query parameters or `message` fields from preempting a fragment `access_token` CSRF check.
+
+### Breaking Changes
+
+- query: `SupabaseClientQueryExt` added the `openapi_spec` method (without a default implementation). Downstreams that only call methods on `SupabaseClient` are unaffected.
+
 ## [0.6.3] - 2026-12-16
 
 From a full production-readiness, security, documentation, and testing audit of 0.6.2, plus `supabase-client-wasm` wrapper parity.

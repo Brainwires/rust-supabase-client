@@ -107,3 +107,7 @@ required-features = ["functions"]
 [[example]]
 name = "full_client"
 required-features = ["full"]
+
+[[example]]
+name = "bench_compare"
+required-features = ["full"]
