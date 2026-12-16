@@ -179,12 +179,17 @@ mod tests {
     async fn spawn_runs_and_detaches_on_drop() {
         let done = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&done);
+        let (tx, rx) = tokio::sync::oneshot::channel();
         let handle = spawn(async move {
             sleep(Duration::from_millis(15)).await;
             flag.store(true, Ordering::SeqCst);
+            let _ = tx.send(());
         });
         drop(handle);
-        sleep(Duration::from_millis(50)).await;
+        timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("detached task did not complete in time")
+            .expect("detached task was dropped before finishing");
         assert!(done.load(Ordering::SeqCst));
     }
 
