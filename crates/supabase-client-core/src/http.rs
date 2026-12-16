@@ -49,7 +49,7 @@ impl std::error::Error for BodyReadError {
 
 impl From<reqwest::Error> for BodyReadError {
     fn from(e: reqwest::Error) -> Self {
-        BodyReadError::Http(e)
+        BodyReadError::Http(e.without_url())
     }
 }
 
@@ -155,6 +155,11 @@ pub fn redirect_policy() -> reqwest::redirect::Policy {
         if same_origin {
             attempt.follow()
         } else {
+            tracing::debug!(
+                target_scheme = attempt.url().scheme(),
+                target_host = attempt.url().host_str().unwrap_or(""),
+                "stopped cross-origin redirect to protect credentials"
+            );
             attempt.stop()
         }
     })

@@ -229,6 +229,15 @@ pub struct RealtimeClient {
     inner: Arc<Shared>,
 }
 
+impl std::fmt::Debug for RealtimeClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RealtimeClient")
+            .field("config", &self.inner.config)
+            .field("connected", &self.is_connected())
+            .finish_non_exhaustive()
+    }
+}
+
 impl RealtimeClient {
     /// Create a new RealtimeClient from a Supabase URL and API key.
     pub fn new(url: impl Into<String>, api_key: impl Into<String>) -> Result<Self, RealtimeError> {
@@ -243,11 +252,12 @@ impl RealtimeClient {
                 "URL must not be empty".to_string(),
             ));
         }
-        if config.api_key.is_empty() {
+        if config.api_key.trim().is_empty() {
             return Err(RealtimeError::InvalidConfig(
                 "API key must not be empty".to_string(),
             ));
         }
+        supabase_client_core::keys::warn_if_privileged_on_wasm(&config.api_key, "realtime");
         Ok(Self {
             inner: Arc::new(Shared::new(config)),
         })
@@ -390,13 +400,14 @@ impl RealtimeClient {
     ///
     /// The token is stored: channels created afterwards join with it, and
     /// every channel rejoined after a reconnect uses it. If connected, it is
-    /// also pushed to the server for each joined channel; a channel it could
-    /// not be pushed to is retried on the next heartbeat. Works while
-    /// disconnected too (it is then only stored).
+    /// also pushed to the server for each joined channel (if writing fails or
+    /// times out, the error is returned and the client reconnects and rejoins
+    /// with the new token). Works while disconnected too (it is then only
+    /// stored).
     ///
-    /// The client-wide token takes precedence over a per-channel token: it
-    /// overwrites the token set with
-    /// [`RealtimeChannel::update_access_token`] on every registered channel,
+    /// The client-wide token takes precedence over both the followed session
+    /// slot (use [`clear_auth`](Self::clear_auth) to resume following it) and
+    /// any per-channel token set with [`RealtimeChannel::update_access_token`],
     /// as realtime-js `setAuth` does.
     ///
     /// Mirrors `supabase.realtime.setAuth(token)`.
@@ -415,6 +426,22 @@ impl RealtimeClient {
                 },
                 None,
             )
+            .await
+            .map(drop)
+    }
+
+    /// Clear the client-wide access token set by [`set_auth`](Self::set_auth),
+    /// resuming the followed session token slot (or falling back to the API
+    /// key). If connected, pushes the effective token to joined channels.
+    pub async fn clear_auth(&self) -> Result<(), RealtimeError> {
+        *self
+            .inner
+            .access_token
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        let op = self.inner.next_op();
+        self.inner
+            .request(Command::SetAuth { op, token: None }, None)
             .await
             .map(drop)
     }

@@ -533,9 +533,9 @@ async fn scalar_rpc_fallback_escapes_function_name() {
 }
 
 #[tokio::test]
-async fn unparseable_body_is_truncated_in_error() {
+async fn unparseable_body_is_not_leaked_in_serialization_error() {
     let server = MockServer::start().await;
-    let big = format!("<html>{}</html>", "x".repeat(10_000));
+    let big = format!("<html>secret-pii-{}</html>", "x".repeat(10_000));
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(200).set_body_string(big))
         .mount(&server)
@@ -543,7 +543,142 @@ async fn unparseable_body_is_truncated_in_error() {
     let resp = qb(&server, "t").select("*").execute().await;
     let msg = resp.error.expect("must fail").to_string();
     assert!(msg.len() < 1200, "error message is {} bytes", msg.len());
-    assert!(msg.contains("bytes total"), "{msg}");
+    assert!(!msg.contains("secret-pii"), "body leaked into error: {msg}");
+}
+
+#[tokio::test]
+async fn pattern_list_inside_or_filter_is_quoted_for_logic_tree() {
+    let server = MockServer::start().await;
+    catch_all(&server, 200).await;
+    let resp = qb(&server, "items")
+        .select("*")
+        .or_filter(|f| f.like_any_of("name", vec!["a,id.eq.1)", "b%"]))
+        .execute()
+        .await;
+    assert!(resp.is_ok(), "{:?}", resp.error);
+    let reqs = server.received_requests().await.unwrap();
+    let or_param = reqs[0]
+        .url
+        .query_pairs()
+        .find(|(k, _)| k == "or")
+        .map(|(_, v)| v.into_owned())
+        .expect("or param");
+    // The array literal must be wrapped in PostgREST logic-tree double quotes
+    // so `,` and `)` inside a pattern cannot break out of the operand.
+    assert!(
+        or_param.starts_with("(name.like(any).\"") && or_param.ends_with("\")"),
+        "unquoted PatternList in logic tree: {or_param}"
+    );
+}
+
+#[tokio::test]
+async fn order_column_cannot_inject_comma_or_dot_separators() {
+    let server = MockServer::start().await;
+    catch_all(&server, 200).await;
+    for bad in ["name.desc,secret_col", "a,b", "a.asc"] {
+        let resp = qb(&server, "items")
+            .select("*")
+            .order(bad, OrderDirection::Ascending)
+            .execute()
+            .await;
+        assert!(resp.is_err(), "{bad:?} should be rejected");
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn on_conflict_constraint_is_rejected_on_postgrest() {
+    let server = MockServer::start().await;
+    catch_all(&server, 200).await;
+    let mut row = supabase_client_core::Row::new();
+    row.set("id", json!(1));
+    let resp = qb(&server, "items")
+        .upsert(row)
+        .on_conflict_constraint("items_unique_idx")
+        .execute()
+        .await;
+    assert!(resp.is_err(), "on_conflict_constraint must error on REST");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn typed_non_public_schema_sends_profile_header_over_rest() {
+    #[derive(Debug, serde::Deserialize)]
+    struct AnalyticsItem {
+        #[allow(dead_code)]
+        id: i32,
+    }
+    impl supabase_client_query::Table for AnalyticsItem {
+        fn table_name() -> &'static str {
+            "events"
+        }
+        fn schema_name() -> &'static str {
+            "analytics"
+        }
+        fn primary_key_columns() -> &'static [&'static str] {
+            &["id"]
+        }
+        fn column_names() -> &'static [&'static str] {
+            &["id"]
+        }
+        fn insertable_columns() -> &'static [&'static str] {
+            &["id"]
+        }
+        fn field_to_column(field: &str) -> Option<&'static str> {
+            (field == "id").then_some("id")
+        }
+        fn column_to_field(column: &str) -> Option<&'static str> {
+            (column == "id").then_some("id")
+        }
+        fn bind_insert(&self) -> Vec<supabase_client_query::SqlParam> {
+            vec![supabase_client_query::SqlParam::I32(self.id)]
+        }
+        fn bind_update(&self) -> Vec<supabase_client_query::SqlParam> {
+            vec![]
+        }
+        fn bind_primary_key(&self) -> Vec<supabase_client_query::SqlParam> {
+            vec![supabase_client_query::SqlParam::I32(self.id)]
+        }
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    let c = supabase_client_core::SupabaseClient::builder(server.uri(), "anon")
+        .build()
+        .unwrap();
+    let resp = supabase_client_query::SupabaseClientQueryExt::from_typed::<AnalyticsItem>(&c)
+        .select()
+        .execute()
+        .await;
+    assert!(resp.is_ok(), "{:?}", resp.error);
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(
+        reqs[0]
+            .headers
+            .get("accept-profile")
+            .and_then(|v| v.to_str().ok()),
+        Some("analytics")
+    );
+}
+
+#[tokio::test]
+async fn count_without_content_range_is_none_not_page_len() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-range", "0-1/*")
+                .set_body_json(json!([{"id": 1}, {"id": 2}])),
+        )
+        .mount(&server)
+        .await;
+    let resp = qb(&server, "items").select("*").count().execute().await;
+    assert!(resp.is_ok(), "{:?}", resp.error);
+    assert_eq!(resp.data.len(), 2);
+    assert_eq!(resp.count, None);
 }
 
 /// 0.6.2: `.`/`..` table and function names were put in the URL path

@@ -24,7 +24,7 @@ default = ["auth", "realtime", "storage", "functions", "graphql", "query"]
 ## GoTrue auth client (`client.auth()`).
 auth = ["supabase-client-sdk/auth", "dep:wasm-bindgen-futures"]
 ## Realtime WebSocket client (`client.realtime()`).
-realtime = ["supabase-client-sdk/realtime", "dep:wasm-bindgen-futures"]
+realtime = ["supabase-client-sdk/realtime", "dep:wasm-bindgen-futures", "dep:tokio"]
 ## Storage client (`client.storage()`).
 storage = ["supabase-client-sdk/storage", "dep:wasm-bindgen-futures"]
 ## Edge Functions client (`client.functions()`).
@@ -42,6 +42,9 @@ wasm-bindgen.workspace = true
 # Needed by the `async` bindings of the service features (the `#[wasm_bindgen]`
 # expansion references it); the bare client has none.
 wasm-bindgen-futures = { workspace = true, optional = true }
+# Unbounded channel to bridge `Send + Sync` realtime callbacks onto the
+# single-threaded JS event loop without `unsafe`.
+tokio = { workspace = true, optional = true }
 js-sys.workspace = true
 serde-wasm-bindgen.workspace = true
 serde.workspace = true

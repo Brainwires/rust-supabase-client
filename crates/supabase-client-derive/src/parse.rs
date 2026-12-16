@@ -132,11 +132,23 @@ impl TableAttrs {
                 if meta.path.is_ident("name") {
                     let _eq: Token![=] = meta.input.parse()?;
                     let lit: LitStr = meta.input.parse()?;
+                    if lit.value().trim().is_empty() {
+                        return Err(syn::Error::new(
+                            lit.span(),
+                            "#[table(name = ...)] must not be empty",
+                        ));
+                    }
                     name = Some(lit.value());
                     Ok(())
                 } else if meta.path.is_ident("schema") {
                     let _eq: Token![=] = meta.input.parse()?;
                     let lit: LitStr = meta.input.parse()?;
+                    if lit.value().trim().is_empty() {
+                        return Err(syn::Error::new(
+                            lit.span(),
+                            "#[table(schema = ...)] must not be empty",
+                        ));
+                    }
                     schema = Some(lit.value());
                     Ok(())
                 } else if meta.path.is_ident("rename_all") {
@@ -253,22 +265,37 @@ impl FieldAttrs {
                         .get_ident()
                         .map_or_else(Span::call_site, Ident::span),
                 );
-                // Check for #[primary_key(auto_generate)]
-                if let Meta::List(_) = &attr.meta {
-                    attr.parse_nested_meta(|meta| {
-                        if meta.path.is_ident("auto_generate") {
-                            auto_generate = true;
-                            Ok(())
-                        } else {
-                            Err(meta.error("expected `auto_generate`"))
-                        }
-                    })?;
+                // Check for #[primary_key(auto_generate)]; reject #[primary_key = ...].
+                match &attr.meta {
+                    Meta::Path(_) => {}
+                    Meta::List(_) => {
+                        attr.parse_nested_meta(|meta| {
+                            if meta.path.is_ident("auto_generate") {
+                                auto_generate = true;
+                                Ok(())
+                            } else {
+                                Err(meta.error("expected `auto_generate`"))
+                            }
+                        })?;
+                    }
+                    Meta::NameValue(_) => {
+                        return Err(syn::Error::new_spanned(
+                            attr,
+                            "expected `#[primary_key]` or `#[primary_key(auto_generate)]`",
+                        ));
+                    }
                 }
             } else if attr.path().is_ident("column") {
                 attr.parse_nested_meta(|meta| {
                     if meta.path.is_ident("name") {
                         let _eq: Token![=] = meta.input.parse()?;
                         let lit: LitStr = meta.input.parse()?;
+                        if lit.value().trim().is_empty() {
+                            return Err(syn::Error::new(
+                                lit.span(),
+                                "#[column(name = ...)] must not be empty",
+                            ));
+                        }
                         column_name = Some((lit.value(), lit.span()));
                         Ok(())
                     } else if meta.path.is_ident("skip") {

@@ -2296,6 +2296,19 @@ async fn config_and_connect_errors() {
         c.connect().await,
         Err(RealtimeError::InvalidConfig(m)) if m.contains("header value")
     ));
+    // Reserved WebSocket handshake headers cannot be overridden.
+    for reserved in ["Host", "Upgrade", "Connection", "Sec-WebSocket-Key"] {
+        let mut cfg = config_for(port);
+        cfg.headers.insert(reserved.into(), "evil".into());
+        let c = RealtimeClient::with_config(cfg).unwrap();
+        assert!(
+            matches!(
+                c.connect().await,
+                Err(RealtimeError::InvalidConfig(m)) if m.contains("reserved")
+            ),
+            "{reserved}"
+        );
+    }
 
     // Refused connection, then a working one on the same client.
     let tmp = TcpListener::bind("127.0.0.1:0").await.unwrap();

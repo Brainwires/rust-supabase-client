@@ -24,7 +24,7 @@ default = ["rustls", "jwt-verify"]
 ## Without it `get_claims` always validates the token through `GET /user`.
 jwt-verify = ["dep:rsa", "dep:p256", "dep:ed25519-dalek"]
 ## `FileStore`: a JSON-file `SessionStore` for CLIs and desktop apps (native only).
-file-store = ["dep:tempfile"]
+file-store = ["dep:tempfile", "dep:libc"]
 ## TLS via rustls (aws-lc-rs crypto, OS trust store). No OpenSSL needed.
 rustls = ["reqwest/rustls", "supabase-client-core/rustls"]
 ## TLS via the platform library (OpenSSL on Linux, SChannel, Secure Transport).
@@ -55,6 +55,10 @@ ed25519-dalek = { version = "3", default-features = false, optional = true }
 tokio = { workspace = true, features = ["rt", "time"] }
 # `FileStore` writes through an exclusively created, randomly named temp file.
 tempfile = { version = "3", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+# `O_NOFOLLOW` when opening the `FileStore` lock and session files on Unix.
+libc = { version = "0.2", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # `LocalStorageStore` (window.localStorage) and cross-tab mode: the

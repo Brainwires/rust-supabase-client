@@ -432,14 +432,26 @@ impl AuthClient {
         options: AuthClientOptions,
         http: Option<HttpClient>,
     ) -> Result<Self, AuthError> {
-        let base = supabase_url.trim_end_matches('/');
-        let base_url = Url::parse(&format!("{}/auth/v1", base))?;
-        if base_url.cannot_be_a_base() {
+        let parsed_input = Url::parse(supabase_url)?;
+        if parsed_input.cannot_be_a_base() {
             return Err(AuthError::InvalidConfig(format!(
                 "supabase_url cannot be used as a base URL: {}",
                 supabase_url
             )));
         }
+        if !matches!(parsed_input.scheme(), "http" | "https") {
+            return Err(AuthError::InvalidConfig(format!(
+                "supabase_url must use http or https: {}",
+                supabase_url
+            )));
+        }
+        if parsed_input.query().is_some() || parsed_input.fragment().is_some() {
+            return Err(AuthError::InvalidConfig(
+                "supabase_url must not contain a query string or fragment".to_string(),
+            ));
+        }
+        let base = supabase_url.trim_end_matches('/');
+        let base_url = Url::parse(&format!("{}/auth/v1", base))?;
         supabase_client_core::keys::warn_if_privileged_on_wasm(api_key, "auth");
 
         let mut default_headers = HeaderMap::new();
@@ -706,7 +718,7 @@ impl AuthClient {
                 let session = Session {
                     access_token: access_token.to_string(),
                     refresh_token: refresh_token.to_string(),
-                    expires_in: exp - now,
+                    expires_in: exp.saturating_sub(now),
                     expires_at: Some(exp),
                     token_type: "bearer".to_string(),
                     user,
@@ -2208,10 +2220,25 @@ impl AuthClient {
     ///   token is validated by GoTrue through `GET /user`, which rejects
     ///   tampered or revoked tokens.
     ///
+    /// Note: like `supabase-js`, this method verifies the signature, `exp` and
+    /// `nbf`, but does **not** enforce `iss`, `aud`, `role`, or `sub` — check
+    /// those claims in your application or use
+    /// [`get_claims_with_options`](Self::get_claims_with_options).
+    ///
     /// For an unverified decode use
     /// [`decode_claims_unverified`](Self::decode_claims_unverified).
     pub async fn get_claims(&self, jwt: Option<&str>) -> Result<VerifiedClaims, AuthError> {
-        self.get_claims_impl(jwt, None).await
+        self.get_claims_impl(jwt, None, None).await
+    }
+
+    /// Like [`get_claims`](Self::get_claims), plus expected `iss` / `aud`
+    /// checks from [`JwtVerifyOptions`](crate::JwtVerifyOptions).
+    pub async fn get_claims_with_options(
+        &self,
+        jwt: Option<&str>,
+        options: &jwt::JwtVerifyOptions,
+    ) -> Result<VerifiedClaims, AuthError> {
+        self.get_claims_impl(jwt, None, Some(options)).await
     }
 
     /// Like [`get_claims`](Self::get_claims), but verify against the given
@@ -2223,18 +2250,34 @@ impl AuthClient {
     /// [`AuthError::InvalidToken`]. The project's JWKS is never fetched. As
     /// with `get_claims`, `HS*` tokens and tokens without a `kid` are
     /// validated by GoTrue through `GET /user`.
+    ///
+    /// Does not enforce `iss` or `aud`; use
+    /// [`get_claims_with_keys_and_options`](Self::get_claims_with_keys_and_options)
+    /// to require them.
     pub async fn get_claims_with_keys(
         &self,
         jwt: Option<&str>,
         keys: &JwksResponse,
     ) -> Result<VerifiedClaims, AuthError> {
-        self.get_claims_impl(jwt, Some(keys)).await
+        self.get_claims_impl(jwt, Some(keys), None).await
+    }
+
+    /// Like [`get_claims_with_keys`](Self::get_claims_with_keys), plus
+    /// expected `iss` / `aud` checks from [`JwtVerifyOptions`](crate::JwtVerifyOptions).
+    pub async fn get_claims_with_keys_and_options(
+        &self,
+        jwt: Option<&str>,
+        keys: &JwksResponse,
+        options: &jwt::JwtVerifyOptions,
+    ) -> Result<VerifiedClaims, AuthError> {
+        self.get_claims_impl(jwt, Some(keys), Some(options)).await
     }
 
     async fn get_claims_impl(
         &self,
         jwt: Option<&str>,
         pinned: Option<&JwksResponse>,
+        options: Option<&jwt::JwtVerifyOptions>,
     ) -> Result<VerifiedClaims, AuthError> {
         let token = match jwt {
             Some(token) => token.to_string(),
@@ -2247,6 +2290,9 @@ impl AuthClient {
         };
         let decoded = jwt::decode_jwt(&token)?;
         jwt::validate_times(&decoded.claims, now_secs())?;
+        if let Some(opts) = options {
+            jwt::validate_options(&decoded.claims, opts)?;
+        }
 
         let alg = decoded.header.alg.clone();
         let kid = decoded.header.kid.clone();
@@ -2264,7 +2310,7 @@ impl AuthClient {
         #[cfg(feature = "jwt-verify")]
         if let (None, Some(alg), Some(kid)) = (pinned, alg.as_deref(), kid.as_deref()) {
             if jwt::is_locally_verifiable(alg) {
-                if let Some(jwk) = self.find_jwk(kid).await? {
+                if let Some(jwk) = self.find_jwk(kid, alg).await? {
                     jwt::verify_signature(
                         alg,
                         &jwk,
@@ -2299,10 +2345,8 @@ impl AuthClient {
                     decoded.header.alg
                 )));
             }
-            let jwk = keys
-                .keys
-                .iter()
-                .find(|k| k.kid.as_deref() == Some(kid))
+            let jwk = select_signing_jwk(&keys.keys, kid, alg)
+                .or_else(|| keys.keys.iter().find(|k| k.kid.as_deref() == Some(kid)))
                 .ok_or_else(|| {
                     AuthError::InvalidToken(format!(
                         "JWT kid {} is not one of the pinned keys",
@@ -2331,8 +2375,12 @@ impl AuthClient {
     /// never held across the request; callers that waited for another
     /// caller's fetch re-check the cache instead of fetching again.
     #[cfg(feature = "jwt-verify")]
-    async fn find_jwk(&self, kid: &str) -> Result<Option<Jwk>, AuthError> {
-        let find = |keys: &[Jwk]| keys.iter().find(|k| k.kid.as_deref() == Some(kid)).cloned();
+    async fn find_jwk(&self, kid: &str, alg: &str) -> Result<Option<Jwk>, AuthError> {
+        let find = |keys: &[Jwk]| {
+            select_signing_jwk(keys, kid, alg)
+                .or_else(|| keys.iter().find(|k| k.kid.as_deref() == Some(kid)))
+                .cloned()
+        };
         let lookup = |state: &JwksState, now: i64| {
             state
                 .cache
@@ -2390,7 +2438,24 @@ impl AuthClient {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
 
+/// Prefer a JWK with matching `kid` that is explicitly usable for verifying
+/// signatures with `alg` (`use` absent or `"sig"`, `key_ops` absent or
+/// containing `"verify"`, `alg` absent or equal to `alg`).
+#[cfg(feature = "jwt-verify")]
+fn select_signing_jwk<'a>(keys: &'a [Jwk], kid: &str, alg: &str) -> Option<&'a Jwk> {
+    keys.iter().find(|k| {
+        k.kid.as_deref() == Some(kid)
+            && k.use_.as_deref().is_none_or(|u| u == "sig")
+            && k.key_ops
+                .as_ref()
+                .is_none_or(|ops| ops.iter().any(|op| op == "verify"))
+            && k.alg.as_deref().is_none_or(|a| a == alg)
+    })
+}
+
+impl AuthClient {
     /// Decode the claims of a JWT **without verifying its signature or
     /// expiry**.
     ///

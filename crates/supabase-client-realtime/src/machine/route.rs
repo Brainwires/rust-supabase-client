@@ -179,6 +179,15 @@ impl Machine {
             .get_mut(&id)
             .expect("routed to a registered channel");
         if sm.presence_join_ref.is_none() || sm.presence_join_ref != sm.join_ref {
+            const MAX_PENDING_DIFFS: usize = 1024;
+            if sm.pending_diffs.len() >= MAX_PENDING_DIFFS {
+                warn!(
+                    topic = %sm.topic,
+                    limit = MAX_PENDING_DIFFS,
+                    "Pending presence_diff buffer full; dropping diff"
+                );
+                return;
+            }
             trace!(topic = %sm.topic, "Presence diff before the join's state; buffered");
             sm.pending_diffs.push(diff);
             return;

@@ -113,6 +113,39 @@ fn decode_payload(part: &str) -> Result<JsonValue, AuthError> {
     Ok(claims)
 }
 
+/// Additional claim checks for
+/// [`AuthClient::get_claims_with_options`](crate::AuthClient::get_claims_with_options)
+/// and
+/// [`AuthClient::get_claims_with_keys_and_options`](crate::AuthClient::get_claims_with_keys_and_options).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct JwtVerifyOptions {
+    /// Expected `iss` (issuer) claim, e.g. `"https://<project>.supabase.co/auth/v1"`.
+    pub issuer: Option<String>,
+    /// Expected `aud` (audience) claim, e.g. `"authenticated"`. Matches either
+    /// a string `aud` or an array `aud` containing this value (RFC 7519 §4.1.3).
+    pub audience: Option<String>,
+}
+
+impl JwtVerifyOptions {
+    /// Create empty options (only `exp`, `nbf`, and signature are checked).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Require the token's `iss` claim to equal `issuer`.
+    pub fn issuer(mut self, issuer: impl Into<String>) -> Self {
+        self.issuer = Some(issuer.into());
+        self
+    }
+
+    /// Require the token's `aud` claim to match `audience`.
+    pub fn audience(mut self, audience: impl Into<String>) -> Self {
+        self.audience = Some(audience.into());
+        self
+    }
+}
+
 /// Check `exp` (required) and `nbf` (optional) against `now`, with
 /// [`JWT_LEEWAY_SECS`] of tolerance.
 pub(crate) fn validate_times(claims: &JsonValue, now: i64) -> Result<(), AuthError> {
@@ -125,9 +158,44 @@ pub(crate) fn validate_times(claims: &JsonValue, now: i64) -> Result<(), AuthErr
     if exp.saturating_add(JWT_LEEWAY_SECS) <= now {
         return Err(AuthError::InvalidToken("JWT has expired".to_string()));
     }
-    if let Some(nbf) = claims.get("nbf").and_then(JsonValue::as_i64) {
-        if nbf.saturating_sub(JWT_LEEWAY_SECS) > now {
-            return Err(AuthError::InvalidToken("JWT is not valid yet".to_string()));
+    if let Some(raw_nbf) = claims.get("nbf") {
+        if !raw_nbf.is_null() {
+            let nbf = raw_nbf
+                .as_i64()
+                .ok_or_else(|| AuthError::InvalidToken("Invalid nbf claim".to_string()))?;
+            if nbf.saturating_sub(JWT_LEEWAY_SECS) > now {
+                return Err(AuthError::InvalidToken("JWT is not valid yet".to_string()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate optional `iss` and `aud` expectations from [`JwtVerifyOptions`].
+pub(crate) fn validate_options(
+    claims: &JsonValue,
+    options: &JwtVerifyOptions,
+) -> Result<(), AuthError> {
+    if let Some(expected_iss) = &options.issuer {
+        let actual = claims.get("iss").and_then(JsonValue::as_str);
+        if actual != Some(expected_iss.as_str()) {
+            return Err(AuthError::InvalidToken(
+                "JWT issuer (iss) does not match expected issuer".to_string(),
+            ));
+        }
+    }
+    if let Some(expected_aud) = &options.audience {
+        let matches = match claims.get("aud") {
+            Some(JsonValue::String(s)) => s == expected_aud,
+            Some(JsonValue::Array(arr)) => arr
+                .iter()
+                .any(|v| v.as_str() == Some(expected_aud.as_str())),
+            _ => false,
+        };
+        if !matches {
+            return Err(AuthError::InvalidToken(
+                "JWT audience (aud) does not match expected audience".to_string(),
+            ));
         }
     }
     Ok(())
@@ -379,6 +447,52 @@ mod tests {
                 "{m}"
             );
         }
+    }
+
+    #[test]
+    fn non_integer_nbf_is_rejected_and_options_check_iss_and_aud() {
+        // Non-integer nbf must not silently bypass nbf enforcement.
+        for bad_nbf in [
+            serde_json::json!({"exp": 2000, "nbf": "9999999999"}),
+            serde_json::json!({"exp": 2000, "nbf": 9999999999.5}),
+            serde_json::json!({"exp": 2000, "nbf": true}),
+        ] {
+            assert!(
+                matches!(
+                    validate_times(&bad_nbf, 1000),
+                    Err(AuthError::InvalidToken(_))
+                ),
+                "{bad_nbf}"
+            );
+        }
+        // Absent or null nbf is allowed.
+        assert!(validate_times(&serde_json::json!({"exp": 2000, "nbf": null}), 1000).is_ok());
+
+        // iss & aud checks
+        let claims = serde_json::json!({
+            "iss": "https://proj.supabase.co/auth/v1",
+            "aud": "authenticated"
+        });
+        assert!(validate_options(
+            &claims,
+            &JwtVerifyOptions::new()
+                .issuer("https://proj.supabase.co/auth/v1")
+                .audience("authenticated")
+        )
+        .is_ok());
+        assert!(validate_options(
+            &claims,
+            &JwtVerifyOptions::new().issuer("https://other.supabase.co/auth/v1")
+        )
+        .is_err());
+        assert!(
+            validate_options(&claims, &JwtVerifyOptions::new().audience("service_role")).is_err()
+        );
+        // Array aud per RFC 7519 §4.1.3.
+        let arr_aud = serde_json::json!({"aud": ["other", "authenticated"]});
+        assert!(
+            validate_options(&arr_aud, &JwtVerifyOptions::new().audience("authenticated")).is_ok()
+        );
     }
 
     #[test]

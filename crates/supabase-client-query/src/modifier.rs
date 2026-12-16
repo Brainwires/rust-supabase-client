@@ -10,7 +10,7 @@ pub trait Modifiable: Sized {
 
     /// Order by a column.
     fn order(mut self, column: &str, direction: OrderDirection) -> Self {
-        if let Err(e) = validate_column_name(column) {
+        if let Err(e) = validate_order_column(column) {
             self.parts_mut()
                 .filters
                 .push(FilterCondition::Invalid(format!(
@@ -33,7 +33,7 @@ pub trait Modifiable: Sized {
         direction: OrderDirection,
         nulls: NullsPosition,
     ) -> Self {
-        if let Err(e) = validate_column_name(column) {
+        if let Err(e) = validate_order_column(column) {
             self.parts_mut()
                 .filters
                 .push(FilterCondition::Invalid(format!(
@@ -57,8 +57,17 @@ pub trait Modifiable: Sized {
         self
     }
 
-    /// Limit the number of rows returned.
+    /// Limit the number of rows returned. A negative `count` makes `execute()`
+    /// fail with a query-builder error.
     fn limit(mut self, count: i64) -> Self {
+        if count < 0 {
+            self.parts_mut()
+                .filters
+                .push(FilterCondition::Invalid(format!(
+                    "limit must be non-negative, got {count}"
+                )));
+            return self;
+        }
         self.parts_mut().limit = Some(count);
         self
     }
@@ -108,6 +117,14 @@ pub trait Modifiable: Sized {
     fn limit_referenced(mut self, referenced_table: &str, count: i64) -> Self {
         if let Err(msg) = check_referenced_table(referenced_table, "limit_referenced") {
             self.parts_mut().filters.push(FilterCondition::Invalid(msg));
+            return self;
+        }
+        if count < 0 {
+            self.parts_mut()
+                .filters
+                .push(FilterCondition::Invalid(format!(
+                    "limit_referenced must be non-negative, got {count}"
+                )));
             return self;
         }
         set_referenced(
@@ -183,6 +200,20 @@ pub(crate) fn range_limit(from: i64, to: i64) -> Result<i64, String> {
         .ok_or_else(|| format!("Invalid range({from}, {to}): the range length overflows"))
 }
 
+/// Validate an `order` column name: must pass [`validate_column_name`] and
+/// must not contain PostgREST `order=` separators (`,` or `.`), which would
+/// inject additional sort clauses or override the sort direction.
+fn validate_order_column(column: &str) -> Result<(), supabase_client_core::SupabaseError> {
+    validate_column_name(column)?;
+    if column.contains([',', '.']) {
+        return Err(supabase_client_core::SupabaseError::query_builder(format!(
+            "order column {:?} must not contain `,` or `.`",
+            column
+        )));
+    }
+    Ok(())
+}
+
 /// Validate a referenced (embedded) table name used as a query-parameter
 /// prefix.
 pub(crate) fn check_referenced_table(table: &str, method: &str) -> Result<(), String> {
@@ -205,7 +236,7 @@ fn push_referenced_order<M: Modifiable>(
     nulls: Option<NullsPosition>,
 ) -> M {
     let check = check_referenced_table(referenced_table, "order_referenced").and_then(|_| {
-        validate_column_name(column)
+        validate_order_column(column)
             .map_err(|e| format!("Invalid column name in order_referenced: {e}"))
     });
     if let Err(msg) = check {

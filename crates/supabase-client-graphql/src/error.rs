@@ -39,7 +39,7 @@ impl std::fmt::Display for GraphqlApiError {
 pub enum GraphqlError {
     /// HTTP transport error from reqwest.
     #[error("HTTP error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(#[source] reqwest::Error),
 
     /// The GraphQL response contained one or more errors in the `errors` array.
     #[error("GraphQL errors: {}", format_errors(.0))]
@@ -70,6 +70,12 @@ pub enum GraphqlError {
     /// URL parsing error.
     #[error("URL parse error: {0}")]
     UrlParse(#[from] url::ParseError),
+}
+
+impl From<reqwest::Error> for GraphqlError {
+    fn from(e: reqwest::Error) -> Self {
+        Self::Http(e.without_url())
+    }
 }
 
 fn format_errors(errors: &[GraphqlApiError]) -> String {

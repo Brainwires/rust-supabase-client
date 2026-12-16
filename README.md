@@ -341,7 +341,7 @@ let response = auth.sign_up_with_email("user@example.com", "password123").await?
 
 // Sign in
 let session = auth.sign_in_with_password_email("user@example.com", "password123").await?;
-println!("Access token: {}", session.access_token);
+println!("Signed in as user: {}", session.user.id);
 
 // Get current user
 let user = auth.get_user(&session.access_token).await?;
@@ -826,11 +826,13 @@ The WASM bindings expose a thin, JS-friendly wrapper around the full Rust SDK. M
 
 | Method | Description |
 |--------|-------------|
-| `new WasmSupabaseClient(url, key)` | Create a new client |
-| `fromSelect(table, columns)` | SELECT query — returns rows |
-| `fromInsert(table, data)` | INSERT a single row (object) |
-| `fromUpdate(table, data, column, value)` | UPDATE rows matching `column = value` |
-| `fromDelete(table, column, value)` | DELETE rows matching `column = value` |
+| `new WasmSupabaseClient(url, key)` / `withOptions(url, key, options)` | Create a new client |
+| `from(table)` | Fluent PostgREST query builder (`select`, `insert`, `upsert`, `update`, `delete` + filters/modifiers + `execute()`) |
+| `rpc(fnName, params?, options?)` | Call a Postgres function (returns a filterable/modifiable builder) |
+| `fromSelect(table, columns)` | Shorthand SELECT query — returns rows |
+| `fromInsert(table, data)` | Shorthand INSERT of a single row (object) |
+| `fromUpdate(table, data, column, value)` | Shorthand UPDATE rows matching `column = value` |
+| `fromDelete(table, column, value)` | Shorthand DELETE rows matching `column = value` |
 | `setAccessToken(token)` / `getAccessToken()` | Set or read the shared user JWT |
 | `auth()` | Get the `WasmAuthClient` |
 | `realtime()` | Get the `WasmRealtimeClient` |
@@ -847,40 +849,47 @@ Every `auth()`, `realtime()`, ... call returns a handle to the same sub-client, 
 | `signUp(email, password)` | Email/password sign-up — resolves to `{ user, session }` |
 | `signInWithPassword(email, password)` | Email/password sign-in — resolves to the session |
 | `signInAnonymously()` | Anonymous sign-in — resolves to the session |
-| `signInWithOtp(email)` | Send a magic link / OTP email |
-| `getSession()` | Current session (refreshed first if it is about to expire), or `null` |
+| `signInWithOtp(email)` / `verifyOtp(params, options?)` | Send and verify magic link / email / SMS OTPs |
+| `getSession()` / `initialize()` | Current session (refreshed first if about to expire), or `null` |
 | `setSession({ access_token, refresh_token })` | Validate saved tokens with GoTrue and store the session |
 | `refreshSession()` | Refresh the current session |
 | `signOut()` | Sign out the current user |
-| `getUser(accessToken?)` | Fetch the user for a token, or for the current session |
-| `resetPasswordForEmail(email)` | Send a password reset email |
-| `getOAuthUrl(provider)` | OAuth sign-in URL (`"github"`, `"google"`, etc.) — async |
+| `getUser(accessToken?)` / `updateUser(attrs, options?)` | Fetch or update the signed-in user |
+| `onAuthStateChange(callback)` | Subscribe to auth events (`INITIAL_SESSION`, `SIGNED_IN`, `SIGNED_OUT`, ...) |
+| `startAutoRefresh()` / `stopAutoRefresh()` / `isAutoRefreshRunning()` | Control background token refresh |
+| `resetPasswordForEmail(email, options?)` | Send a password reset email |
+| `getOAuthUrl(provider, options?)` / `exchangeCodeForSession(code, verifier?)` | OAuth sign-in URL and PKCE code exchange |
 
-**`WasmRealtimeClient`** — WebSocket realtime
+**`WasmRealtimeClient`** / **`WasmRealtimeChannelBuilder`** / **`WasmRealtimeChannel`** — WebSocket realtime
 
 | Method | Description |
 |--------|-------------|
-| `connect()` | Connect to the Realtime server |
-| `disconnect()` | Disconnect from the Realtime server |
-| `isConnected()` | Check connection status |
-| `setAuth(token)` | Use a different access token |
+| `connect()` / `disconnect()` / `isConnected()` | Manage the WebSocket connection |
+| `setAuth(token)` / `clearAuth()` | Override or reset the realtime access token |
+| `channel(name, options?)` | Create a channel builder (`onBroadcast`, `onPostgresChanges`, `onPresenceSync`, `onPresenceJoin`, `onPresenceLeave`, `onSystem`, `subscribe`) |
+| `sendBroadcast(event, payload)` / `httpSend(event, payload)` | Send broadcast messages on a channel (WS or HTTP) |
+| `track(payload)` / `untrack()` / `presenceState()` | Track and read channel presence state |
+| `updateAccessToken(token)` / `unsubscribe()` | Refresh a channel token or leave the channel |
+| `removeChannel(channel)` / `removeAllChannels()` / `channels()` | Manage registered channels on the client |
+| `broadcast(topic, event, payload)` | One-off HTTP broadcast without joining a channel |
 
 **`WasmStorageClient`** / **`WasmStorageBucket`** — object storage
 
 | Method | Description |
 |--------|-------------|
 | `listBuckets()`, `getBucket(id)`, `createBucket(id, options)`, `updateBucket(id, options)`, `emptyBucket(id)`, `deleteBucket(id)` | Bucket management |
+| `setAuth(token)` / `clearAuth()` | Override the token for this client |
 | `from(bucket)` | Get a `WasmStorageBucket` |
-| `upload(path, data, options)`, `update(...)`, `download(path)` | Upload/replace (`Uint8Array`) and download (resolves to a `Uint8Array`) |
-| `list(path, options)`, `exists(path)`, `move(from, to)`, `copy(from, to)`, `remove(paths)` | File operations |
-| `createSignedUrl(path, expiresIn)`, `createSignedUrls(paths, expiresIn)`, `getPublicUrl(path)` | Signed and public URLs |
-| `createSignedUploadUrl(path)`, `uploadToSignedUrl(path, token, data, options)` | Signed uploads |
+| `upload(path, data, options)`, `update(...)`, `download(path, options?)` | Upload/replace (`Uint8Array`) and download (with optional image transforms) |
+| `list(path, options)`, `listV2(options?)`, `info(path, options?)`, `exists(path)`, `move(from, to)`, `copy(from, to)`, `remove(paths)` | File operations |
+| `createSignedUrl(path, expiresIn, options?)`, `createSignedUrls(paths, expiresIn, options?)`, `getPublicUrl(path, options?)`, `tryGetPublicUrl(path, options?)` | Signed and public URLs |
+| `createSignedUploadUrl(path, options?)`, `uploadToSignedUrl(path, token, data, options)` | Signed uploads |
 
 **`WasmFunctionsClient`** — edge functions
 
 | Method | Description |
 |--------|-------------|
-| `invoke(functionName, { body, headers, method, region })` | Invoke a function; JSON responses come back parsed, text as a string, anything else as a `Uint8Array` |
+| `invoke(functionName, { body, headers, method, region, timeout })` | Invoke a function; JSON responses come back parsed, text as a string, anything else as a `Uint8Array` |
 | `setAuth(token)` / `clearAuth()` | Override the token for this client |
 
 **`WasmGraphqlClient`** — pg_graphql
@@ -892,7 +901,7 @@ Every `auth()`, `realtime()`, ... call returns a handle to the same sub-client, 
 
 ### Session persistence (browsers)
 
-Since 0.6.0 a browser session persists to `localStorage` by default (like supabase-js `createClient`) and is synced across tabs through a `BroadcastChannel`; without `localStorage` (Node.js, workers) it stays in memory. Tune it with `WasmSupabaseClient.withOptions(url, key, { auth: { persistSession, autoRefreshToken, crossTab } })`: `persistSession: false` keeps the session in memory, `autoRefreshToken: false` turns off background refresh, and `crossTab` defaults to on when the session is persisted in `localStorage`. See [`crates/supabase-client-wasm/README.md`](crates/supabase-client-wasm/README.md#session-persistence-and-cross-tab-sync).
+Since 0.6.0 a browser session persists to `localStorage` by default (like supabase-js `createClient`) and is synced across tabs through a `BroadcastChannel`; without `localStorage` (Node.js, workers) it stays in memory. On browser construction, the persisted session is loaded eagerly so immediate queries, storage, functions, GraphQL and realtime calls run as the signed-in user without requiring a prior `client.auth()` call. Tune it with `WasmSupabaseClient.withOptions(url, key, { auth: { persistSession, autoRefreshToken, crossTab } })`: `persistSession: false` keeps the session in memory, `autoRefreshToken: false` turns off background refresh, and `crossTab` defaults to on when the session is persisted in `localStorage`. See [`crates/supabase-client-wasm/README.md`](crates/supabase-client-wasm/README.md#session-persistence-and-cross-tab-sync).
 
 ### Usage from JavaScript/TypeScript
 

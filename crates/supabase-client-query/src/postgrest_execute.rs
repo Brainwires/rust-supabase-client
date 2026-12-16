@@ -82,15 +82,28 @@ fn apply_standard_headers(
 ) -> Result<(), SupabaseError> {
     apply_auth_headers(headers, globals, api_key, access_token)?;
 
-    // Set Accept-Profile / Content-Profile for schema if not already set
-    if parts.schema_override.is_none() && schema != "public" {
-        let name = if *method == reqwest::Method::GET || *method == reqwest::Method::HEAD {
-            "Accept-Profile"
+    // Set Accept-Profile / Content-Profile for schema if not already set.
+    // Honor a non-`public` `parts.schema` (e.g. `#[table(schema = "...")]` on
+    // `TypedQueryBuilder`), falling back to the backend's `schema`.
+    if let Some(ref override_schema) = parts.schema_override {
+        if override_schema.trim().is_empty() {
+            return Err(SupabaseError::query_builder("schema must not be empty"));
+        }
+    } else {
+        let effective = if !parts.schema.is_empty() && parts.schema != "public" {
+            parts.schema.as_str()
         } else {
-            "Content-Profile"
+            schema
         };
-        let value = header_value(name, schema)?;
-        headers.entry(name).or_insert(value);
+        if effective != "public" {
+            let name = if *method == reqwest::Method::GET || *method == reqwest::Method::HEAD {
+                "Accept-Profile"
+            } else {
+                "Content-Profile"
+            };
+            let value = header_value(name, effective)?;
+            headers.entry(name).or_insert(value);
+        }
     }
 
     Ok(())
@@ -199,21 +212,24 @@ pub async fn execute_rest_with_token<T: DeserializeOwned + Send>(
         }
     }
 
-    // Read response body
-    let body_text = match response.text().await {
-        Ok(t) => t,
-        Err(e) => return SupabaseResponse::error(SupabaseError::from(e)),
-    };
-
-    // Handle error responses
+    // Handle error responses with a bounded body read (64 KiB cap) so a huge
+    // error payload is never buffered unboundedly in memory.
     if status_code >= 400 {
-        if is_maybe_single_mutation(parts) && is_no_rows_object_error(status_code, &body_text) {
+        let err_bytes = supabase_client_core::http::read_error_body(response).await;
+        let err_text = String::from_utf8_lossy(&err_bytes);
+        if is_maybe_single_mutation(parts) && is_no_rows_object_error(status_code, &err_text) {
             // maybe_single() on a mutation that matched nothing: nothing was
             // written, so this is an empty result rather than an error.
             return build_response_from_operation(Vec::new(), parts);
         }
-        return parse_error_response(status_code, &body_text);
+        return parse_error_response(status_code, &err_text);
     }
+
+    // Read 2xx response body
+    let body_text = match response.text().await {
+        Ok(t) => t,
+        Err(e) => return SupabaseResponse::error(SupabaseError::from(e)),
+    };
 
     // Handle 204 No Content
     if status_code == 204 || body_text.is_empty() {
@@ -233,9 +249,7 @@ pub async fn execute_rest_with_token<T: DeserializeOwned + Send>(
         match serde_json::from_str::<T>(&body_text) {
             Ok(item) => {
                 let mut resp = build_response_from_operation(vec![item], parts);
-                if let Some(c) = count {
-                    resp.count = Some(c);
-                }
+                resp.count = count;
                 resp
             }
             Err(e) => SupabaseResponse::error(SupabaseError::Serialization(format!(
@@ -248,9 +262,7 @@ pub async fn execute_rest_with_token<T: DeserializeOwned + Send>(
         match serde_json::from_str::<Vec<T>>(&body_text) {
             Ok(data) => {
                 let mut resp = build_response_from_operation(data, parts);
-                if let Some(c) = count {
-                    resp.count = Some(c);
-                }
+                resp.count = count;
                 // Respect maybe_single
                 if parts.maybe_single {
                     match resp.data.len() {
@@ -260,17 +272,15 @@ pub async fn execute_rest_with_token<T: DeserializeOwned + Send>(
                 }
                 resp
             }
-            Err(_) => {
+            Err(array_err) => {
                 // Maybe it's a single object (e.g., insert with return=representation)
                 match serde_json::from_str::<T>(&body_text) {
                     Ok(item) => {
                         let mut resp = build_response_from_operation(vec![item], parts);
-                        if let Some(c) = count {
-                            resp.count = Some(c);
-                        }
+                        resp.count = count;
                         resp
                     }
-                    Err(_) => {
+                    Err(single_err) => {
                         // Handle scalar responses from PostgREST (e.g., scalar RPC functions
                         // return bare values like `10` or `"hello"` instead of JSON arrays).
                         // Wrap the scalar in an object keyed by the function/table name.
@@ -282,9 +292,7 @@ pub async fn execute_rest_with_token<T: DeserializeOwned + Send>(
                                 match serde_json::from_value::<Vec<T>>(wrapped) {
                                     Ok(data) => {
                                         let mut resp = build_response_from_operation(data, parts);
-                                        if let Some(c) = count {
-                                            resp.count = Some(c);
-                                        }
+                                        resp.count = count;
                                         resp
                                     }
                                     Err(e) => {
@@ -294,9 +302,18 @@ pub async fn execute_rest_with_token<T: DeserializeOwned + Send>(
                                     }
                                 }
                             }
+                            // Never embed raw 2xx response rows (which may
+                            // hold PII/secrets) in the error string; report the
+                            // serde_json diagnostic instead.
+                            Ok(JsonValue::Object(_)) => {
+                                SupabaseResponse::error(SupabaseError::Serialization(format!(
+                                    "Failed to parse response object: {}",
+                                    single_err
+                                )))
+                            }
                             _ => SupabaseResponse::error(SupabaseError::Serialization(format!(
                                 "Failed to parse response: {}",
-                                truncate_body(&body_text)
+                                array_err
                             ))),
                         }
                     }
@@ -487,13 +504,15 @@ pub(crate) async fn execute_rest_raw(
         ));
     }
 
+    if status >= 400 {
+        let err_bytes = supabase_client_core::http::read_error_body(response).await;
+        let err_text = String::from_utf8_lossy(&err_bytes);
+        return Err((status, parse_error(status, &err_text)));
+    }
     let body = response
         .text()
         .await
         .map_err(|e| (status, SupabaseError::from(e)))?;
-    if status >= 400 {
-        return Err((status, parse_error(status, &body)));
-    }
     Ok(RawRestResponse {
         status,
         count,

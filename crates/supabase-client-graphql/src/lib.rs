@@ -6,11 +6,20 @@
 //!
 //! # Usage
 //!
-//! ```ignore
-//! use supabase_client_sdk::prelude::*;
+//! ```rust,no_run
+//! use serde::Deserialize;
 //! use serde_json::json;
+//! use supabase_client_core::{SupabaseClient, SupabaseConfig};
+//! use supabase_client_graphql::{GqlFilter, OrderByDirection, SupabaseClientGraphqlExt};
 //!
-//! let client = SupabaseClient::new(config)?;
+//! #[derive(Deserialize)]
+//! struct BlogRow { id: i32, title: String }
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let client = SupabaseClient::new(SupabaseConfig::new(
+//!     "https://your-project.supabase.co",
+//!     "your-anon-key",
+//! ))?;
 //! let graphql = client.graphql()?;
 //!
 //! // Collection query with builder
@@ -26,6 +35,9 @@
 //!     .objects(vec![json!({"title": "New Post"})])
 //!     .returning(&["id", "title"])
 //!     .execute::<BlogRow>().await?;
+//! # let _ = (connection, result);
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! # Values, enums and JSON columns
@@ -87,16 +99,27 @@ use supabase_client_core::SupabaseClient;
 /// Extension trait to create a [`GraphqlClient`] from a [`SupabaseClient`].
 ///
 /// # Example
-/// ```ignore
-/// use supabase_client_sdk::prelude::*;
+/// ```rust,no_run
+/// use serde::Deserialize;
+/// use supabase_client_core::{SupabaseClient, SupabaseConfig};
 /// use supabase_client_graphql::SupabaseClientGraphqlExt;
 ///
-/// let client = SupabaseClient::new(config)?;
+/// #[derive(Deserialize)]
+/// struct BlogRow { id: i32, title: String }
+///
+/// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+/// let client = SupabaseClient::new(SupabaseConfig::new(
+///     "https://your-project.supabase.co",
+///     "your-anon-key",
+/// ))?;
 /// let graphql = client.graphql()?;
 /// let response = graphql.collection("blogCollection")
 ///     .select(&["id", "title"])
 ///     .first(10)
 ///     .execute::<BlogRow>().await?;
+/// # let _ = response;
+/// # Ok(())
+/// # }
 /// ```
 pub trait SupabaseClientGraphqlExt {
     /// Create a [`GraphqlClient`] from the client's configuration.

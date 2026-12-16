@@ -173,4 +173,46 @@ describe('Functions client', () => {
     client.free();
     await errorMock.close();
   });
+
+  it('setAuth and clearAuth override the bearer token', async () => {
+    mock.requestLog.length = 0;
+    const client = new WasmSupabaseClient(mock.url, API_KEY);
+    const functions = client.functions();
+    functions.setAuth('fn-custom-jwt');
+    await functions.invoke('authed');
+    assert.equal(lastRequest('/functions/v1/authed').headers['authorization'], 'Bearer fn-custom-jwt');
+
+    functions.clearAuth();
+    await functions.invoke('authed');
+    assert.equal(lastRequest('/functions/v1/authed').headers['authorization'], `Bearer ${API_KEY}`);
+    functions.free();
+    client.free();
+  });
+
+  it('timeout option aborts a slow function invocation', async () => {
+    const slowMock = await createMockServer(API_KEY);
+    let timer;
+    slowMock.setResponse('POST', '/functions/v1/slow', (_req, res) => {
+      timer = setTimeout(() => {
+        if (!res.writableEnded) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+        }
+      }, 2000);
+    });
+    const client = new WasmSupabaseClient(slowMock.url, API_KEY);
+    const functions = client.functions();
+    try {
+      await assert.rejects(functions.invoke('slow', { timeout: 50 }), (err) => {
+        assert.ok(err instanceof Error);
+        assert.equal(err.name, 'FunctionsFetchError');
+        return true;
+      });
+    } finally {
+      clearTimeout(timer);
+      functions.free();
+      client.free();
+      await slowMock.close();
+    }
+  });
 });

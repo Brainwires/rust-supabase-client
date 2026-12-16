@@ -23,6 +23,9 @@ where
 }
 
 /// Spawn a future on the current thread (`wasm_bindgen_futures::spawn_local`).
+///
+/// Dropping the returned [`SpawnHandle`] detaches the task (matching native
+/// `tokio::spawn`); call [`SpawnHandle::abort`] to cancel it.
 #[cfg(target_arch = "wasm32")]
 pub fn spawn<F>(future: F) -> SpawnHandle
 where
@@ -30,11 +33,19 @@ where
 {
     let (abort_tx, abort_rx) = tokio::sync::oneshot::channel::<()>();
     wasm_bindgen_futures::spawn_local(async move {
-        futures_util::pin_mut!(future);
-        futures_util::future::select(future, abort_rx).await;
+        let cancel = async move {
+            // Only cancel on an explicit `abort()` send; if `SpawnHandle` is
+            // dropped (`Err(RecvError)`), detach so the task keeps running,
+            // matching native `tokio::task::JoinHandle` drop semantics.
+            if abort_rx.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        futures_util::pin_mut!(future, cancel);
+        futures_util::future::select(future, cancel).await;
     });
     SpawnHandle {
-        abort_tx: Some(abort_tx),
+        abort_tx: std::cell::Cell::new(Some(abort_tx)),
     }
 }
 
@@ -57,13 +68,13 @@ impl SpawnHandle {
 /// Handle to a spawned background task, allowing cancellation.
 #[cfg(target_arch = "wasm32")]
 pub struct SpawnHandle {
-    abort_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    abort_tx: std::cell::Cell<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 #[cfg(target_arch = "wasm32")]
 impl SpawnHandle {
     /// Abort the spawned task.
-    pub fn abort(&mut self) {
+    pub fn abort(&self) {
         if let Some(tx) = self.abort_tx.take() {
             let _ = tx.send(());
         }
@@ -130,5 +141,56 @@ where
     match select(future, sleep).await {
         Either::Left((output, _)) => Ok(output),
         Either::Right((_, _)) => Err(TimeoutError),
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn timeout_error_display() {
+        assert_eq!(TimeoutError.to_string(), "operation timed out");
+    }
+
+    #[tokio::test]
+    async fn spawn_runs_and_detaches_on_drop() {
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        let handle = spawn(async move {
+            sleep(Duration::from_millis(15)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        drop(handle);
+        sleep(Duration::from_millis(50)).await;
+        assert!(done.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn spawn_abort_cancels_task() {
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        let handle = spawn(async move {
+            sleep(Duration::from_secs(60)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        handle.abort();
+        sleep(Duration::from_millis(20)).await;
+        assert!(!done.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn timeout_ok_and_err() {
+        let ok = timeout(Duration::from_secs(1), async { 42 }).await;
+        assert_eq!(ok.unwrap(), 42);
+
+        let err = timeout(Duration::from_millis(15), async {
+            sleep(Duration::from_secs(60)).await;
+            1
+        })
+        .await;
+        assert!(err.is_err());
     }
 }

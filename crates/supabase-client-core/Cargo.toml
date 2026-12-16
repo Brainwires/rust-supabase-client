@@ -41,7 +41,7 @@ base64.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # Native only: `direct-sql` is rejected with a clear compile_error! on wasm32.
 sqlx = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["rt", "time", "macros"] }
+tokio = { workspace = true, features = ["rt", "time"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen-futures.workspace = true

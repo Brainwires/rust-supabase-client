@@ -155,9 +155,11 @@ fn push_referenced_params(parts: &SqlParts, query_params: &mut Vec<String>) {
 }
 
 /// Clean a `select` column list for PostgREST, like postgrest-js: remove
-/// whitespace outside double-quoted segments. A quoted segment that is a
-/// plain identifier (`"name"`, as the builders used to produce) is unquoted;
-/// any other quoted identifier (`"first name"`, `"a,b"`) is kept quoted.
+/// whitespace outside double-quoted and single-quoted segments. A double-quoted
+/// segment that is a plain identifier (`"name"`, as the builders used to
+/// produce) is unquoted; any other quoted identifier (`"first name"`, `"a,b"`)
+/// is kept quoted. Single-quoted segments (e.g. `data->>'first name'`) keep
+/// their whitespace intact.
 pub(crate) fn clean_select(columns: &str) -> String {
     let mut out = String::with_capacity(columns.len());
     let mut chars = columns.chars().peekable();
@@ -185,6 +187,18 @@ pub(crate) fn clean_select(columns: &str) -> String {
                 out.push_str(&inner);
                 if closed {
                     out.push('"');
+                }
+            }
+        } else if c == '\'' {
+            out.push('\'');
+            while let Some(q) = chars.next() {
+                out.push(q);
+                if q == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        out.push(chars.next().unwrap_or('\''));
+                        continue;
+                    }
+                    break;
                 }
             }
         } else if !c.is_whitespace() {
@@ -541,15 +555,25 @@ pub fn build_postgrest_upsert(
 
     headers.insert("Prefer", header_value("Prefer", &prefer_parts.join(","))?);
 
-    // Conflict columns as on_conflict query param
+    // Reject direct-SQL-only on_conflict_constraint on PostgREST so it is not
+    // silently ignored and upserted against the table's primary key instead.
+    if parts.conflict_constraint.is_some() {
+        return Err(
+            "on_conflict_constraint() is only supported with the direct-sql backend; \
+             use on_conflict(&[...]) with PostgREST"
+                .to_string(),
+        );
+    }
+
+    // Conflict columns as on_conflict query param (validate and quote list
+    // separators so `,` cannot inject additional conflict targets).
     if !parts.conflict_columns.is_empty() {
-        let conflict = parts
-            .conflict_columns
-            .iter()
-            .map(|c| encode_value(c))
-            .collect::<Vec<_>>()
-            .join(",");
-        query_params.push(format!("on_conflict={}", conflict));
+        let mut encoded = Vec::with_capacity(parts.conflict_columns.len());
+        for c in &parts.conflict_columns {
+            crate::sql::validate_column_name(c).map_err(|e| e.to_string())?;
+            encoded.push(encode_value(&quote_list_value(c)));
+        }
+        query_params.push(format!("on_conflict={}", encoded.join(",")));
     }
     push_returning_select(parts, &mut query_params);
     push_referenced_params(parts, &mut query_params);
@@ -881,15 +905,24 @@ fn logic_tree_item(key: &str, rhs: &str) -> String {
     }
 }
 
+/// Maximum nesting depth of PostgREST logic trees (`or`/`and`/`not`).
+const MAX_FILTER_DEPTH: usize = 64;
+
 /// Render the children of an `or` / `and` tree as `(child,child,...)`.
 fn render_logic_tree(
     conditions: &[FilterCondition],
     params: &ParamStore,
+    depth: usize,
 ) -> Result<String, String> {
+    if depth >= MAX_FILTER_DEPTH {
+        return Err(format!(
+            "filter nesting depth exceeds maximum of {MAX_FILTER_DEPTH}"
+        ));
+    }
     let mut items = Vec::new();
     for cond in conditions {
         let mut sub = Vec::new();
-        render_filter(cond, params, FilterContext::List, &mut sub)?;
+        render_filter_depth(cond, params, FilterContext::List, &mut sub, depth + 1)?;
         items.extend(sub.iter().map(|(key, rhs)| logic_tree_item(key, rhs)));
     }
     Ok(format!("({})", items.join(",")))
@@ -921,6 +954,28 @@ fn render_filter(
     ctx: FilterContext,
     output: &mut Vec<(String, String)>,
 ) -> Result<(), String> {
+    render_filter_depth(condition, params, ctx, output, 0)
+}
+
+fn param_at(params: &ParamStore, param_index: usize) -> Result<&SqlParam, String> {
+    param_index
+        .checked_sub(1)
+        .and_then(|i| params.get(i))
+        .ok_or_else(|| format!("Missing param at index {}", param_index))
+}
+
+fn render_filter_depth(
+    condition: &FilterCondition,
+    params: &ParamStore,
+    ctx: FilterContext,
+    output: &mut Vec<(String, String)>,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > MAX_FILTER_DEPTH {
+        return Err(format!(
+            "filter nesting depth exceeds maximum of {MAX_FILTER_DEPTH}"
+        ));
+    }
     match condition {
         FilterCondition::Comparison {
             column,
@@ -936,9 +991,7 @@ fn render_filter(
                 FilterOperator::Lte => "lte",
                 FilterOperator::IsDistinct => "isdistinct",
             };
-            let param = params
-                .get(*param_index - 1)
-                .ok_or_else(|| format!("Missing param at index {}", param_index))?;
+            let param = param_at(params, *param_index)?;
             let val = render_value(param, ctx);
             output.push((render_column(column, ctx), format!("{}.{}", op, val)));
         }
@@ -958,9 +1011,7 @@ fn render_filter(
             let vals: Result<Vec<String>, String> = param_indices
                 .iter()
                 .map(|idx| {
-                    let param = params
-                        .get(*idx - 1)
-                        .ok_or_else(|| format!("Missing param at index {}", idx))?;
+                    let param = param_at(params, *idx)?;
                     Ok(render_value(param, FilterContext::List))
                 })
                 .collect();
@@ -976,9 +1027,7 @@ fn render_filter(
                 PatternOperator::Like => "like",
                 PatternOperator::ILike => "ilike",
             };
-            let param = params
-                .get(*param_index - 1)
-                .ok_or_else(|| format!("Missing param at index {}", param_index))?;
+            let param = param_at(params, *param_index)?;
             let val = render_value(param, ctx);
             output.push((render_column(column, ctx), format!("{}.{}", op, val)));
         }
@@ -994,9 +1043,7 @@ fn render_filter(
                 TextSearchType::Phrase => "phfts",
                 TextSearchType::Websearch => "wfts",
             };
-            let param = params
-                .get(*query_param_index - 1)
-                .ok_or_else(|| format!("Missing param at index {}", query_param_index))?;
+            let param = param_at(params, *query_param_index)?;
             let val = render_value(param, ctx);
             if let Some(cfg) = config {
                 output.push((
@@ -1013,16 +1060,14 @@ fn render_filter(
             param_index,
         } => {
             let op = array_range_operator(*operator);
-            let param = params
-                .get(*param_index - 1)
-                .ok_or_else(|| format!("Missing param at index {}", param_index))?;
+            let param = param_at(params, *param_index)?;
             let val = render_value(param, ctx);
             output.push((render_column(column, ctx), format!("{}.{}", op, val)));
         }
         FilterCondition::Not(inner) => {
             // Render inner, then prefix with not.
             let mut inner_pairs = Vec::new();
-            render_filter(inner, params, ctx, &mut inner_pairs)?;
+            render_filter_depth(inner, params, ctx, &mut inner_pairs, depth + 1)?;
             for (key, rhs) in inner_pairs {
                 if let Some(tree) = key.strip_prefix("not.").filter(|k| is_logic_key(k)) {
                     // not(not.or(...)) is or(...)
@@ -1041,10 +1086,16 @@ fn render_filter(
         }
         FilterCondition::Or(conditions) => {
             // PostgREST or syntax: or=(filter1,filter2)
-            output.push(("or".to_string(), render_logic_tree(conditions, params)?));
+            output.push((
+                "or".to_string(),
+                render_logic_tree(conditions, params, depth)?,
+            ));
         }
         FilterCondition::And(conditions) => {
-            output.push(("and".to_string(), render_logic_tree(conditions, params)?));
+            output.push((
+                "and".to_string(),
+                render_logic_tree(conditions, params, depth)?,
+            ));
         }
         FilterCondition::PatternList {
             column,
@@ -1056,11 +1107,11 @@ fn render_filter(
                 PatternOperator::Like => "like",
                 PatternOperator::ILike => "ilike",
             };
-            let param = params
-                .get(*param_index - 1)
-                .ok_or_else(|| format!("Missing param at index {}", param_index))?;
-            // A Postgres array literal: `{"a","b"}` (elements are quoted).
-            let val = encode_value(&render_param_value(param));
+            let param = param_at(params, *param_index)?;
+            // Use `render_value(param, ctx)` so `FilterContext::List` quotes
+            // the Postgres array literal (`"{\"a\",\"b\"}"`) inside `or`/`and`
+            // trees, preventing `,` / `)` from breaking out of the operand.
+            let val = render_value(param, ctx);
             output.push((
                 render_column(column, ctx),
                 format!("{}({}).{}", op, quantifier.as_postgrest(), val),

@@ -197,7 +197,17 @@ fn on_message(client: &Weak<AuthClientInner>, event: &web_sys::MessageEvent) {
         return;
     };
     let json = match js_sys::JSON::stringify(&event.data()) {
-        Ok(json) => String::from(json),
+        Ok(json) => {
+            // `JSON.stringify(undefined)` succeeds and returns JS `undefined`,
+            // which would panic `String::from(JsString)`.
+            match JsValue::from(json).as_string() {
+                Some(s) => s,
+                None => {
+                    debug!("ignoring a non-stringifiable message from another tab");
+                    return;
+                }
+            }
+        }
         Err(err) => {
             debug!(error = ?err, "ignoring an unreadable message from another tab");
             return;
@@ -214,6 +224,14 @@ fn on_message(client: &Weak<AuthClientInner>, event: &web_sys::MessageEvent) {
         debug!(event = %message.event, "ignoring an unknown auth event from another tab");
         return;
     };
+    if matches!(change, AuthChangeEvent::InitialSession) {
+        debug!("ignoring INITIAL_SESSION broadcast from another tab");
+        return;
+    }
+    if !matches!(change, AuthChangeEvent::SignedOut) && message.session.is_none() {
+        debug!(event = %message.event, "ignoring non-signout cross-tab event without a session");
+        return;
+    }
     let session = message.session.map(TokenSet::from_session);
     feed_external(&inner, change, session);
 }

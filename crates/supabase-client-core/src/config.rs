@@ -27,7 +27,8 @@ pub struct SupabaseConfig {
 impl fmt::Debug for SupabaseConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("SupabaseConfig");
-        s.field("supabase_url", &self.supabase_url)
+        let safe_url = redact_url_userinfo(&self.supabase_url);
+        s.field("supabase_url", &safe_url)
             .field("supabase_key", &"[redacted]");
         s.field("schema", &self.schema);
         #[cfg(feature = "direct-sql")]
@@ -39,6 +40,18 @@ impl fmt::Debug for SupabaseConfig {
         s.field("pool", &self.pool);
         s.finish()
     }
+}
+
+/// Redact any `user:pass@` credentials embedded in a URL before formatting.
+fn redact_url_userinfo(raw: &str) -> std::borrow::Cow<'_, str> {
+    if let Ok(mut parsed) = url::Url::parse(raw) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("[redacted]");
+            let _ = parsed.set_password(None);
+            return std::borrow::Cow::Owned(parsed.to_string());
+        }
+    }
+    std::borrow::Cow::Borrowed(raw)
 }
 
 /// Connection pool settings (only available with `direct-sql` feature).
@@ -74,6 +87,9 @@ pub struct PoolConfig {
     pub idle_timeout: Option<Duration>,
     /// Maximum lifetime of a connection before it is recycled (`None` for no limit).
     pub max_lifetime: Option<Duration>,
+    /// Prepared-statement cache capacity per connection (`None` keeps sqlx's
+    /// default; set `Some(0)` for PgBouncer / Supavisor transaction poolers).
+    pub statement_cache_capacity: Option<usize>,
 }
 
 #[cfg(feature = "direct-sql")]
@@ -85,6 +101,7 @@ impl Default for PoolConfig {
             acquire_timeout: Duration::from_secs(30),
             idle_timeout: Some(Duration::from_secs(600)),
             max_lifetime: Some(Duration::from_secs(1800)),
+            statement_cache_capacity: None,
         }
     }
 }
@@ -127,6 +144,16 @@ impl PoolConfig {
     /// for no limit.
     pub fn max_lifetime(mut self, lifetime: impl Into<Option<Duration>>) -> Self {
         self.max_lifetime = lifetime.into();
+        self
+    }
+
+    /// Set the per-connection prepared-statement cache capacity.
+    ///
+    /// Pass `Some(0)` when connecting through PgBouncer or Supabase's
+    /// Supavisor transaction pooler (port 6543), which does not preserve
+    /// prepared statements across transactions.
+    pub fn statement_cache_capacity(mut self, capacity: impl Into<Option<usize>>) -> Self {
+        self.statement_cache_capacity = capacity.into();
         self
     }
 }
@@ -269,6 +296,15 @@ mod tests {
         assert!(!debug.contains("super-secret-key"), "{}", debug);
         assert!(debug.contains("http://localhost:54321"), "{}", debug);
         assert!(debug.contains("public"), "{}", debug);
+    }
+
+    #[test]
+    fn test_debug_redacts_url_userinfo() {
+        let config = SupabaseConfig::new("https://alice:s3cr3t@example.supabase.co", "key");
+        let debug = format!("{:?}", config);
+        assert!(!debug.contains("s3cr3t"), "{}", debug);
+        assert!(!debug.contains("alice"), "{}", debug);
+        assert!(debug.contains("example.supabase.co"), "{}", debug);
     }
 
     #[cfg(feature = "direct-sql")]

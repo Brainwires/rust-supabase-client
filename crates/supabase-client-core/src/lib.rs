@@ -73,3 +73,6 @@ pub use http::HttpClient;
 pub use response::SupabaseResponse;
 pub use retry::RetryConfig;
 pub use value::Row;
+
+#[doc(hidden)]
+pub use serde_json as __serde_json;

@@ -749,10 +749,24 @@ pub struct OAuthAuthorizationDetails {
 
 /// Redirect response from authorization consent.
 #[non_exhaustive]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OAuthRedirect {
     /// URL to redirect the user to.
     pub redirect_url: String,
+}
+
+impl fmt::Debug for OAuthRedirect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Strip query/fragment (may carry OAuth authorization `?code=...` or state).
+        let safe = self
+            .redirect_url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("[redacted]");
+        f.debug_struct("OAuthRedirect")
+            .field("redirect_url", &safe)
+            .finish()
+    }
 }
 
 /// Response from getAuthorizationDetails — either details or a redirect.
@@ -1019,7 +1033,7 @@ impl fmt::Display for Web3Chain {
 
 /// Parameters for signing in with a Web3 wallet.
 #[non_exhaustive]
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Web3SignInParams {
     /// Blockchain the wallet belongs to.
     pub chain: Web3Chain,
@@ -1031,6 +1045,18 @@ pub struct Web3SignInParams {
     pub signature: String,
     /// Nonce included in the signed message.
     pub nonce: String,
+}
+
+impl fmt::Debug for Web3SignInParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Web3SignInParams")
+            .field("chain", &self.chain)
+            .field("address", &self.address)
+            .field("message", &self.message)
+            .field("signature", &"[redacted]")
+            .field("nonce", &"[redacted]")
+            .finish()
+    }
 }
 
 impl Web3SignInParams {

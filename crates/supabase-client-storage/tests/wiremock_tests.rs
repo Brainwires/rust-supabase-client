@@ -258,3 +258,86 @@ async fn non_json_5xx_body_maps_to_status_only_api_error() {
         assert_eq!(err.to_string(), "Storage API error (502): HTTP 502");
     }
 }
+
+#[tokio::test]
+async fn invalid_set_auth_token_fails_closed_without_sending_default_key() {
+    let server = MockServer::start().await;
+    respond_all(&server, ResponseTemplate::new(200).set_body_json(json!([]))).await;
+    let st = StorageClient::new(&server.uri(), "service-role-secret").unwrap();
+    st.set_auth("user-jwt\r\nX-Injected: 1");
+
+    let err = st.list_buckets().await.unwrap_err();
+    assert!(matches!(err, StorageError::InvalidConfig(_)), "{err:?}");
+    let err = st.from("b").download("file.txt").await.unwrap_err();
+    assert!(matches!(err, StorageError::InvalidConfig(_)), "{err:?}");
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "request must not be sent with fallback API key"
+    );
+}
+
+#[tokio::test]
+async fn create_signed_urls_rejects_traversal_and_normalizes_paths() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/storage/v1/object/sign/b"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "path": "a/b.txt", "signedURL": "/object/sign/b/a/b.txt?token=t1", "error": null }
+        ])))
+        .mount(&server)
+        .await;
+    let st = client(&server);
+
+    for bad in [
+        vec!["../other/secret.txt"],
+        vec!["ok.txt", "a/./b"],
+        vec![""],
+        vec!["a\tb"],
+    ] {
+        let err = st.from("b").create_signed_urls(bad, 60).await.unwrap_err();
+        assert!(matches!(err, StorageError::InvalidPath(_)), "{err:?}");
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    let res = st
+        .from("b")
+        .create_signed_urls(vec!["/a//b.txt/"], 60)
+        .await
+        .unwrap();
+    assert_eq!(res.len(), 1);
+    let reqs = server.received_requests().await.unwrap();
+    let body: serde_json::Value = reqs[0].body_json().unwrap();
+    assert_eq!(body["paths"], json!(["a/b.txt"]));
+}
+
+#[tokio::test]
+async fn signed_url_rejects_non_http_scheme_from_server() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/storage/v1/object/sign/b/a.txt"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "signedURL": "javascript:alert(1)" })),
+        )
+        .mount(&server)
+        .await;
+    let err = client(&server)
+        .from("b")
+        .create_signed_url("a.txt", 60)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StorageError::InvalidConfig(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn analytics_namespace_rejects_unit_separator() {
+    let server = MockServer::start().await;
+    let st = client(&server);
+    let err = st
+        .analytics()
+        .from("wh")
+        .create_namespace(&["a\u{1f}b"], None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StorageError::InvalidPath(_)), "{err:?}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}

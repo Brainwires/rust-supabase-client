@@ -31,7 +31,7 @@ let auth = client.auth()?;
 
 // Sign in with email/password
 let session = auth.sign_in_with_password_email("user@example.com", "password123").await?;
-println!("Access token: {}", session.access_token);
+println!("Signed in as user: {}", session.user.id);
 
 // Get current user
 let user = auth.get_user(&session.access_token).await?;

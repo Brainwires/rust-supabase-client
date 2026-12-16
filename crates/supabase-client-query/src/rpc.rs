@@ -284,36 +284,14 @@ const TYPED_ROWS: RowConverter = typed_row_to_map;
 #[cfg(not(feature = "direct-sql"))]
 const TYPED_ROWS: RowConverter = ();
 
-/// Row conversion of the untyped [`RpcBuilder`]: JSON, text, integer,
-/// float and boolean columns; anything else becomes `null`.
+/// Row conversion of the untyped [`RpcBuilder`]: delegates to [`Row`]'s
+/// `FromRow` so every Postgres type supported by `Row` (including UUIDs,
+/// dates/times, `i16`/`f32`, arrays, and `bytea`) decodes consistently.
 #[cfg(feature = "direct-sql")]
 fn dynamic_row_to_map(
     row: &sqlx::postgres::PgRow,
 ) -> Result<serde_json::Map<String, JsonValue>, sqlx::Error> {
-    use sqlx::{Column, Row as PgRowTrait};
-    let mut map = serde_json::Map::new();
-    for col in row.columns() {
-        let name = col.name();
-        let value = if let Ok(v) = row.try_get::<JsonValue, _>(name) {
-            v
-        } else if let Ok(v) = row.try_get::<String, _>(name) {
-            JsonValue::String(v)
-        } else if let Ok(v) = row.try_get::<i64, _>(name) {
-            JsonValue::Number(v.into())
-        } else if let Ok(v) = row.try_get::<i32, _>(name) {
-            JsonValue::Number(v.into())
-        } else if let Ok(v) = row.try_get::<f64, _>(name) {
-            serde_json::Number::from_f64(v)
-                .map(JsonValue::Number)
-                .unwrap_or(JsonValue::Null)
-        } else if let Ok(v) = row.try_get::<bool, _>(name) {
-            JsonValue::Bool(v)
-        } else {
-            JsonValue::Null
-        };
-        map.insert(name.to_string(), value);
-    }
-    Ok(map)
+    typed_row_to_map(row)
 }
 
 /// Row conversion of [`TypedRpcBuilder`]: through [`Row`]'s `FromRow`.

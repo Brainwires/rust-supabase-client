@@ -806,13 +806,21 @@ impl ManagedOAuthGrantBuilder {
         }
         let (http, token_url, guard) = match &self.target {
             Target::Url(project_url) => {
-                let base = project_url.trim_end_matches('/');
-                let url = Url::parse(&format!("{base}/auth/v1/oauth/token"))?;
-                if url.cannot_be_a_base() {
+                let parsed_input = Url::parse(project_url)?;
+                if !matches!(parsed_input.scheme(), "http" | "https")
+                    || parsed_input.cannot_be_a_base()
+                {
                     return Err(AuthError::InvalidConfig(format!(
-                        "project_url cannot be used as a base URL: {project_url}"
+                        "project_url must use http or https with a host: {project_url}"
                     )));
                 }
+                if parsed_input.query().is_some() || parsed_input.fragment().is_some() {
+                    return Err(AuthError::InvalidConfig(
+                        "project_url must not contain a query string or fragment".to_string(),
+                    ));
+                }
+                let base = project_url.trim_end_matches('/');
+                let url = Url::parse(&format!("{base}/auth/v1/oauth/token"))?;
                 let http = HttpClient::standalone(HeaderMap::new()).map_err(AuthError::Http)?;
                 (http, url, None)
             }
@@ -880,13 +888,14 @@ pub(crate) fn token_request(
     let mut request = http.post(url);
     match method {
         OAuthClientAuth::Basic => {
+            let secret = client_secret.ok_or_else(|| {
+                AuthError::InvalidConfig(
+                    "client authentication client_secret_basic needs a client_secret".to_string(),
+                )
+            })?;
             let encode =
                 |part: &str| form_urlencoded::byte_serialize(part.as_bytes()).collect::<String>();
-            let credentials = format!(
-                "{}:{}",
-                encode(client_id),
-                encode(client_secret.unwrap_or_default())
-            );
+            let credentials = format!("{}:{}", encode(client_id), encode(secret));
             let value = format!(
                 "Basic {}",
                 base64::engine::general_purpose::STANDARD.encode(credentials)
@@ -896,10 +905,13 @@ pub(crate) fn token_request(
             request = request.header(AUTHORIZATION, value);
         }
         OAuthClientAuth::Post => {
+            let secret = client_secret.ok_or_else(|| {
+                AuthError::InvalidConfig(
+                    "client authentication client_secret_post needs a client_secret".to_string(),
+                )
+            })?;
             form.push(("client_id", client_id.to_string()));
-            if let Some(secret) = client_secret {
-                form.push(("client_secret", secret.to_string()));
-            }
+            form.push(("client_secret", secret.to_string()));
         }
         OAuthClientAuth::None => form.push(("client_id", client_id.to_string())),
     }

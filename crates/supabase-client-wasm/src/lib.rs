@@ -72,11 +72,13 @@ pub use graphql::WasmGraphqlClient;
 
 #[cfg(feature = "query")]
 mod query;
+#[cfg(feature = "query")]
+pub use query::{WasmFilterBuilder, WasmQueryBuilder};
 
 #[cfg(feature = "realtime")]
 mod realtime;
 #[cfg(feature = "realtime")]
-pub use realtime::WasmRealtimeClient;
+pub use realtime::{WasmRealtimeChannel, WasmRealtimeChannelBuilder, WasmRealtimeClient};
 
 #[cfg(feature = "storage")]
 mod storage;
@@ -118,6 +120,13 @@ pub(crate) fn from_js_or_default<T: DeserializeOwned + Default>(
 #[wasm_bindgen(js_name = initPanicHook)]
 pub fn init_panic_hook() {
     console_error_panic_hook::set_once();
+}
+
+#[cfg(any(feature = "auth", feature = "realtime"))]
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = console, js_name = error)]
+    pub(crate) fn log_console_error(val: &JsValue);
 }
 
 // ── WasmSupabaseClient ───────────────────────────────────────────────────────
@@ -325,12 +334,42 @@ impl WasmSupabaseClient {
         }
     }
 
-    /// The access token requests are currently sent with, or `null` when
+    /// The access token requests are currently sent with, or `undefined` when
     /// they use the anon key.
     #[wasm_bindgen(js_name = getAccessToken)]
     pub fn get_access_token(&self) -> Option<String> {
         self.inner.access_token()
     }
+}
+
+/// Synchronously peek a non-expired access token from `localStorage` so that
+/// calls made right after `new WasmSupabaseClient()` (before the spawned
+/// `auth.initialize()` microtask runs) already carry the persisted user JWT.
+#[cfg(all(feature = "auth", target_arch = "wasm32"))]
+fn peek_local_storage_token(storage_key: &str) -> Option<String> {
+    use wasm_bindgen::JsCast;
+    let global = js_sys::global();
+    let storage = js_sys::Reflect::get(&global, &JsValue::from_str("localStorage")).ok()?;
+    if storage.is_null() || storage.is_undefined() {
+        return None;
+    }
+    let get_item = js_sys::Reflect::get(&storage, &JsValue::from_str("getItem")).ok()?;
+    let get_item = get_item.dyn_into::<js_sys::Function>().ok()?;
+    let raw = get_item
+        .call1(&storage, &JsValue::from_str(storage_key))
+        .ok()?
+        .as_string()?;
+    let session: Session = serde_json::from_str(&raw).ok()?;
+    if session.access_token.is_empty() {
+        return None;
+    }
+    let now_secs = (js_sys::Date::now() / 1000.0) as i64;
+    if let Some(exp) = session.expires_at {
+        if exp <= now_secs {
+            return None;
+        }
+    }
+    Some(session.access_token)
 }
 
 impl WasmSupabaseClient {
@@ -341,9 +380,37 @@ impl WasmSupabaseClient {
         let auth_setup = AuthSetup::resolve(options.auth)?;
         let config = SupabaseConfig::new(url, key);
         let inner = SupabaseClient::new(config).map_err(js_err)?;
+        let services = Services::default();
+
+        // Eagerly initialize Auth when persistent browser storage or cross-tab
+        // sync is enabled so a page reload (or another tab's sign-in) populates
+        // the shared access token slot without requiring an explicit `auth()`
+        // call first.
+        #[cfg(feature = "auth")]
+        if auth_setup.options.storage.is_some() || auth_setup.options.cross_tab == Some(true) {
+            let auth = inner
+                .auth_with_options(auth_setup.options.clone())
+                .map_err(js_err)?;
+            if auth_setup.auto_refresh {
+                auth.start_auto_refresh();
+            }
+            #[cfg(target_arch = "wasm32")]
+            if auth_setup.options.storage.is_some() {
+                if let Some(token) = peek_local_storage_token(auth.storage_key()) {
+                    inner.set_access_token(token);
+                }
+            }
+            let _ = services.auth.set(auth.clone());
+            if auth_setup.options.storage.is_some() {
+                wasm_bindgen_futures::spawn_local(async move {
+                    let _ = auth.initialize().await;
+                });
+            }
+        }
+
         Ok(WasmSupabaseClient {
             inner,
-            services: Services::default(),
+            services,
             #[cfg(feature = "auth")]
             auth_setup,
         })

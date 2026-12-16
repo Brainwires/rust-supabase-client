@@ -103,8 +103,11 @@ impl IntoJsError for StorageError {
     fn into_js_error(self) -> JsValue {
         match &self {
             StorageError::Api {
-                status, message, ..
-            } => js_error("StorageApiError", message, Some(*status), None),
+                status,
+                message,
+                code,
+                ..
+            } => js_error("StorageApiError", message, Some(*status), code.as_deref()),
             _ => js_error("StorageError", &self.to_string(), None, None),
         }
     }

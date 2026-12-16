@@ -8,8 +8,9 @@ Storage HTTP client for supabase-client.
 
 - **`SupabaseClientStorageExt`** extension trait — adds `.storage()` to `SupabaseClient`
 - **`StorageClient`** — Supabase Object Storage HTTP client via reqwest
-- Bucket management: create, list, get, update, empty, delete; bucket `type` and
-  `versioning_status` (`BucketOptions::bucket_type` / `versioning_status`)
+- Bucket management: create, list, get, update, empty, delete; bucket `type`,
+  `versioning_status` (`BucketOptions::bucket_type` / `versioning_status`), and
+  lifecycle policies (`get_bucket_lifecycle`, `update_bucket_lifecycle`, `delete_bucket_lifecycle`)
 - File operations: upload, download, update, list, move, copy, remove
 - Move/copy options: destination bucket, `source_version_id`, and for copies
   `copy_metadata` / replacement metadata (`MoveOptions`, `CopyOptions`)
@@ -21,7 +22,7 @@ Storage HTTP client for supabase-client.
   `try_get_public_url` validates the path instead of silently dropping segments
 - `DownloadOptions`: image transform, download filename, `cache_nonce` and
   `version_id` for downloads, public URLs and signed URLs
-- `FileOptions`: `cache_control`, `content_type`, `content_encoding`, `upsert`, `metadata`
+- `FileOptions`: `cache_control`, `content_type`, `content_encoding`, `upsert`, `metadata`, `headers`
 - CDN cache purge for an object (`purge_cache`) or a bucket (`purge_bucket_cache`)
 - Streaming uploads/downloads and TUS resumable uploads (native targets)
 - Vector buckets, indexes and similarity queries (`storage.vectors()`)
@@ -37,7 +38,7 @@ Storage HTTP client for supabase-client.
 ```rust
 use supabase_client_core::{SupabaseClient, SupabaseConfig};
 use supabase_client_storage::SupabaseClientStorageExt;
-use supabase_client_storage::{BucketOptions, FileOptions};
+use supabase_client_storage::FileOptions;
 
 let client = SupabaseClient::new(SupabaseConfig::new("https://your-project.supabase.co", "your-anon-key"))?;
 let storage = client.storage()?;

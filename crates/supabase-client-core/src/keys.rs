@@ -24,7 +24,11 @@ pub enum KeyKind {
 }
 
 /// Classify an API key or JWT.
+///
+/// Leading and trailing ASCII whitespace is trimmed before classification so
+/// HTTP optional whitespace (OWS) cannot bypass the privileged-key guard.
 pub fn classify_key(key: &str) -> KeyKind {
+    let key = key.trim();
     if key.starts_with("sb_secret_") {
         return KeyKind::Privileged;
     }
@@ -40,7 +44,7 @@ pub fn classify_key(key: &str) -> KeyKind {
 
 /// Read the unverified `role` claim from a JWT, if `token` is one.
 pub fn jwt_role(token: &str) -> Option<String> {
-    let mut parts = token.split('.');
+    let mut parts = token.trim().split('.');
     let (_header, payload, _sig) = (parts.next()?, parts.next()?, parts.next()?);
     if parts.next().is_some() {
         return None;
@@ -96,6 +100,20 @@ mod tests {
     fn classifies_new_style_keys() {
         assert_eq!(classify_key("sb_secret_abc"), KeyKind::Privileged);
         assert_eq!(classify_key("sb_publishable_abc"), KeyKind::Public);
+        assert_eq!(
+            classify_key(&jwt(r#"{"role":"supabase_admin"}"#)),
+            KeyKind::Privileged
+        );
+    }
+
+    #[test]
+    fn trims_whitespace_before_classifying() {
+        assert_eq!(classify_key(" sb_secret_abc "), KeyKind::Privileged);
+        assert_eq!(classify_key("\tsb_publishable_abc\t"), KeyKind::Public);
+        assert_eq!(
+            classify_key(&format!(" {} ", jwt(r#"{"role":"service_role"}"#))),
+            KeyKind::Privileged
+        );
     }
 
     #[test]

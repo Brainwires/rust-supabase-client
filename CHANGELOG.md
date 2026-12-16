@@ -7,6 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-16
+
+From a full production-readiness, security, documentation, and testing audit of 0.6.2, plus `supabase-client-wasm` wrapper parity.
+
+### Security
+
+- core: `classify_key` and `jwt_role` now trim ASCII whitespace before classifying, closing a `wasm32` privileged-key guard bypass on padded secret keys (`" sb_secret_..."`).
+- core: `SupabaseConfig` redacts URL `user:pass@` userinfo in `Debug` output; `ClientBuilder::header` redacts invalid/sensitive header values in errors; `BodyReadError` strips request URLs (`e.without_url()`); `validate_config` rejects non-`http`/`https` URLs, query/fragment components on the base URL, empty API keys, and invalid schemas before opening any connection pool.
+- auth: `FileStore` opens both the sidecar lock file and session file with `O_NOFOLLOW` on Unix and verifies regular-file metadata (closing a symlink-creation / TOCTOU race); `validate_times` rejects non-integer `nbf` claims; `select_signing_jwk` prefers keys marked `use: "sig"` / `key_ops: ["verify"]` with matching `alg`; `OAuthRedirect` and `Web3SignInParams` redact sensitive query/fragment/signature/nonce fields in `Debug`; `ManagedOAuthGrant` validates `project_url` and requires `client_secret` for `OAuthClientAuth::{Basic, Post}`.
+- auth (wasm32): `cross_tab` rejects `INITIAL_SESSION` and non-`SIGNED_OUT` messages carrying `session: null` and avoids panicking on `JSON.stringify(undefined)`.
+- query: `PatternList` (`like_all_of` / `ilike_any_of`) now quotes values through PostgREST's logic-tree quoting rules (closing filter injection inside `or=(...)`); `order` / `order_with_nulls` / `order_referenced` reject `,` and `.` separators; `on_conflict` columns are validated and quoted; `MAX_FILTER_DEPTH = 64` bounds filter recursion; PostgREST `>= 400` error bodies are read with bounded `read_error_body` before 2xx parsing, and 2xx JSON parse failures no longer embed raw database row payloads in `SupabaseError::Serialization`.
+- storage: `StorageClient::request` now fails closed on invalid `set_auth` bearer tokens instead of silently falling back to the `service_role` / API key; `create_bucket` validates bucket IDs; `create_signed_urls` normalizes and validates every object path; `absolute()` validates `http`/`https` schemes on server-returned signed URLs (and resolves `create_signed_upload_url_with_options` URLs); Iceberg analytics `name_segment` rejects `\u{1f}`, `/` and C0/DEL control bytes; TUS `validate_upload_url` rejects `user:pass@` userinfo; `StorageClient` validates `supabase_url`.
+- functions: `function_url` rejects ASCII control bytes (`\t`, `\n`, `\r`, C0/DEL) instead of silently stripping them; non-JSON `FunctionsError` messages are capped to 512 bytes while preserving the bounded body on `context`; `FunctionStream` strips request URLs from transport errors; `FunctionsClient` validates `supabase_url`.
+- graphql: `From<reqwest::Error>` strips request URLs; `GraphqlClient` validates `supabase_url`; `render` enforces `MAX_AST_DEPTH = 64`, validates `type_name` unconditionally, bounds `first`/`last`/`offset`/`at_most` to `0..=i32::MAX`, and validates mutation arguments.
+- realtime: native WebSocket transport rejects reserved handshake headers (`host`, `upgrade`, `connection`, `sec-websocket-*`) and marks custom header values sensitive; wasm32 WebSocket error messages scrub `apikey=...`.
+
+### Added
+
+- wasm: full wrapper parity across `supabase-client-wasm`:
+  - Eager browser session loading (and eager `crossTab` listener setup) on `WasmSupabaseClient` construction so immediate queries, storage, functions, GraphQL and realtime calls use the persisted session without requiring a prior `client.auth()` call.
+  - `WasmRealtimeClient`: `channel(name, options?)` (`WasmRealtimeChannelBuilder` with `onBroadcast`, `onPostgresChanges`, `onPresenceSync`, `onPresenceJoin`, `onPresenceLeave`, `onSystem`, `subscribe`), `WasmRealtimeChannel` (`topic`, `name`, `state`, `sendBroadcast`, `httpSend`, `track`, `untrack`, `presenceState`, `updateAccessToken`, `unsubscribe`), `removeChannel`, `removeAllChannels`, `channels`, `clearAuth`, and HTTP `broadcast`.
+  - Fluent PostgREST query builder `client.from(table)` (`WasmQueryBuilder` / `WasmFilterBuilder` supporting `select`, `insert`, `upsert`, `update`, `delete`, filters, modifiers, `single`, `maybeSingle`, `count`, `head`, `schema`, `execute`) and `client.rpc(fnName, params?, options?)` alongside the existing `fromSelect`/`fromInsert`/`fromUpdate`/`fromDelete` shorthands.
+  - `WasmAuthClient`: `updateUser`, `verifyOtp`, `exchangeCodeForSession`, and options objects on `getOAuthUrl` (`redirectTo`, `scopes`) and `resetPasswordForEmail` (`redirectTo`, `captchaToken`).
+  - `WasmStorageClient` / `WasmStorageBucket`: `setAuth`, `clearAuth`, `info`, `listV2`, `tryGetPublicUrl`, `DownloadOptions` (transforms, `download`, `cacheNonce`, `versionId`) on `download`/`createSignedUrl`/`createSignedUrls`/`getPublicUrl`, `FileOptions.contentEncoding`, `BucketOptions.{type, versioningStatus}`, and `SignedUploadUrlOptions.upsert`.
+  - `WasmFunctionsClient`: per-call `timeout` (ms) in `InvokeOptions`.
+- auth: `JwtVerifyOptions` (`issuer`, `audience`), `AuthClient::get_claims_with_options`, and `AuthClient::get_claims_with_keys_and_options` (also re-exported in `supabase_client_sdk::prelude`).
+- core: `ClientBuilder::read_timeout` (native) and `PoolConfig::statement_cache_capacity` (direct-sql).
+- realtime: `RealtimeClient::clear_auth()` and `Debug` implementations for `RealtimeClient`, `RealtimeChannel`, and `ChannelBuilder`.
+- sdk: re-exported `FileStore` (behind `file-store` on native targets) and `JwtVerifyOptions` in `prelude`; `derive` feature now implies `query`.
+- storage: `FileInfo` now derives `Serialize`.
+
+### Fixed
+
+- core: `wasm32` `SpawnHandle` now detaches on drop (matching native `tokio::spawn`) and `abort(&self)` uses interior mutability; `ClientBuilder::global_headers` preserves multi-valued headers; `jitter_fraction()` uses a seeded atomic counter to avoid concurrent duplicate jitter draws; `row!` macro is now hygienic (`$crate::__serde_json`); `FromRow for Row` (`direct-sql`) handles `NULL` upfront and decodes `i16`, `f32`, `time::Date`, `time::Time`, `Vec<String>`, `Vec<i64>`, `Vec<i32>`, and `bytea`; `SupabaseResponse::error` maps PostgREST 404/409 statuses.
+- derive: rejects empty `#[table(name = "")]`, `#[table(schema = "")]`, `#[column(name = "")]`, `#[primary_key = ...]` name-value syntax, and duplicate column names; strips `r#` raw-identifier prefixes consistently in `field_to_column` and `column_to_field`.
+- query: `TypedQueryBuilder` honors non-`public` table schemas over REST; `on_conflict_constraint()` returns a clear error on REST; negative `limit`/`limit_referenced` and empty `schema()` overrides are rejected; `clean_select` preserves spaces inside single-quoted JSON keys; `count` is no longer fabricated from page length when `Content-Range` is missing or `/*`; `direct-sql` mutations with `single()`/`maybe_single()` roll back in a transaction on cardinality violations, `execute_typed` handles `head()`, `SqlParam::Null` binds as `UntypedNull`, and `rpc` dynamic row conversion delegates to `Row::from_row`.
+- graphql: malformed 2xx response bodies map to `GraphqlError::Serialization`.
+- functions: `SseParser` avoids double-copying chunks, uses `saturating_add`, and drains parsed events before reporting `ResponseTooLarge`.
+- realtime: WebSocket `Send` failures and `SendTimeout` propagate directly to waiting write-dependent commands; `ChannelSm::pending_diffs` is bounded at 1024; native TLS `rustls::ClientConfig` is cached in `OnceLock`.
+- storage: `append_download` / `append_url_options` use `Url::query_pairs_mut()` so `#fragment` components are preserved.
+- wasm: `StorageApiError` forwards error `code`; `onAuthStateChange` re-checks cancellation before invoking JS callbacks and logs callback exceptions to `console.error`.
+- repo: removed unused `"macros"` tokio feature from `supabase-client-core`, removed unmatched `"BSD-2-Clause"` from `deny.toml`, added `.DS_Store` to `.gitignore`.
+
+### Documentation
+
+- Updated root, `supabase-client-wasm`, `supabase-client-storage`, `supabase-client-realtime`, `supabase-client-query`, `supabase-client-auth`, `supabase-client-derive`, and `supabase-client-sdk` READMEs/rustdocs (compiling doctests, removing raw access token prints in examples, documenting injection sinks and WASM parity APIs, fixing `examples/wasm_usage.html`).
+
+### Tests
+
+- Added regression and security tests across `core`, `derive`, `auth`, `query`, `storage`, `functions`, `graphql`, `realtime`, and 124 Node.js WASM integration tests in `tests/wasm-node/`.
+
 ## [0.6.2] - 2026-12-12
 
 From a production-readiness audit of 0.6.1 (security, robustness, docs, tests).

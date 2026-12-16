@@ -71,20 +71,44 @@ pub(crate) fn resolve_type_name(
     }
 }
 
+/// Maximum nesting depth for GraphQL filter and selection trees.
+const MAX_AST_DEPTH: usize = 64;
+
 /// Check every column name in a filter tree.
 fn validate_filter(filter: &GqlFilter) -> Result<(), GraphqlError> {
+    validate_filter_depth(filter, 0)
+}
+
+fn validate_filter_depth(filter: &GqlFilter, depth: usize) -> Result<(), GraphqlError> {
+    if depth > MAX_AST_DEPTH {
+        return Err(GraphqlError::InvalidInput(format!(
+            "filter nesting depth exceeds maximum of {MAX_AST_DEPTH}"
+        )));
+    }
     match filter {
         GqlFilter::Field { column, .. } | GqlFilter::Is { column, .. } => {
             validate_name(column, "filter column")?;
         }
         GqlFilter::And(filters) | GqlFilter::Or(filters) => {
             for f in filters {
-                validate_filter(f)?;
+                validate_filter_depth(f, depth + 1)?;
             }
         }
-        GqlFilter::Not(inner) => validate_filter(inner)?,
+        GqlFilter::Not(inner) => validate_filter_depth(inner, depth + 1)?,
     }
     Ok(())
+}
+
+/// Validate that a GraphQL `Int` argument is non-negative and fits in a signed
+/// 32-bit integer (per the GraphQL specification).
+fn validate_non_negative_int(n: i64, what: &str) -> Result<i64, GraphqlError> {
+    if n < 0 || n > i64::from(i32::MAX) {
+        return Err(GraphqlError::InvalidInput(format!(
+            "{what} must be between 0 and {}, got {n}",
+            i32::MAX
+        )));
+    }
+    Ok(n)
 }
 
 /// The JSON value of a filter, for use as a `<Type>Filter` variable.
@@ -117,6 +141,19 @@ fn order_entry_to_graphql_literal(entry: &OrderByEntry) -> Result<String, Graphq
 
 /// Render a selection set body, validating every field name.
 fn render_selection(fields: &[Field], what: &str) -> Result<String, GraphqlError> {
+    render_selection_depth(fields, what, 0)
+}
+
+fn render_selection_depth(
+    fields: &[Field],
+    what: &str,
+    depth: usize,
+) -> Result<String, GraphqlError> {
+    if depth > MAX_AST_DEPTH {
+        return Err(GraphqlError::InvalidInput(format!(
+            "selection nesting depth exceeds maximum of {MAX_AST_DEPTH}"
+        )));
+    }
     if fields.is_empty() {
         return Ok("__typename".to_string());
     }
@@ -125,13 +162,15 @@ fn render_selection(fields: &[Field], what: &str) -> Result<String, GraphqlError
         let name = validate_name(&field.name, what)?;
         parts.push(match &field.kind {
             FieldKind::Scalar => name.to_string(),
-            FieldKind::Object(children) => {
-                format!("{} {{ {} }}", name, render_selection(children, what)?)
-            }
+            FieldKind::Object(children) => format!(
+                "{} {{ {} }}",
+                name,
+                render_selection_depth(children, what, depth + 1)?
+            ),
             FieldKind::Connection(children) => format!(
                 "{} {{ edges {{ node {{ {} }} }} }}",
                 name,
-                render_selection(children, what)?
+                render_selection_depth(children, what, depth + 1)?
             ),
         });
     }
@@ -168,17 +207,23 @@ pub(crate) fn render_collection_query(
     let mut query = String::with_capacity(256);
     let mut variables = Map::new();
 
+    if let Some(ty) = type_name {
+        validate_name(ty, "type name")?;
+    }
+
     // Build argument list
     let mut args = Vec::new();
     let mut var_defs: Vec<String> = Vec::new();
 
     if let Some(n) = first {
+        let n = validate_non_negative_int(n, "first")?;
         var_defs.push("$first: Int".into());
         args.push("first: $first".to_string());
         variables.insert("first".into(), Value::Number(n.into()));
     }
 
     if let Some(n) = last {
+        let n = validate_non_negative_int(n, "last")?;
         var_defs.push("$last: Int".into());
         args.push("last: $last".to_string());
         variables.insert("last".into(), Value::Number(n.into()));
@@ -197,6 +242,7 @@ pub(crate) fn render_collection_query(
     }
 
     if let Some(n) = offset {
+        let n = validate_non_negative_int(n, "offset")?;
         var_defs.push("$offset: Int".into());
         args.push("offset: $offset".to_string());
         variables.insert("offset".into(), Value::Number(n.into()));
@@ -308,6 +354,9 @@ pub(crate) fn render_mutation(
     let mut variables = Map::new();
 
     let mutation_field = mutation_field_name(collection, kind)?;
+    if let Some(ty) = type_name {
+        validate_name(ty, "type name")?;
+    }
 
     // Build argument list
     let mut args = Vec::new();
@@ -315,35 +364,53 @@ pub(crate) fn render_mutation(
 
     match kind {
         MutationKind::Insert => {
-            if let Some(objs) = objects {
-                match objs {
-                    Value::Array(items) => {
-                        for item in items {
-                            validate_input_object(item, "each inserted object")?;
-                        }
-                    }
-                    _ => {
-                        return Err(GraphqlError::InvalidInput(
-                            "objects must be a JSON array of objects".into(),
-                        ))
+            if set.is_some() || filter.is_some() || at_most.is_some() {
+                return Err(GraphqlError::InvalidInput(
+                    "insert mutation does not accept set(), filter(), or at_most()".into(),
+                ));
+            }
+            let objs = objects.ok_or_else(|| {
+                GraphqlError::InvalidInput("insert mutation requires objects()".into())
+            })?;
+            match objs {
+                Value::Array(items) => {
+                    for item in items {
+                        validate_input_object(item, "each inserted object")?;
                     }
                 }
-                let ty = resolve_type_name(collection, type_name)?;
-                var_defs.push(format!("$objects: [{ty}InsertInput!]!"));
-                args.push("objects: $objects".to_string());
-                variables.insert("objects".into(), objs.clone());
+                _ => {
+                    return Err(GraphqlError::InvalidInput(
+                        "objects must be a JSON array of objects".into(),
+                    ))
+                }
             }
+            let ty = resolve_type_name(collection, type_name)?;
+            var_defs.push(format!("$objects: [{ty}InsertInput!]!"));
+            args.push("objects: $objects".to_string());
+            variables.insert("objects".into(), objs.clone());
         }
         MutationKind::Update => {
-            if let Some(set_val) = set {
-                validate_input_object(set_val, "set")?;
-                let ty = resolve_type_name(collection, type_name)?;
-                var_defs.push(format!("$set: {ty}UpdateInput!"));
-                args.push("set: $set".to_string());
-                variables.insert("set".into(), set_val.clone());
+            if objects.is_some() {
+                return Err(GraphqlError::InvalidInput(
+                    "update mutation does not accept objects()".into(),
+                ));
+            }
+            let set_val = set.ok_or_else(|| {
+                GraphqlError::InvalidInput("update mutation requires set()".into())
+            })?;
+            validate_input_object(set_val, "set")?;
+            let ty = resolve_type_name(collection, type_name)?;
+            var_defs.push(format!("$set: {ty}UpdateInput!"));
+            args.push("set: $set".to_string());
+            variables.insert("set".into(), set_val.clone());
+        }
+        MutationKind::Delete => {
+            if objects.is_some() || set.is_some() {
+                return Err(GraphqlError::InvalidInput(
+                    "delete mutation does not accept objects() or set()".into(),
+                ));
             }
         }
-        MutationKind::Delete => {}
     }
 
     if matches!(kind, MutationKind::Update | MutationKind::Delete) {
@@ -355,6 +422,7 @@ pub(crate) fn render_mutation(
             variables.insert("filter".into(), value);
         }
         if let Some(n) = at_most {
+            let n = validate_non_negative_int(n, "at_most")?;
             var_defs.push("$atMost: Int!".into());
             args.push("atMost: $atMost".to_string());
             variables.insert("atMost".into(), Value::Number(n.into()));

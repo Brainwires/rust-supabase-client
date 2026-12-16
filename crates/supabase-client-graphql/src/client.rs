@@ -86,14 +86,20 @@ impl GraphqlClient {
         api_key: &str,
         http: Option<HttpClient>,
     ) -> Result<Self, GraphqlError> {
-        let base = supabase_url.trim_end_matches('/');
-        let base_url = Url::parse(&format!("{}/graphql/v1", base))?;
-        if base_url.cannot_be_a_base() {
+        let parsed_input = Url::parse(supabase_url)?;
+        if !matches!(parsed_input.scheme(), "http" | "https") || parsed_input.cannot_be_a_base() {
             return Err(GraphqlError::InvalidConfig(format!(
-                "supabase_url cannot be used as a base URL: {}",
+                "supabase_url must use http or https with a host: {}",
                 supabase_url
             )));
         }
+        if parsed_input.query().is_some() || parsed_input.fragment().is_some() {
+            return Err(GraphqlError::InvalidConfig(
+                "supabase_url must not contain a query string or fragment".to_string(),
+            ));
+        }
+        let base = supabase_url.trim_end_matches('/');
+        let base_url = Url::parse(&format!("{}/graphql/v1", base))?;
 
         let mut default_headers = HeaderMap::new();
         default_headers.insert(
@@ -288,7 +294,8 @@ impl GraphqlClient {
             });
         }
 
-        Ok(response.json::<GraphqlResponse<Value>>().await?)
+        let bytes = response.bytes().await?;
+        Ok(serde_json::from_slice::<GraphqlResponse<Value>>(&bytes)?)
     }
 
     /// Start building a collection query.

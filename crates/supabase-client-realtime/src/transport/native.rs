@@ -35,13 +35,18 @@ pub(crate) async fn connect_ws(
         .map_err(|e| RealtimeError::InvalidConfig(format!("Failed to build WS request: {}", e)))?;
 
     for (key, value) in &config.headers {
-        request.headers_mut().insert(
-            http::header::HeaderName::from_bytes(key.as_bytes())
-                .map_err(|e| RealtimeError::InvalidConfig(format!("Invalid header name: {}", e)))?,
-            http::header::HeaderValue::from_str(value.as_str()).map_err(|e| {
-                RealtimeError::InvalidConfig(format!("Invalid header value: {}", e))
-            })?,
-        );
+        let name = http::header::HeaderName::from_bytes(key.as_bytes())
+            .map_err(|e| RealtimeError::InvalidConfig(format!("Invalid header name: {}", e)))?;
+        if is_reserved_ws_header(name.as_str()) {
+            return Err(RealtimeError::InvalidConfig(format!(
+                "Cannot override reserved WebSocket handshake header {:?}",
+                name.as_str()
+            )));
+        }
+        let mut val = http::header::HeaderValue::from_str(value.as_str())
+            .map_err(|e| RealtimeError::InvalidConfig(format!("Invalid header value: {}", e)))?;
+        val.set_sensitive(true);
+        request.headers_mut().insert(name, val);
     }
 
     #[cfg(any(feature = "rustls", feature = "native-tls"))]
@@ -76,9 +81,32 @@ pub(crate) async fn connect_ws(
 /// native-tls.
 #[cfg(feature = "rustls")]
 fn tls_connector() -> Result<Option<tokio_tungstenite::Connector>, RealtimeError> {
-    Ok(Some(tokio_tungstenite::Connector::Rustls(Arc::new(
-        rustls_client_config()?,
-    ))))
+    Ok(Some(tokio_tungstenite::Connector::Rustls(
+        cached_rustls_client_config()?,
+    )))
+}
+
+#[cfg(feature = "rustls")]
+fn cached_rustls_client_config() -> Result<Arc<rustls::ClientConfig>, RealtimeError> {
+    static CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    if let Some(cfg) = CONFIG.get() {
+        return Ok(Arc::clone(cfg));
+    }
+    let built = Arc::new(rustls_client_config()?);
+    let _ = CONFIG.set(Arc::clone(&built));
+    Ok(CONFIG.get().cloned().unwrap_or(built))
+}
+
+fn is_reserved_ws_header(name: &str) -> bool {
+    matches!(
+        name,
+        "host"
+            | "upgrade"
+            | "connection"
+            | "sec-websocket-key"
+            | "sec-websocket-version"
+            | "sec-websocket-extensions"
+    )
 }
 
 #[cfg(all(feature = "native-tls", not(feature = "rustls")))]

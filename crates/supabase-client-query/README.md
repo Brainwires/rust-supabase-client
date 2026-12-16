@@ -15,12 +15,14 @@ Query builder, filters, modifiers, and SQL/PostgREST execution for supabase-clie
 - Response format overrides: `.csv()` and `.geojson()` (select modifiers returning `CsvResponse` / `GeoJsonResponse`: payload, HTTP status, count)
 - Count options: `exact`, `planned`, `estimated` via `count_option()`
 - RPC dry-run with `.rollback()`
-- Optional `direct-sql` feature for direct PostgreSQL execution via sqlx
+- Optional `direct-sql` feature for direct PostgreSQL execution via sqlx (**note:** direct SQL connects straight to PostgreSQL and bypasses PostgREST row-level security unless you switch roles/claims yourself)
+
+> **Security note:** Typed filter methods (`eq`, `in_`, `or_filter`, `like_any_of`, ...) quote and encode values safely. Raw escape hatches (`or_raw`, `or_raw_referenced`, `filter`/`not` list syntax, and `raw_sql_filter`) must not receive untrusted user input directly.
 
 ## Usage
 
 ```rust
-use supabase_client_query::SupabaseClientQueryExt;
+use supabase_client_query::{OrderDirection, SupabaseClientQueryExt};
 
 let response = client.from("cities")
     .select("id, name, country_id")

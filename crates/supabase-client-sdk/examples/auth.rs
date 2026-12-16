@@ -50,7 +50,10 @@ async fn main() -> Result<(), supabase_client_sdk::Error> {
     println!("\n=== Sign in ===");
     let session = auth.sign_in_with_password_email(email, password).await?;
     println!("  Signed in! Token type: {}", session.token_type);
-    println!("  Access token: {}...", &session.access_token[..20]);
+    println!(
+        "  Access token length: {} bytes",
+        session.access_token.len()
+    );
     println!("  User ID: {}", session.user.id);
 
     // ── Session management ──

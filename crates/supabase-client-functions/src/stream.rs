@@ -77,6 +77,7 @@ impl FunctionStream {
             inner: self,
             parser: SseParser::default(),
             pending: VecDeque::new(),
+            pending_err: None,
             done: false,
         }
     }
@@ -89,7 +90,7 @@ impl Stream for FunctionStream {
         self.inner
             .as_mut()
             .poll_next(cx)
-            .map(|item| item.map(|r| r.map_err(FunctionsError::Http)))
+            .map(|item| item.map(|r| r.map_err(|e| FunctionsError::Http(e.without_url()))))
     }
 }
 
@@ -131,6 +132,7 @@ pub struct SseStream {
     inner: FunctionStream,
     parser: SseParser,
     pending: VecDeque<SseEvent>,
+    pending_err: Option<FunctionsError>,
     done: bool,
 }
 
@@ -155,6 +157,9 @@ impl Stream for SseStream {
             if let Some(event) = this.pending.pop_front() {
                 return Poll::Ready(Some(Ok(event)));
             }
+            if let Some(err) = this.pending_err.take() {
+                return Poll::Ready(Some(Err(err)));
+            }
             if this.done {
                 return Poll::Ready(None);
             }
@@ -162,9 +167,8 @@ impl Stream for SseStream {
                 Poll::Ready(Some(Ok(chunk))) => {
                     if let Err(e) = this.parser.feed(&chunk, &mut this.pending) {
                         this.done = true;
-                        this.pending.clear();
                         this.parser = SseParser::default();
-                        return Poll::Ready(Some(Err(e)));
+                        this.pending_err = Some(e);
                     }
                 }
                 Poll::Ready(Some(Err(e))) => {
@@ -210,21 +214,32 @@ impl SseParser {
         out: &mut VecDeque<SseEvent>,
     ) -> Result<(), FunctionsError> {
         if !self.started {
-            // Strip a UTF-8 BOM once the first three bytes are available.
-            let mut probe = std::mem::take(&mut self.line);
-            probe.extend_from_slice(chunk);
-            if probe.len() < 3 && b"\xEF\xBB\xBF".starts_with(&probe) {
-                self.line = probe;
-                return Ok(());
-            }
-            self.started = true;
-            let start = if probe.starts_with(b"\xEF\xBB\xBF") {
-                3
+            // Strip a UTF-8 BOM once the first three bytes are available,
+            // without double-copying large first chunks.
+            if self.line.is_empty() {
+                if chunk.len() < 3 && b"\xEF\xBB\xBF".starts_with(chunk) {
+                    self.line.extend_from_slice(chunk);
+                    return Ok(());
+                }
+                self.started = true;
+                if let Some(rest) = chunk.strip_prefix(b"\xEF\xBB\xBF") {
+                    chunk = rest;
+                }
             } else {
-                0
-            };
-            let probe = probe[start..].to_vec();
-            return self.feed(&probe, out);
+                let need = 3 - self.line.len();
+                let take = need.min(chunk.len());
+                self.line.extend_from_slice(&chunk[..take]);
+                let rest = &chunk[take..];
+                if self.line.len() < 3 && b"\xEF\xBB\xBF".starts_with(&self.line) {
+                    return Ok(());
+                }
+                self.started = true;
+                let prefix = std::mem::take(&mut self.line);
+                if prefix != b"\xEF\xBB\xBF" {
+                    self.feed(&prefix, out)?;
+                }
+                return self.feed(rest, out);
+            }
         }
         if self.skip_lf {
             self.skip_lf = false;
@@ -251,7 +266,7 @@ impl SseParser {
 
     /// Append to the current line, failing once it exceeds the limit.
     fn push_line(&mut self, bytes: &[u8]) -> Result<(), FunctionsError> {
-        if self.line.len() + bytes.len() > MAX_SSE_BUFFER_BYTES {
+        if self.line.len().saturating_add(bytes.len()) > MAX_SSE_BUFFER_BYTES {
             return Err(sse_too_large());
         }
         self.line.extend_from_slice(bytes);
@@ -281,7 +296,12 @@ impl SseParser {
         match field {
             "event" => self.event = Some(value.to_string()),
             "data" => {
-                if self.data.len() + value.len() + usize::from(self.has_data) > MAX_SSE_BUFFER_BYTES
+                if self
+                    .data
+                    .len()
+                    .saturating_add(value.len())
+                    .saturating_add(usize::from(self.has_data))
+                    > MAX_SSE_BUFFER_BYTES
                 {
                     return Err(sse_too_large());
                 }

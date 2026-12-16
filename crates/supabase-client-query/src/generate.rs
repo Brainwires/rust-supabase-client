@@ -344,7 +344,8 @@ pub(crate) fn render_column_list(list: Option<&str>, kind: &str) -> Result<Strin
                 .strip_prefix('"')
                 .and_then(|rest| rest.strip_suffix('"'))
             {
-                if !inner.is_empty() && !inner.contains('"') {
+                if !inner.is_empty() && !inner.contains('"') && validate_column_name(inner).is_ok()
+                {
                     return Ok(quote_ident(inner));
                 }
             } else if is_plain_identifier(item) {

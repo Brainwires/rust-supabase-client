@@ -39,7 +39,7 @@ native-tls = [
     "supabase-client-graphql?/native-tls",
 ]
 query = ["dep:supabase-client-query"]
-derive = ["dep:supabase-client-derive"]
+derive = ["dep:supabase-client-derive", "query"]
 auth = ["dep:supabase-client-auth", "supabase-client-auth?/jwt-verify"]
 ## `FileStore`, a JSON-file session store for the auth client (native only).
 file-store = ["auth", "supabase-client-auth?/file-store"]

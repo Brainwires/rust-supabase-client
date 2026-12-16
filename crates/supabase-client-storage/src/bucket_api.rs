@@ -121,7 +121,7 @@ impl StorageBucketApi {
 
         let req = self
             .client
-            .request(Method::POST, url)
+            .request(Method::POST, url)?
             .header("content-type", header_value(content_type)?)
             .body(data);
         let req = Self::apply_file_options(req, &options)?;
@@ -149,7 +149,7 @@ impl StorageBucketApi {
 
         let req = self
             .client
-            .request(Method::PUT, url)
+            .request(Method::PUT, url)?
             .header("content-type", header_value(content_type)?)
             .body(data);
         let req = Self::apply_file_options(req, &opts)?;
@@ -165,7 +165,7 @@ impl StorageBucketApi {
     #[tracing::instrument(name = "storage.download", skip_all, fields(bucket = %self.bucket_id))]
     pub async fn download(&self, path: &str) -> Result<Vec<u8>, StorageError> {
         let url = self.object_url(&["object"], path)?;
-        let resp = self.client.request(Method::GET, url).send().await?;
+        let resp = self.client.request(Method::GET, url)?.send().await?;
         self.client.handle_bytes_response(resp).await
     }
 
@@ -201,7 +201,7 @@ impl StorageBucketApi {
 
         let resp = self
             .client
-            .request(Method::POST, url)
+            .request(Method::POST, url)?
             .json(&body)
             .send()
             .await?;
@@ -225,7 +225,7 @@ impl StorageBucketApi {
         let body = options.unwrap_or_default();
         let resp = self
             .client
-            .request(Method::POST, url)
+            .request(Method::POST, url)?
             .json(&body)
             .send()
             .await?;
@@ -267,7 +267,7 @@ impl StorageBucketApi {
 
         let resp = self
             .client
-            .request(Method::POST, url)
+            .request(Method::POST, url)?
             .json(&body)
             .send()
             .await?;
@@ -321,7 +321,7 @@ impl StorageBucketApi {
 
         let resp = self
             .client
-            .request(Method::POST, url)
+            .request(Method::POST, url)?
             .json(&body)
             .send()
             .await?;
@@ -352,7 +352,7 @@ impl StorageBucketApi {
 
         let resp = self
             .client
-            .request(Method::DELETE, url)
+            .request(Method::DELETE, url)?
             .json(&body)
             .send()
             .await?;
@@ -375,7 +375,7 @@ impl StorageBucketApi {
         }
         let resp = self
             .client
-            .request(Method::DELETE, url)
+            .request(Method::DELETE, url)?
             .json(&json!({}))
             .send()
             .await?;
@@ -395,39 +395,45 @@ impl StorageBucketApi {
 
         let resp = self
             .client
-            .request(Method::POST, url)
+            .request(Method::POST, url)?
             .json(&body)
             .send()
             .await?;
         let mut result: SignedUrlResponse = self.client.handle_response(resp).await?;
-        result.signed_url = self.absolute(&result.signed_url);
+        result.signed_url = self.absolute(&result.signed_url)?;
         Ok(result)
     }
 
     /// Create signed URLs for multiple files.
     ///
-    /// `expires_in` is the number of seconds until the URLs expire.
+    /// `expires_in` is the number of seconds until the URLs expire. Every path
+    /// is normalized and validated; one invalid path fails the whole call
+    /// before any request is sent.
     pub async fn create_signed_urls(
         &self,
         paths: Vec<&str>,
         expires_in: u64,
     ) -> Result<Vec<SignedUrlBatchEntry>, StorageError> {
         let url = self.bucket_url(&["object", "sign"])?;
+        let normalized = paths
+            .iter()
+            .map(|p| normalize_object_path(p))
+            .collect::<Result<Vec<_>, _>>()?;
         let body = json!({
             "expiresIn": expires_in,
-            "paths": paths,
+            "paths": normalized,
         });
 
         let resp = self
             .client
-            .request(Method::POST, url)
+            .request(Method::POST, url)?
             .json(&body)
             .send()
             .await?;
         let mut results: Vec<SignedUrlBatchEntry> = self.client.handle_response(resp).await?;
         for entry in &mut results {
             if let Some(signed_url) = entry.signed_url.as_mut() {
-                *signed_url = self.absolute(signed_url);
+                *signed_url = self.absolute(signed_url)?;
             }
         }
         Ok(results)
@@ -454,13 +460,23 @@ impl StorageBucketApi {
         Ok(results)
     }
 
-    /// Prefix a server-relative signed URL with the storage base URL.
-    fn absolute(&self, signed_url: &str) -> String {
+    /// Prefix a server-relative signed URL with the storage base URL, or
+    /// validate that an absolute URL uses `http` / `https`.
+    fn absolute(&self, signed_url: &str) -> Result<String, StorageError> {
         if signed_url.starts_with('/') {
             let base = self.client.base_url().as_str().trim_end_matches('/');
-            format!("{}{}", base, signed_url)
+            Ok(format!("{}{}", base, signed_url))
         } else {
-            signed_url.to_string()
+            let parsed = Url::parse(signed_url).map_err(|e| {
+                StorageError::InvalidConfig(format!("invalid signed URL from server: {}", e))
+            })?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err(StorageError::InvalidConfig(format!(
+                    "signed URL from server has unsupported scheme {:?}",
+                    parsed.scheme()
+                )));
+            }
+            Ok(signed_url.to_string())
         }
     }
 
@@ -546,12 +562,12 @@ impl StorageBucketApi {
         }
         let resp = self
             .client
-            .request(Method::POST, url)
+            .request(Method::POST, url)?
             .json(&body)
             .send()
             .await?;
         let mut result: SignedUrlResponse = self.client.handle_response(resp).await?;
-        result.signed_url = append_url_options(&self.absolute(&result.signed_url), options);
+        result.signed_url = append_url_options(&self.absolute(&result.signed_url)?, options);
         Ok(result)
     }
 
@@ -567,7 +583,7 @@ impl StorageBucketApi {
         options: &DownloadOptions,
     ) -> Result<Vec<u8>, StorageError> {
         let url = self.download_url(path, options)?;
-        let resp = self.client.request(Method::GET, url).send().await?;
+        let resp = self.client.request(Method::GET, url)?.send().await?;
         self.client.handle_bytes_response(resp).await
     }
 
@@ -629,7 +645,7 @@ impl StorageBucketApi {
         options: &SignedUploadUrlOptions,
     ) -> Result<SignedUploadUrlResponse, StorageError> {
         let url = self.object_url(&["object", "upload", "sign"], path)?;
-        let mut req = self.client.request(Method::POST, url).json(&json!({}));
+        let mut req = self.client.request(Method::POST, url)?.json(&json!({}));
         if options.upsert {
             req = req.header("x-upsert", "true");
         }
@@ -639,6 +655,9 @@ impl StorageBucketApi {
             return Err(StorageError::InvalidConfig(
                 "No token returned by API".to_string(),
             ));
+        }
+        if let Some(u) = result.url.as_mut() {
+            *u = self.absolute(u)?;
         }
         if result.path.is_none() {
             result.path = Some(normalize_object_path(path)?);
@@ -674,7 +693,7 @@ impl StorageBucketApi {
 
         let req = self
             .client
-            .request(Method::PUT, url)
+            .request(Method::PUT, url)?
             .header("content-type", header_value(content_type)?)
             .body(data);
         let req = Self::apply_file_options(req, &opts)?;
@@ -718,7 +737,7 @@ impl StorageBucketApi {
         if let Some(v) = version_id {
             url.query_pairs_mut().append_pair("versionId", v);
         }
-        let resp = self.client.request(Method::GET, url).send().await?;
+        let resp = self.client.request(Method::GET, url)?.send().await?;
         self.client.handle_response(resp).await
     }
 
@@ -733,7 +752,7 @@ impl StorageBucketApi {
     /// returned as an error.
     pub async fn exists(&self, path: &str) -> Result<bool, StorageError> {
         let url = self.object_url(&["object", "info", "authenticated"], path)?;
-        let resp = self.client.request(Method::GET, url).send().await?;
+        let resp = self.client.request(Method::GET, url)?.send().await?;
         let status = resp.status().as_u16();
         if status < 400 {
             return Ok(true);
@@ -757,7 +776,7 @@ impl StorageBucketApi {
     ) -> Result<Vec<u8>, StorageError> {
         let mut url = self.object_url(&["render", "image", "authenticated"], path)?;
         set_transform_query(&mut url, transform);
-        let resp = self.client.request(Method::GET, url).send().await?;
+        let resp = self.client.request(Method::GET, url)?.send().await?;
         self.client.handle_bytes_response(resp).await
     }
 
@@ -791,18 +810,19 @@ impl StorageBucketApi {
 
         let resp = self
             .client
-            .request(Method::POST, url)
+            .request(Method::POST, url)?
             .json(&body)
             .send()
             .await?;
         let mut result: SignedUrlResponse = self.client.handle_response(resp).await?;
-        result.signed_url = self.absolute(&result.signed_url);
+        result.signed_url = self.absolute(&result.signed_url)?;
         Ok(result)
     }
 
     /// Create batch signed URLs with image transformation.
     ///
     /// Mirrors `supabase.storage.from('bucket').createSignedUrls(paths, expiresIn, { transform })`.
+    /// Every path is normalized and validated before any request is sent.
     pub async fn create_signed_urls_with_transform(
         &self,
         paths: Vec<&str>,
@@ -810,9 +830,13 @@ impl StorageBucketApi {
         transform: &TransformOptions,
     ) -> Result<Vec<SignedUrlBatchEntry>, StorageError> {
         let url = self.bucket_url(&["object", "sign"])?;
+        let normalized = paths
+            .iter()
+            .map(|p| normalize_object_path(p))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut body = json!({
             "expiresIn": expires_in,
-            "paths": paths,
+            "paths": normalized,
         });
         if !transform.is_empty() {
             body["transform"] = transform.to_json();
@@ -820,14 +844,14 @@ impl StorageBucketApi {
 
         let resp = self
             .client
-            .request(Method::POST, url)
+            .request(Method::POST, url)?
             .json(&body)
             .send()
             .await?;
         let mut results: Vec<SignedUrlBatchEntry> = self.client.handle_response(resp).await?;
         for entry in &mut results {
             if let Some(signed_url) = entry.signed_url.as_mut() {
-                *signed_url = self.absolute(signed_url);
+                *signed_url = self.absolute(signed_url)?;
             }
         }
         Ok(results)
@@ -950,6 +974,10 @@ pub(crate) fn encode_metadata(metadata: &serde_json::Value) -> Result<HeaderValu
 
 /// Append a form-encoded `download=<name>` parameter to a signed URL.
 fn append_download(signed_url: &str, name: &str) -> String {
+    if let Ok(mut parsed) = Url::parse(signed_url) {
+        parsed.query_pairs_mut().append_pair("download", name);
+        return parsed.to_string();
+    }
     let separator = if signed_url.contains('?') { "&" } else { "?" };
     let encoded: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
     format!("{}{}download={}", signed_url, separator, encoded)
@@ -958,6 +986,21 @@ fn append_download(signed_url: &str, name: &str) -> String {
 /// Append the `download` and `cacheNonce` options to a signed URL (in that
 /// order, like storage-js).
 fn append_url_options(signed_url: &str, options: &DownloadOptions) -> String {
+    if options.download.is_none() && options.cache_nonce.is_none() {
+        return signed_url.to_string();
+    }
+    if let Ok(mut parsed) = Url::parse(signed_url) {
+        {
+            let mut q = parsed.query_pairs_mut();
+            if let Some(name) = &options.download {
+                q.append_pair("download", name);
+            }
+            if let Some(nonce) = &options.cache_nonce {
+                q.append_pair("cacheNonce", nonce);
+            }
+        }
+        return parsed.to_string();
+    }
     let mut out = match &options.download {
         Some(name) => append_download(signed_url, name),
         None => signed_url.to_string(),

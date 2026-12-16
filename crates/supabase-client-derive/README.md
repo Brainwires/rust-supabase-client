@@ -10,12 +10,14 @@ Derive macros for supabase-client (`#[derive(Table)]`).
 - Struct-level attributes:
   - `#[table(name = "table_name")]` — custom table name (defaults to struct name in snake_case)
   - `#[table(schema = "schema_name")]` — custom schema
+  - `#[table(rename_all = "camelCase")]` — derive column names with a serde `rename_all` rule
 - Field-level attributes:
   - `#[primary_key]` — mark the primary key column
-  - `#[primary_key(auto_generate)]` — exclude from inserts (serial/identity)
+  - `#[primary_key(auto_generate)]` — exclude from inserts and updates (serial/identity)
   - `#[column(name = "col_name")]` — custom column name
   - `#[column(skip)]` — exclude from table mapping
-  - `#[column(auto_generate)]` — exclude from inserts
+  - `#[column(auto_generate)]` — exclude from inserts and updates
+  - `#[column(read_only)]` — exclude from inserts and updates (generated/computed columns)
 
 ## Usage
 

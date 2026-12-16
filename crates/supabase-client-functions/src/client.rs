@@ -93,14 +93,20 @@ impl FunctionsClient {
         api_key: &str,
         http: Option<HttpClient>,
     ) -> Result<Self, FunctionsError> {
-        let base = supabase_url.trim_end_matches('/');
-        let base_url = Url::parse(&format!("{}/functions/v1", base))?;
-        if base_url.cannot_be_a_base() {
+        let parsed_input = Url::parse(supabase_url)?;
+        if !matches!(parsed_input.scheme(), "http" | "https") || parsed_input.cannot_be_a_base() {
             return Err(FunctionsError::InvalidConfig(format!(
-                "supabase_url cannot be used as a base URL: {}",
+                "supabase_url must use http or https with a host: {}",
                 supabase_url
             )));
         }
+        if parsed_input.query().is_some() || parsed_input.fragment().is_some() {
+            return Err(FunctionsError::InvalidConfig(
+                "supabase_url must not contain a query string or fragment".to_string(),
+            ));
+        }
+        let base = supabase_url.trim_end_matches('/');
+        let base_url = Url::parse(&format!("{}/functions/v1", base))?;
         supabase_client_core::keys::warn_if_privileged_on_wasm(api_key, "functions");
 
         // supabase-js parity (`fetchWithAuth`): a global `apikey` or
@@ -227,19 +233,17 @@ impl FunctionsClient {
     /// own percent-encoded segment so `?` and `#` cannot start a query or
     /// fragment, and empty, `.` and `..` segments are rejected.
     ///
-    /// `Url` deletes ASCII tab, LF and CR from its input *after* `push` has
-    /// checked for `.`/`..`, so `".\t."` would become a `..` segment and
-    /// climb out of the prefix. They are removed first, so the segment check
-    /// sees the final text.
+    /// Reject empty, `.` / `..`, or control-character segments (including
+    /// `\t`, `\n`, `\r`, which `Url` would otherwise silently delete after
+    /// path-segment checks, and which could enable allowlist bypasses or log
+    /// injection).
     fn function_url(&self, function_name: &str) -> Result<Url, FunctionsError> {
-        let stripped;
-        let name = if function_name.contains(['\t', '\n', '\r']) {
-            stripped = function_name.replace(['\t', '\n', '\r'], "");
-            stripped.as_str()
-        } else {
-            function_name
-        };
-        let segments: Vec<&str> = name.split('/').collect();
+        if function_name.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(FunctionsError::InvalidFunctionName(
+                function_name.to_string(),
+            ));
+        }
+        let segments: Vec<&str> = function_name.split('/').collect();
         if segments
             .iter()
             .any(|s| s.is_empty() || *s == "." || *s == "..")
@@ -526,12 +530,24 @@ impl FunctionsClient {
     }
 }
 
-/// Try to parse an error message from the response body (JSON first, then plain text).
+/// Try to parse an error message from the response body (JSON first, then a
+/// bounded plain-text summary; the raw body up to 64 KiB stays available on
+/// [`FunctionsError::context`]).
+const MAX_PLAIN_ERROR_MESSAGE_BYTES: usize = 512;
+
 fn parse_error_message(body: &[u8]) -> String {
     if let Ok(api_err) = serde_json::from_slice::<FunctionsApiErrorResponse>(body) {
         return api_err.error_message();
     }
-    String::from_utf8_lossy(body).into_owned()
+    let text = String::from_utf8_lossy(body);
+    if text.len() <= MAX_PLAIN_ERROR_MESSAGE_BYTES {
+        return text.into_owned();
+    }
+    let mut end = MAX_PLAIN_ERROR_MESSAGE_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}... ({} bytes total)", &text[..end], text.len())
 }
 
 #[cfg(test)]
@@ -975,12 +991,15 @@ mod tests {
         }
         assert!(s.received_requests().await.unwrap().is_empty());
 
-        // A tab inside an ordinary segment is dropped, as `Url` would.
-        f.invoke("hel\tlo/wor\nld", InvokeOptions::new())
-            .await
-            .unwrap();
-        let reqs = s.received_requests().await.unwrap();
-        assert_eq!(reqs.last().unwrap().url.path(), "/functions/v1/hello/world");
+        // Control characters inside an otherwise ordinary segment are rejected too.
+        for bad in ["hel\tlo/wor\nld", "hello\0world", "hello\x1bworld"] {
+            let err = f.invoke(bad, InvokeOptions::new()).await.unwrap_err();
+            assert!(
+                matches!(&err, FunctionsError::InvalidFunctionName(n) if n == bad),
+                "{bad:?}: {err:?}"
+            );
+        }
+        assert!(s.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1255,13 +1274,17 @@ mod tests {
             .unwrap_err();
         match err {
             FunctionsError::HttpError {
-                status, message, ..
+                status,
+                message,
+                context,
             } => {
                 assert_eq!(status, 500);
                 assert_eq!(
-                    message.len(),
+                    context.body().len(),
                     supabase_client_core::http::MAX_ERROR_BODY_BYTES
                 );
+                assert!(message.len() < 600, "{}", message.len());
+                assert!(message.contains("65536 bytes total"), "{message}");
             }
             other => panic!("{:?}", other),
         }

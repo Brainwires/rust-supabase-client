@@ -49,6 +49,21 @@ pub fn expand_table_derive(input: &DeriveInput) -> syn::Result<TokenStream> {
 
     // Collect the different field categories
     let all_fields: Vec<&ParsedField> = fields.iter().filter(|f| !f.skip).collect();
+
+    // Reject duplicate column names so generated match arms and SQL column
+    // lists cannot silently collide.
+    let mut seen_columns = std::collections::HashSet::new();
+    for f in &all_fields {
+        if !seen_columns.insert(f.column_name.as_str()) {
+            return Err(syn::Error::new_spanned(
+                &f.ident,
+                format!(
+                    "duplicate column name `{}` in #[derive(Table)]",
+                    f.column_name
+                ),
+            ));
+        }
+    }
     let pk_fields: Vec<&ParsedField> = all_fields
         .iter()
         .filter(|f| f.is_primary_key)
@@ -79,11 +94,13 @@ pub fn expand_table_derive(input: &DeriveInput) -> syn::Result<TokenStream> {
         .map(|f| f.column_name.as_str())
         .collect();
 
-    // Generate field_to_column match arms
+    // Generate field_to_column match arms (strip raw-identifier `r#` prefix to
+    // match `parse.rs`).
     let field_to_column_arms: Vec<TokenStream> = all_fields
         .iter()
         .map(|f| {
-            let field_name = f.ident.to_string();
+            let raw = f.ident.to_string();
+            let field_name = raw.strip_prefix("r#").unwrap_or(&raw);
             let col_name = &f.column_name;
             quote! { #field_name => ::core::option::Option::Some(#col_name) }
         })
@@ -93,7 +110,8 @@ pub fn expand_table_derive(input: &DeriveInput) -> syn::Result<TokenStream> {
     let column_to_field_arms: Vec<TokenStream> = all_fields
         .iter()
         .map(|f| {
-            let field_name = f.ident.to_string();
+            let raw = f.ident.to_string();
+            let field_name = raw.strip_prefix("r#").unwrap_or(&raw);
             let col_name = &f.column_name;
             quote! { #col_name => ::core::option::Option::Some(#field_name) }
         })

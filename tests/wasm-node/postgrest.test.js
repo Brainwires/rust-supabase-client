@@ -123,3 +123,139 @@ describe('PostgREST CRUD', () => {
     client.free();
   });
 });
+
+describe('Fluent PostgREST query builder (from + rpc)', () => {
+  let mock;
+
+  before(async () => {
+    mock = await createMockServer(API_KEY);
+  });
+
+  after(async () => {
+    await mock.close();
+  });
+
+  it('from().select() chains filters, modifiers, count and schema', async () => {
+    mock.requestLog.length = 0;
+    mock.setResponse('GET', '/rest/v1/cities', {
+      status: 200,
+      headers: { 'Content-Range': '0-1/42' },
+      body: MOCK_ROWS,
+    });
+    const client = new WasmSupabaseClient(mock.url, API_KEY);
+    const res = await client
+      .from('cities')
+      .select('id,name', { count: 'exact' })
+      .eq('active', true)
+      .neq('role', 'guest')
+      .gte('age', 18)
+      .in('id', [1, 2])
+      .is('deleted_at', null)
+      .order('name', { ascending: false, nullsFirst: true })
+      .limit(5)
+      .schema('custom')
+      .execute();
+
+    assert.deepEqual(res.data, MOCK_ROWS);
+    assert.equal(res.count, 42);
+    assert.equal(res.status, 200);
+
+    const req = mock.requestLog.find((r) => r.path === '/rest/v1/cities');
+    assert.ok(req);
+    assert.equal(req.headers['accept-profile'], 'custom');
+    assert.match(req.headers['prefer'], /count=exact/);
+    assert.match(req.query, /select=id,name/);
+    assert.match(req.query, /active=eq\.true/);
+    assert.match(req.query, /role=neq\.guest/);
+    assert.match(req.query, /age=gte\.18/);
+    assert.match(req.query, /id=in\.\(1,2\)/);
+    assert.match(req.query, /deleted_at=is\.null/);
+    assert.match(req.query, /order=name\.desc\.nullsfirst/);
+    assert.match(req.query, /limit=5/);
+    client.free();
+  });
+
+  it('single() and maybeSingle() unwrap single rows and handle empty results', async () => {
+    const m = await createMockServer(API_KEY);
+    m.setResponse('GET', '/rest/v1/one', { status: 200, body: { id: 1, name: 'Alice' } });
+    m.setResponse('GET', '/rest/v1/empty', { status: 200, body: [] });
+    const client = new WasmSupabaseClient(m.url, API_KEY);
+
+    const one = await client.from('one').select('*').single().execute();
+    assert.deepEqual(one.data, { id: 1, name: 'Alice' });
+
+    const maybeNone = await client.from('empty').select('*').maybeSingle().execute();
+    assert.equal(maybeNone.data, null);
+
+    await assert.rejects(client.from('empty').select('*').single().execute());
+
+    client.free();
+    await m.close();
+  });
+
+  it('insert, upsert, update and delete support options, filters and returning select()', async () => {
+    mock.requestLog.length = 0;
+    const client = new WasmSupabaseClient(mock.url, API_KEY);
+
+    await client
+      .from('items')
+      .insert([{ name: 'a' }, { name: 'b', note: 'hi' }], { defaultToNull: false })
+      .select('id,name')
+      .execute();
+    const ins = mock.requestLog.find((r) => r.method === 'POST' && r.path === '/rest/v1/items');
+    assert.ok(ins);
+    assert.match(ins.headers['prefer'], /missing=default/);
+    assert.match(ins.headers['prefer'], /return=representation/);
+    assert.match(ins.query, /select=id,name/);
+
+    mock.requestLog.length = 0;
+    await client
+      .from('items')
+      .upsert({ id: 1, name: 'a' }, { onConflict: 'id', ignoreDuplicates: true })
+      .select()
+      .execute();
+    const ups = mock.requestLog.find((r) => r.method === 'POST' && r.path === '/rest/v1/items');
+    assert.ok(ups);
+    assert.match(ups.headers['prefer'], /resolution=ignore-duplicates/);
+    assert.match(ups.query, /on_conflict=id/);
+
+    mock.requestLog.length = 0;
+    await client.from('items').update({ name: 'updated' }).eq('id', 1).select().execute();
+    const upd = mock.requestLog.find((r) => r.method === 'PATCH' && r.path === '/rest/v1/items');
+    assert.ok(upd);
+    assert.match(upd.query, /id=eq\.1/);
+
+    mock.requestLog.length = 0;
+    await client.from('items').delete().eq('id', 1).execute();
+    const del = mock.requestLog.find((r) => r.method === 'DELETE' && r.path === '/rest/v1/items');
+    assert.ok(del);
+    assert.match(del.query, /id=eq\.1/);
+
+    client.free();
+  });
+
+  it('rpc() sends POST or GET with filters and modifiers', async () => {
+    mock.requestLog.length = 0;
+    const client = new WasmSupabaseClient(mock.url, API_KEY);
+
+    const postRes = await client.rpc('add_numbers', { a: 1, b: 2 }).execute();
+    assert.deepEqual(postRes.data, MOCK_ROWS);
+    const postReq = mock.requestLog.find((r) => r.path === '/rest/v1/rpc/add_numbers');
+    assert.equal(postReq.method, 'POST');
+    assert.deepEqual(JSON.parse(postReq.body), { a: 1, b: 2 });
+
+    mock.requestLog.length = 0;
+    await client
+      .rpc('list_cities', { country: 'NZ' }, { get: true })
+      .eq('active', true)
+      .limit(3)
+      .execute();
+    const getReq = mock.requestLog.find((r) => r.path === '/rest/v1/rpc/list_cities');
+    assert.equal(getReq.method, 'GET');
+    assert.match(getReq.query, /country=NZ/);
+    assert.match(getReq.query, /active=eq\.true/);
+    assert.match(getReq.query, /limit=3/);
+
+    client.free();
+  });
+});

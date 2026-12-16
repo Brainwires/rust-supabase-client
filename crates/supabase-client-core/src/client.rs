@@ -31,6 +31,7 @@ pub struct SupabaseClient {
     config: Arc<SupabaseConfig>,
     http: HttpClient,
     connect_timeout: Option<Duration>,
+    read_timeout: Option<Duration>,
     /// The signed-in user's access token, shared by every clone and by the
     /// service clients created from this client.
     access_token: AccessToken,
@@ -82,15 +83,16 @@ impl SupabaseClient {
 
     /// Create a client from an existing pool (direct-sql mode).
     ///
-    /// Panics only if the TLS backend cannot be initialized (like
-    /// `reqwest::Client::new()`); use [`ClientBuilder::build_with_pool`] for
-    /// a fallible version with HTTP options.
+    /// Panics if `config` fails validation (invalid URL, key or schema) or if
+    /// the TLS backend cannot be initialized; use
+    /// [`ClientBuilder::build_with_pool`] for a fallible version with HTTP
+    /// options.
     #[cfg(feature = "direct-sql")]
     #[cfg_attr(docsrs, doc(cfg(feature = "direct-sql")))]
     pub fn from_pool(pool: PgPool, config: SupabaseConfig) -> Self {
         ClientBuilder::from_config(config)
             .build_with_pool(pool)
-            .expect("failed to build the HTTP client")
+            .expect("failed to build SupabaseClient from pool")
     }
 
     /// The configured HTTP transport: the `reqwest::Client` plus the global
@@ -118,6 +120,12 @@ impl SupabaseClient {
     /// configured with; `None` on wasm32 or with a custom `http_client`.
     pub fn connect_timeout(&self) -> Option<Duration> {
         self.connect_timeout
+    }
+
+    /// The per-read HTTP timeout the HTTP client was configured with, if any;
+    /// `None` on wasm32 or with a custom `http_client`.
+    pub fn read_timeout(&self) -> Option<Duration> {
+        self.read_timeout
     }
 
     /// The retry policy for idempotent PostgREST requests.
@@ -244,7 +252,9 @@ pub struct ClientBuilder {
     config: SupabaseConfig,
     timeout: Option<Duration>,
     connect_timeout: Option<Duration>,
+    read_timeout: Option<Duration>,
     headers: HeaderMap,
+    invalid_header: Option<String>,
     http_client: Option<reqwest::Client>,
     retry: RetryConfig,
     allow_privileged_key: bool,
@@ -261,7 +271,9 @@ impl ClientBuilder {
             connect_timeout: Some(crate::http::CONNECT_TIMEOUT),
             #[cfg(target_arch = "wasm32")]
             connect_timeout: None,
+            read_timeout: None,
             headers: HeaderMap::new(),
+            invalid_header: None,
             http_client: None,
             retry: RetryConfig::default(),
             allow_privileged_key: false,
@@ -287,8 +299,32 @@ impl ClientBuilder {
     /// Time allowed to establish a TCP connection (default 10 s). Native
     /// targets only: the browser's `fetch` has no connect timeout. Ignored
     /// when a custom [`http_client`](Self::http_client) is used.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     pub fn connect_timeout(mut self, timeout: Duration) -> Self {
-        self.connect_timeout = Some(timeout);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.connect_timeout = Some(timeout);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = timeout;
+        self
+    }
+
+    /// Maximum idle time allowed between reads on a response body. Native
+    /// targets only: the browser's `fetch` has no read timeout. Ignored when a
+    /// custom [`http_client`](Self::http_client) is used.
+    ///
+    /// Unlike [`timeout`](Self::timeout) (which bounds the whole request
+    /// including streaming bodies), a read timeout fails stalled connections
+    /// without killing long-lived active streams.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    pub fn read_timeout(mut self, timeout: Duration) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.read_timeout = Some(timeout);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = timeout;
         self
     }
 
@@ -325,28 +361,45 @@ impl ClientBuilder {
                 mark_if_secret(&n, &mut v);
                 self.headers.insert(n, v);
             }
-            // Recorded as an invalid header so `build()` reports it.
-            _ => {
-                let shown = match HeaderName::from_bytes(name.as_bytes()) {
-                    Ok(n) if is_secret_header(&n) => "(redacted)",
-                    _ => value,
+            // Recorded as an invalid header so `build()` reports it without
+            // ever leaking potentially secret header values.
+            (name_res, _) => {
+                let shown = match name_res {
+                    Ok(n) if !is_secret_header(&n) => {
+                        if value.chars().all(|c| !c.is_control()) {
+                            value
+                        } else {
+                            "(unprintable)"
+                        }
+                    }
+                    // Invalid header name (e.g. `"Authorization "` with a
+                    // trailing space) or a known secret header: redact value.
+                    _ => "(redacted)",
                 };
-                self.headers.insert(
-                    INVALID_HEADER_MARKER,
-                    HeaderValue::from_str(&format!("{name}: {shown}"))
-                        .unwrap_or_else(|_| HeaderValue::from_static("(unprintable)")),
-                );
+                if self.invalid_header.is_none() {
+                    let safe_name: String = name
+                        .chars()
+                        .map(|c| if c.is_control() { '?' } else { c })
+                        .collect();
+                    self.invalid_header = Some(format!("{safe_name}: {shown}"));
+                }
             }
         }
         self
     }
 
     /// Add `headers` to every request (see [`header`](Self::header)).
+    ///
+    /// Preserves multi-valued headers; any header name present in `headers`
+    /// replaces previous values of the same name.
     pub fn global_headers(mut self, headers: HeaderMap) -> Self {
-        for (name, value) in headers.iter() {
-            let mut value = value.clone();
-            mark_if_secret(name, &mut value);
-            self.headers.insert(name.clone(), value);
+        for name in headers.keys() {
+            self.headers.remove(name);
+            for value in headers.get_all(name) {
+                let mut value = value.clone();
+                mark_if_secret(name, &mut value);
+                self.headers.append(name.clone(), value);
+            }
         }
         self
     }
@@ -425,17 +478,25 @@ impl ClientBuilder {
     #[cfg(feature = "direct-sql")]
     #[cfg_attr(docsrs, doc(cfg(feature = "direct-sql")))]
     pub async fn connect(self) -> SupabaseResult<SupabaseClient> {
+        // Validate client configuration and headers before opening a live DB pool.
+        self.validate_before_build()?;
         let db_url = self.config.db_url().ok_or_else(|| {
             SupabaseError::Config("database_url is required for direct-sql mode".into())
         })?;
         let pool_cfg = self.config.pool_config();
+        let mut opts: sqlx::postgres::PgConnectOptions = db_url
+            .parse()
+            .map_err(|e| SupabaseError::Database(Box::new(e)))?;
+        if let Some(cap) = pool_cfg.statement_cache_capacity {
+            opts = opts.statement_cache_capacity(cap);
+        }
         let pool = PgPoolOptions::new()
             .max_connections(pool_cfg.max_connections)
             .min_connections(pool_cfg.min_connections)
             .acquire_timeout(pool_cfg.acquire_timeout)
             .idle_timeout(pool_cfg.idle_timeout)
             .max_lifetime(pool_cfg.max_lifetime)
-            .connect(db_url)
+            .connect_with(opts)
             .await?;
         self.finish(Some(pool))
     }
@@ -447,25 +508,29 @@ impl ClientBuilder {
         self.finish(Some(pool))
     }
 
-    fn finish(
-        self,
-        #[cfg(feature = "direct-sql")] pool: Option<PgPool>,
-    ) -> SupabaseResult<SupabaseClient> {
+    fn validate_before_build(&self) -> SupabaseResult<()> {
         validate_config(&self.config)?;
         if !self.allow_privileged_key {
             check_privileged_key(&self.config, cfg!(target_arch = "wasm32"))?;
         }
-        if let Some(bad) = self.headers.get(INVALID_HEADER_MARKER) {
+        if let Some(bad) = &self.invalid_header {
             return Err(SupabaseError::Config(format!(
-                "invalid global header {}",
-                bad.to_str().unwrap_or("(unprintable)")
+                "invalid global header {bad}"
             )));
         }
+        Ok(())
+    }
 
-        let connect_timeout = if self.http_client.is_some() {
-            None
+    fn finish(
+        self,
+        #[cfg(feature = "direct-sql")] pool: Option<PgPool>,
+    ) -> SupabaseResult<SupabaseClient> {
+        self.validate_before_build()?;
+
+        let (connect_timeout, read_timeout) = if self.http_client.is_some() {
+            (None, None)
         } else {
-            self.connect_timeout
+            (self.connect_timeout, self.read_timeout)
         };
         let client = match self.http_client {
             Some(client) => client,
@@ -474,6 +539,11 @@ impl ClientBuilder {
                 #[cfg(not(target_arch = "wasm32"))]
                 let builder = match self.connect_timeout {
                     Some(t) => builder.connect_timeout(t),
+                    None => builder,
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                let builder = match self.read_timeout {
+                    Some(t) => builder.read_timeout(t),
                     None => builder,
                 };
                 builder.build().map_err(|err| SupabaseError::Http {
@@ -493,6 +563,7 @@ impl ClientBuilder {
             config: Arc::new(self.config),
             http,
             connect_timeout,
+            read_timeout,
             access_token: AccessToken::new(),
             extensions: Arc::new(self.extensions),
             #[cfg(feature = "direct-sql")]
@@ -501,19 +572,37 @@ impl ClientBuilder {
     }
 }
 
-/// Header name under which an invalid `header()` call is remembered until
-/// `build()` reports it (never sent).
-const INVALID_HEADER_MARKER: HeaderName = HeaderName::from_static("x-supabase-invalid-header");
-
-/// Reject configuration values that cannot be sent as HTTP headers, so the
-/// problem surfaces here as `SupabaseError::Config` instead of as a panic or
-/// a failed request when the first query is built.
+/// Reject invalid URLs, empty/invalid keys, or invalid schemas so problems
+/// surface here as `SupabaseError::Config` instead of failing lazily.
 fn validate_config(config: &SupabaseConfig) -> SupabaseResult<()> {
+    let parsed = url::Url::parse(config.url())
+        .map_err(|err| SupabaseError::Config(format!("supabase_url is not a valid URL: {err}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.cannot_be_a_base() {
+        return Err(SupabaseError::Config(
+            "supabase_url must use http or https with a host".into(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(SupabaseError::Config(
+            "supabase_url must not contain a query string or fragment".into(),
+        ));
+    }
+    if config.api_key().trim().is_empty() {
+        return Err(SupabaseError::Config(
+            "supabase_key must not be empty".into(),
+        ));
+    }
     HeaderValue::from_str(config.api_key()).map_err(|err| {
         SupabaseError::Config(format!(
             "supabase_key is not a valid HTTP header value: {}",
             err
         ))
+    })?;
+    if config.default_schema().trim().is_empty() {
+        return Err(SupabaseError::Config("schema must not be empty".into()));
+    }
+    HeaderValue::from_str(config.default_schema()).map_err(|err| {
+        SupabaseError::Config(format!("schema is not a valid HTTP header value: {}", err))
     })?;
     Ok(())
 }
@@ -878,5 +967,75 @@ mod tests {
         assert_eq!(cloned.supabase_url(), client.supabase_url());
         assert_eq!(cloned.api_key(), client.api_key());
         assert_eq!(cloned.schema(), client.schema());
+    }
+
+    #[test]
+    fn test_validate_config_rejects_bad_url_key_and_schema() {
+        for bad_url in [
+            "",
+            "not-a-url",
+            "ftp://example.com",
+            "https://example.supabase.co?foo=bar",
+            "https://example.supabase.co#frag",
+        ] {
+            let err = SupabaseClient::new(SupabaseConfig::new(bad_url, "key")).unwrap_err();
+            assert!(matches!(err, SupabaseError::Config(_)), "{bad_url}: {err}");
+        }
+        assert!(matches!(
+            SupabaseClient::new(SupabaseConfig::new("https://example.supabase.co", "")),
+            Err(SupabaseError::Config(_))
+        ));
+        assert!(matches!(
+            SupabaseClient::new(
+                SupabaseConfig::new("https://example.supabase.co", "key").schema("")
+            ),
+            Err(SupabaseError::Config(_))
+        ));
+        assert!(matches!(
+            SupabaseClient::new(
+                SupabaseConfig::new("https://example.supabase.co", "key").schema("public\r\n")
+            ),
+            Err(SupabaseError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn test_invalid_header_name_redacts_secret_value() {
+        let builder = SupabaseClient::builder("https://example.supabase.co", "key")
+            .header("Authorization ", "Bearer top-secret-token");
+        let dbg = format!("{:?}", builder);
+        assert!(!dbg.contains("top-secret-token"), "{dbg}");
+        let err = builder.build().unwrap_err();
+        assert!(!err.to_string().contains("top-secret-token"), "{err}");
+    }
+
+    #[test]
+    fn test_global_headers_preserves_multi_valued_headers() {
+        let mut extra = HeaderMap::new();
+        extra.append("x-tag", HeaderValue::from_static("a"));
+        extra.append("x-tag", HeaderValue::from_static("b"));
+        let client = SupabaseClient::builder("https://example.supabase.co", "key")
+            .global_headers(extra)
+            .build()
+            .unwrap();
+        let vals: Vec<&str> = client
+            .global_headers()
+            .get_all("x-tag")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(vals, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn test_read_timeout_setter() {
+        let client = SupabaseClient::builder("https://example.supabase.co", "key")
+            .read_timeout(Duration::from_secs(15))
+            .build()
+            .unwrap();
+        #[cfg(not(target_arch = "wasm32"))]
+        assert_eq!(client.read_timeout(), Some(Duration::from_secs(15)));
+        #[cfg(target_arch = "wasm32")]
+        assert_eq!(client.read_timeout(), None);
     }
 }

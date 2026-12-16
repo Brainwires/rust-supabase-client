@@ -28,6 +28,8 @@ export interface InvokeOptions {
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "HEAD";
   /** Region to run the function in, sent as `x-region` (e.g. "us-east-1"). */
   region?: string;
+  /** Per-call total timeout in milliseconds (aborts the fetch via AbortController). */
+  timeout?: number;
 }
 "#;
 
@@ -58,6 +60,8 @@ struct JsInvokeOptions {
     method: Option<String>,
     #[serde(default)]
     region: Option<String>,
+    #[serde(default)]
+    timeout: Option<u64>,
 }
 
 fn parse_method(method: &str) -> Result<HttpMethod, JsValue> {
@@ -148,6 +152,9 @@ impl WasmFunctionsClient {
         }
         if let Some(headers) = js_options.headers {
             invoke_options = invoke_options.headers(headers);
+        }
+        if let Some(timeout_ms) = js_options.timeout {
+            invoke_options = invoke_options.timeout(std::time::Duration::from_millis(timeout_ms));
         }
 
         let response = self

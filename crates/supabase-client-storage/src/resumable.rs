@@ -388,6 +388,11 @@ impl ResumableUpload {
         let url = endpoint
             .join(raw)
             .map_err(|e| StorageError::InvalidConfig(format!("invalid upload URL: {}", e)))?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(StorageError::InvalidConfig(
+                "upload URL must not contain userinfo credentials".to_string(),
+            ));
+        }
         let prefix = format!("{}/", endpoint.path());
         if url.origin() != endpoint.origin() || !url.path().starts_with(&prefix) {
             return Err(StorageError::InvalidConfig(format!(
@@ -414,7 +419,7 @@ impl ResumableUpload {
         let mut req = self
             .api
             .client()
-            .request(Method::POST, endpoint)
+            .request(Method::POST, endpoint)?
             .header("tus-resumable", TUS_VERSION)
             .header("upload-length", total)
             .header(
@@ -446,7 +451,7 @@ impl ResumableUpload {
         let resp = self
             .api
             .client()
-            .request(Method::HEAD, url.clone())
+            .request(Method::HEAD, url.clone())?
             .header("tus-resumable", TUS_VERSION)
             .header("cache-control", "no-store")
             .send()
@@ -469,7 +474,7 @@ impl ResumableUpload {
         let resp = self
             .api
             .client()
-            .request(Method::PATCH, url.clone())
+            .request(Method::PATCH, url.clone())?
             .header("tus-resumable", TUS_VERSION)
             .header("upload-offset", offset)
             .header("content-type", "application/offset+octet-stream")

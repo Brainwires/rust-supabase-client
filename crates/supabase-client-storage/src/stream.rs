@@ -81,7 +81,7 @@ impl StorageBucketApi {
             .unwrap_or("application/octet-stream");
         let mut req = self
             .client()
-            .request(method, url)
+            .request(method, url)?
             .header("content-type", header_value(content_type)?)
             .body(reqwest::Body::wrap_stream(stream));
         if let Some(len) = content_length {
@@ -112,7 +112,7 @@ impl StorageBucketApi {
         options: &DownloadOptions,
     ) -> Result<ByteStream, StorageError> {
         let url = self.download_url(path, options)?;
-        let resp = self.client().request(Method::GET, url).send().await?;
+        let resp = self.client().request(Method::GET, url)?.send().await?;
         let status = resp.status().as_u16();
         if status >= 400 {
             return Err(self.client().parse_error(status, resp).await);
@@ -282,6 +282,45 @@ mod tests {
         };
         assert!(
             matches!(err, StorageError::ResponseTooLarge { limit: 1024 }),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_stream_enforces_chunked_size_cap_without_content_length() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let mut req = Vec::new();
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).unwrap();
+                if n == 0 {
+                    return;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+            let _ = sock.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            );
+            for len in [400usize, 400, 400] {
+                let _ = sock.write_all(format!("{len:x}\r\n").as_bytes());
+                let _ = sock.write_all(&vec![b'a'; len]);
+                let _ = sock.write_all(b"\r\n");
+                let _ = sock.flush();
+            }
+            let _ = sock.write_all(b"0\r\n\r\n");
+        });
+
+        let st = StorageClient::new(&format!("http://{addr}"), "k")
+            .unwrap()
+            .with_max_download_size(Some(1000));
+        let stream = st.from("b").download_stream("chunked").await.unwrap();
+        let err = stream.try_collect::<Vec<Bytes>>().await.unwrap_err();
+        assert!(
+            matches!(err, StorageError::ResponseTooLarge { limit: 1000 }),
             "{err:?}"
         );
     }

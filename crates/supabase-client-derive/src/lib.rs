@@ -56,8 +56,11 @@ use syn::{parse_macro_input, DeriveInput};
 ///
 /// # Example
 ///
-/// ```ignore
-/// #[derive(Table, sqlx::FromRow)]
+/// ```rust,no_run
+/// use serde::Deserialize;
+/// use supabase_client_derive::Table;
+///
+/// #[derive(Table, Deserialize, Debug)]
 /// #[table(name = "cities")]
 /// struct City {
 ///     #[primary_key(auto_generate)]

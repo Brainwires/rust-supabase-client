@@ -247,21 +247,22 @@ pub async fn send_with_retry(
 }
 
 /// A pseudo-random fraction in `[0, 1)`. Not cryptographic: it only spreads
-/// retry times out. Seeded from the std hasher's per-process randomness and
-/// a counter, so it needs no extra dependency and works on wasm32.
+/// retry times out. Seeded once from the std hasher's per-process randomness
+/// and advanced atomically, so concurrent callers never draw the same step.
 fn jitter_fraction() -> f64 {
     use std::hash::{BuildHasher, Hasher};
-    static STATE: AtomicU64 = AtomicU64::new(0);
-    let mut x = STATE.load(Ordering::Relaxed);
-    if x == 0 {
+    use std::sync::OnceLock;
+    static STATE: OnceLock<AtomicU64> = OnceLock::new();
+    let state = STATE.get_or_init(|| {
         let seed = std::collections::hash_map::RandomState::new()
             .build_hasher()
             .finish();
-        x = seed | 1;
-    }
-    // splitmix64 step.
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    STATE.store(x, Ordering::Relaxed);
+        AtomicU64::new(seed | 1)
+    });
+    // splitmix64 step (atomic fetch_add prevents concurrent identical draws).
+    let x = state
+        .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
+        .wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = x;
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);

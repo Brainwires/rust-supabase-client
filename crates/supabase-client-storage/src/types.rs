@@ -1041,7 +1041,7 @@ impl TransformOptions {
 /// File metadata returned by `info()`.
 ///
 /// Matches the response from Supabase Storage `info` endpoint.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct FileInfo {
     /// Object id.

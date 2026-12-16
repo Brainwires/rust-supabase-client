@@ -96,7 +96,7 @@ mod token_machine;
 pub use admin::AdminClient;
 pub use client::{AuthClient, AuthClientOptions};
 pub use error::{AuthError, AuthErrorCode, GoTrueErrorResponse, WeakPassword};
-pub use jwt::{JwtHeader, VerifiedClaims, JWT_LEEWAY_SECS};
+pub use jwt::{JwtHeader, JwtVerifyOptions, VerifiedClaims, JWT_LEEWAY_SECS};
 pub use oauth_grant::{
     ManagedOAuthGrant, ManagedOAuthGrantBuilder, OAuthGrantEvent, OAuthGrantSubscription,
     OAuthTokens, TokenPersister, DEFAULT_GRANT_REFRESH_MARGIN,

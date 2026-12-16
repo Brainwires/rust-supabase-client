@@ -54,8 +54,8 @@ impl<T> SupabaseResponse<T> {
     pub fn error(err: SupabaseError) -> Self {
         let status = match &err {
             SupabaseError::NoRows => StatusCode::NotFound,
-            #[cfg(feature = "direct-sql")]
-            SupabaseError::Database(_) => StatusCode::InternalError,
+            SupabaseError::PostgRest { status: 404, .. } => StatusCode::NotFound,
+            SupabaseError::PostgRest { status: 409, .. } => StatusCode::Conflict,
             _ => StatusCode::InternalError,
         };
         Self {

@@ -128,7 +128,10 @@ async function createPhoenixMockServer({ log } = {}) {
       case 'phx_join': {
         const config = (msg.payload && msg.payload.config) || {};
         conn.channels.set(msg.topic, { joinRef: msg.join_ref ?? msg.ref, config });
-        reply(conn, msg, 'ok', { postgres_changes: [] });
+        const pgChanges = Array.isArray(config.postgres_changes)
+          ? config.postgres_changes.map((f, idx) => ({ id: idx + 1, ...f }))
+          : [];
+        reply(conn, msg, 'ok', { postgres_changes: pgChanges });
         if (config.presence && config.presence.enabled) {
           send(conn, {
             topic: msg.topic,

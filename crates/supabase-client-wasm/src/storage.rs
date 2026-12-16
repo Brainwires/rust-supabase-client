@@ -5,6 +5,10 @@ use serde_json::{json, Value as JsonValue};
 use wasm_bindgen::prelude::*;
 
 use supabase_client_sdk::prelude::*;
+use supabase_client_sdk::storage::{
+    DownloadOptions, ImageFormat, ResizeMode, SearchV2Options, SignedUploadUrlOptions,
+    TransformOptions, VersioningStatus,
+};
 
 use crate::WasmSupabaseClient;
 use crate::{from_js, from_js_or_default, get_or_init, js_err, to_js_value, type_error};
@@ -29,6 +33,10 @@ export interface BucketOptions {
   /** Maximum object size in bytes. */
   fileSizeLimit?: number;
   allowedMimeTypes?: string[];
+  /** Bucket type: `"STANDARD"` or `"ANALYTICS"` (create only). */
+  type?: string;
+  /** Object versioning state: `"DISABLED"`, `"ENABLED"`, or `"SUSPENDED"`. */
+  versioningStatus?: "DISABLED" | "ENABLED" | "SUSPENDED";
 }
 
 /** An object (or folder placeholder) in a bucket, as returned by `list` / `remove`. */
@@ -41,6 +49,26 @@ export interface FileObject {
   metadata: Record<string, unknown> | null;
 }
 
+/** Object metadata returned by `info(path)`. */
+export interface FileInfo {
+  id: string | null;
+  name: string | null;
+  version: string | null;
+  size: number | null;
+  content_type: string | null;
+  cache_control: string | null;
+  etag: string | null;
+  content_encoding: string | null;
+  last_modified: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  bucket_id: string | null;
+  metadata: Record<string, unknown> | null;
+  archived_at: string | null;
+  is_delete_marker: boolean | null;
+  is_versioned: boolean | null;
+}
+
 /** Options for `upload`, `update` and `uploadToSignedUrl`. */
 export interface FileOptions {
   /** Defaults to "application/octet-stream". */
@@ -51,6 +79,8 @@ export interface FileOptions {
   upsert?: boolean;
   /** Custom object metadata. */
   metadata?: Record<string, unknown>;
+  /** `Content-Encoding` of pre-compressed bytes (e.g. `"gzip"`). */
+  contentEncoding?: string;
   /**
    * Extra request headers. They never replace `content-type`, `content-length`,
    * `apikey` or `authorization`, nor `cache-control` / `x-upsert` / `x-metadata`
@@ -59,12 +89,57 @@ export interface FileOptions {
   headers?: Record<string, string>;
 }
 
+/** Server-side image transform options. */
+export interface TransformOptions {
+  width?: number;
+  height?: number;
+  resize?: "cover" | "contain" | "fill";
+  quality?: number;
+  format?: "origin";
+}
+
+/** Options for `download`, `createSignedUrl`, `createSignedUrls`, `getPublicUrl` and `tryGetPublicUrl`. */
+export interface DownloadOptions {
+  transform?: TransformOptions;
+  /** `true` downloads with the original filename; a string sets the download filename. */
+  download?: boolean | string;
+  cacheNonce?: string;
+  versionId?: string;
+}
+
+/** Options for `info(path, options?)`. */
+export interface FileInfoOptions {
+  versionId?: string;
+}
+
 /** Options for `list`. */
 export interface SearchOptions {
   limit?: number;
   offset?: number;
   sortBy?: { column: string; order?: "asc" | "desc" };
   search?: string;
+}
+
+/** Options for `listV2`. */
+export interface SearchV2Options {
+  limit?: number;
+  prefix?: string;
+  cursor?: string;
+  withDelimiter?: boolean;
+  sortBy?: { column: string; order?: "asc" | "desc" };
+}
+
+/** One page returned by `listV2`. */
+export interface SearchV2Result {
+  hasNext: boolean;
+  folders: { name: string; key: string | null }[];
+  objects: Record<string, unknown>[];
+  nextCursor: string | null;
+}
+
+/** Options for `createSignedUploadUrl(path, options?)`. */
+export interface SignedUploadUrlOptions {
+  upsert?: boolean;
 }
 
 /** Result of `upload` / `update`. */
@@ -126,21 +201,41 @@ struct JsBucketOptions {
     file_size_limit: Option<i64>,
     #[serde(default)]
     allowed_mime_types: Option<Vec<String>>,
+    #[serde(default, rename = "type")]
+    bucket_type: Option<String>,
+    #[serde(default)]
+    versioning_status: Option<String>,
 }
 
-impl From<JsBucketOptions> for BucketOptions {
-    fn from(js: JsBucketOptions) -> Self {
+impl JsBucketOptions {
+    fn into_options(self) -> Result<BucketOptions, JsValue> {
         let mut options = BucketOptions::new();
-        if let Some(public) = js.public {
+        if let Some(public) = self.public {
             options = options.public(public);
         }
-        if let Some(limit) = js.file_size_limit {
+        if let Some(limit) = self.file_size_limit {
             options = options.file_size_limit(limit);
         }
-        if let Some(types) = js.allowed_mime_types {
+        if let Some(types) = self.allowed_mime_types {
             options = options.allowed_mime_types(types);
         }
-        options
+        if let Some(bucket_type) = self.bucket_type.as_deref() {
+            options = options.bucket_type(bucket_type);
+        }
+        if let Some(vs) = self.versioning_status.as_deref() {
+            let status = match vs.to_ascii_uppercase().as_str() {
+                "DISABLED" => VersioningStatus::Disabled,
+                "ENABLED" => VersioningStatus::Enabled,
+                "SUSPENDED" => VersioningStatus::Suspended,
+                other => {
+                    return Err(type_error(&format!(
+                        "versioningStatus must be \"DISABLED\", \"ENABLED\" or \"SUSPENDED\", got {other:?}"
+                    )))
+                }
+            };
+            options = options.versioning_status(status);
+        }
+        Ok(options)
     }
 }
 
@@ -155,6 +250,8 @@ struct JsFileOptions {
     upsert: Option<bool>,
     #[serde(default)]
     metadata: Option<JsonValue>,
+    #[serde(default)]
+    content_encoding: Option<String>,
     #[serde(default)]
     headers: Option<std::collections::BTreeMap<String, String>>,
 }
@@ -174,11 +271,169 @@ impl From<JsFileOptions> for FileOptions {
         if let Some(metadata) = js.metadata {
             options = options.metadata(metadata);
         }
+        if let Some(encoding) = js.content_encoding.as_deref() {
+            options = options.content_encoding(encoding);
+        }
         if let Some(headers) = js.headers {
             options = options.headers(headers);
         }
         options
     }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsTransformOptions {
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+    #[serde(default)]
+    resize: Option<String>,
+    #[serde(default)]
+    quality: Option<u8>,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+impl JsTransformOptions {
+    fn into_options(self) -> Result<TransformOptions, JsValue> {
+        let mut opts = TransformOptions::new();
+        if let Some(w) = self.width {
+            opts = opts.width(w);
+        }
+        if let Some(h) = self.height {
+            opts = opts.height(h);
+        }
+        if let Some(resize) = self.resize.as_deref() {
+            let mode = match resize {
+                "cover" => ResizeMode::Cover,
+                "contain" => ResizeMode::Contain,
+                "fill" => ResizeMode::Fill,
+                other => {
+                    return Err(type_error(&format!(
+                        "transform.resize must be \"cover\", \"contain\" or \"fill\", got {other:?}"
+                    )))
+                }
+            };
+            opts = opts.resize(mode);
+        }
+        if let Some(q) = self.quality {
+            opts = opts.quality(q);
+        }
+        if let Some(fmt) = self.format.as_deref() {
+            match fmt {
+                "origin" => opts = opts.format(ImageFormat::Origin),
+                other => {
+                    return Err(type_error(&format!(
+                        "transform.format must be \"origin\", got {other:?}"
+                    )))
+                }
+            }
+        }
+        Ok(opts)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BoolOrString {
+    Bool(bool),
+    String(String),
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsDownloadOptions {
+    #[serde(default)]
+    transform: Option<JsTransformOptions>,
+    #[serde(default)]
+    download: Option<BoolOrString>,
+    #[serde(default)]
+    cache_nonce: Option<String>,
+    #[serde(default)]
+    version_id: Option<String>,
+}
+
+impl JsDownloadOptions {
+    fn into_options(self) -> Result<DownloadOptions, JsValue> {
+        let mut opts = DownloadOptions::new();
+        if let Some(t) = self.transform {
+            opts = opts.transform(t.into_options()?);
+        }
+        match self.download {
+            Some(BoolOrString::Bool(true)) => opts = opts.download(""),
+            Some(BoolOrString::Bool(false)) | None => {}
+            Some(BoolOrString::String(name)) => opts = opts.download(&name),
+        }
+        if let Some(nonce) = self.cache_nonce.as_deref() {
+            opts = opts.cache_nonce(nonce);
+        }
+        if let Some(version) = self.version_id.as_deref() {
+            opts = opts.version_id(version);
+        }
+        Ok(opts)
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsFileInfoOptions {
+    #[serde(default)]
+    version_id: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsSearchV2Options {
+    #[serde(default)]
+    limit: Option<u32>,
+    #[serde(default)]
+    prefix: Option<String>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    with_delimiter: Option<bool>,
+    #[serde(default)]
+    sort_by: Option<JsSortBy>,
+}
+
+impl JsSearchV2Options {
+    fn into_options(self) -> Result<SearchV2Options, JsValue> {
+        let mut opts = SearchV2Options::new();
+        if let Some(limit) = self.limit {
+            opts = opts.limit(limit);
+        }
+        if let Some(prefix) = self.prefix.as_deref() {
+            opts = opts.prefix(prefix);
+        }
+        if let Some(cursor) = self.cursor.as_deref() {
+            opts = opts.cursor(cursor);
+        }
+        if let Some(with_delim) = self.with_delimiter {
+            opts = opts.with_delimiter(with_delim);
+        }
+        if let Some(sort_by) = self.sort_by {
+            let order = match sort_by.order.as_deref().unwrap_or("asc") {
+                "asc" => SortOrder::Asc,
+                "desc" => SortOrder::Desc,
+                other => {
+                    return Err(type_error(&format!(
+                        "sortBy.order must be \"asc\" or \"desc\", got {other:?}"
+                    )))
+                }
+            };
+            opts = opts.sort_by(&sort_by.column, order);
+        }
+        Ok(opts)
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsSignedUploadUrlOptions {
+    #[serde(default)]
+    upsert: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -262,10 +517,10 @@ impl WasmStorageClient {
         id: &str,
         #[wasm_bindgen(unchecked_param_type = "BucketOptions")] options: JsValue,
     ) -> Result<JsValue, JsValue> {
-        let options: JsBucketOptions = from_js_or_default(options)?;
+        let options = from_js_or_default::<JsBucketOptions>(options)?.into_options()?;
         let created = self
             .inner
-            .create_bucket(id, options.into())
+            .create_bucket(id, options)
             .await
             .map_err(js_err)?;
         to_js_value(&json!({ "name": created.name }))
@@ -278,11 +533,8 @@ impl WasmStorageClient {
         id: &str,
         #[wasm_bindgen(unchecked_param_type = "BucketOptions")] options: JsValue,
     ) -> Result<(), JsValue> {
-        let options: JsBucketOptions = from_js_or_default(options)?;
-        self.inner
-            .update_bucket(id, options.into())
-            .await
-            .map_err(js_err)
+        let options = from_js_or_default::<JsBucketOptions>(options)?.into_options()?;
+        self.inner.update_bucket(id, options).await.map_err(js_err)
     }
 
     /// Remove every object in a bucket.
@@ -295,6 +547,19 @@ impl WasmStorageClient {
     #[wasm_bindgen(js_name = deleteBucket)]
     pub async fn delete_bucket(&self, id: &str) -> Result<(), JsValue> {
         self.inner.delete_bucket(id).await.map_err(js_err)
+    }
+
+    /// Use `token` as the bearer token for this client's requests instead
+    /// of the shared session token.
+    #[wasm_bindgen(js_name = setAuth)]
+    pub fn set_auth(&self, token: &str) {
+        self.inner.set_auth(token);
+    }
+
+    /// Remove a token set with `setAuth`.
+    #[wasm_bindgen(js_name = clearAuth)]
+    pub fn clear_auth(&self) {
+        self.inner.clear_auth();
     }
 
     /// File operations on one bucket.
@@ -344,9 +609,20 @@ impl WasmStorageBucket {
         to_js_value(&upload_result(path, &response))
     }
 
-    /// Download a file's bytes.
-    pub async fn download(&self, path: &str) -> Result<js_sys::Uint8Array, JsValue> {
-        let bytes = self.inner.download(path).await.map_err(js_err)?;
+    /// Download a file's bytes (optionally with image transform / version options).
+    pub async fn download(
+        &self,
+        path: &str,
+        #[wasm_bindgen(unchecked_param_type = "DownloadOptions | null | undefined")]
+        options: JsValue,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        let bytes = if options.is_null() || options.is_undefined() {
+            self.inner.download(path).await
+        } else {
+            let opts = from_js::<JsDownloadOptions>(options)?.into_options()?;
+            self.inner.download_with_options(path, &opts).await
+        }
+        .map_err(js_err)?;
         Ok(js_sys::Uint8Array::from(bytes.as_slice()))
     }
 
@@ -368,6 +644,39 @@ impl WasmStorageBucket {
             .await
             .map_err(js_err)?;
         to_js_value(&files)
+    }
+
+    /// List objects with cursor pagination and optional folder grouping (`listV2`).
+    #[wasm_bindgen(js_name = listV2, unchecked_return_type = "SearchV2Result")]
+    pub async fn list_v2(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "SearchV2Options | null | undefined")]
+        options: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let opts = if options.is_null() || options.is_undefined() {
+            None
+        } else {
+            Some(from_js::<JsSearchV2Options>(options)?.into_options()?)
+        };
+        let page = self.inner.list_v2(opts).await.map_err(js_err)?;
+        to_js_value(&page)
+    }
+
+    /// Fetch metadata for an object (optionally for a specific `versionId`).
+    #[wasm_bindgen(unchecked_return_type = "FileInfo")]
+    pub async fn info(
+        &self,
+        path: &str,
+        #[wasm_bindgen(unchecked_param_type = "FileInfoOptions | null | undefined")]
+        options: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let opts: JsFileInfoOptions = from_js_or_default(options)?;
+        let info = self
+            .inner
+            .info_with_version(path, opts.version_id.as_deref())
+            .await
+            .map_err(js_err)?;
+        to_js_value(&info)
     }
 
     /// Move (rename) a file within the bucket.
@@ -409,12 +718,20 @@ impl WasmStorageBucket {
         &self,
         path: &str,
         #[wasm_bindgen(js_name = expiresIn)] expires_in: u32,
+        #[wasm_bindgen(unchecked_param_type = "DownloadOptions | null | undefined")]
+        options: JsValue,
     ) -> Result<String, JsValue> {
-        let signed = self
-            .inner
-            .create_signed_url(path, u64::from(expires_in))
-            .await
-            .map_err(js_err)?;
+        let signed = if options.is_null() || options.is_undefined() {
+            self.inner
+                .create_signed_url(path, u64::from(expires_in))
+                .await
+        } else {
+            let opts = from_js::<JsDownloadOptions>(options)?.into_options()?;
+            self.inner
+                .create_signed_url_with_options(path, u64::from(expires_in), &opts)
+                .await
+        }
+        .map_err(js_err)?;
         Ok(signed.signed_url)
     }
 
@@ -424,13 +741,21 @@ impl WasmStorageBucket {
         &self,
         paths: Vec<String>,
         #[wasm_bindgen(js_name = expiresIn)] expires_in: u32,
+        #[wasm_bindgen(unchecked_param_type = "DownloadOptions | null | undefined")]
+        options: JsValue,
     ) -> Result<JsValue, JsValue> {
         let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
-        let entries = self
-            .inner
-            .create_signed_urls(paths, u64::from(expires_in))
-            .await
-            .map_err(js_err)?;
+        let entries = if options.is_null() || options.is_undefined() {
+            self.inner
+                .create_signed_urls(paths, u64::from(expires_in))
+                .await
+        } else {
+            let opts = from_js::<JsDownloadOptions>(options)?.into_options()?;
+            self.inner
+                .create_signed_urls_with_options(paths, u64::from(expires_in), &opts)
+                .await
+        }
+        .map_err(js_err)?;
         let entries: Vec<JsonValue> = entries
             .into_iter()
             .map(|e| json!({ "path": e.path, "signedUrl": e.signed_url, "error": e.error }))
@@ -439,18 +764,62 @@ impl WasmStorageBucket {
     }
 
     /// The public URL of a file in a public bucket (no request is made).
+    ///
+    /// When `options` is provided, the bucket id and path are validated like
+    /// `tryGetPublicUrl`.
     #[wasm_bindgen(js_name = getPublicUrl)]
-    pub fn get_public_url(&self, path: &str) -> String {
-        self.inner.get_public_url(path)
+    pub fn get_public_url(
+        &self,
+        path: &str,
+        #[wasm_bindgen(unchecked_param_type = "DownloadOptions | null | undefined")]
+        options: JsValue,
+    ) -> Result<String, JsValue> {
+        if options.is_null() || options.is_undefined() {
+            Ok(self.inner.get_public_url(path))
+        } else {
+            let opts = from_js::<JsDownloadOptions>(options)?.into_options()?;
+            self.inner
+                .get_public_url_with_options(path, &opts)
+                .map_err(js_err)
+        }
+    }
+
+    /// The public URL of a file in a public bucket, validating the bucket id
+    /// and object path (rejecting `.`/`..` traversal or empty paths).
+    #[wasm_bindgen(js_name = tryGetPublicUrl)]
+    pub fn try_get_public_url(
+        &self,
+        path: &str,
+        #[wasm_bindgen(unchecked_param_type = "DownloadOptions | null | undefined")]
+        options: JsValue,
+    ) -> Result<String, JsValue> {
+        if options.is_null() || options.is_undefined() {
+            self.inner.try_get_public_url(path).map_err(js_err)
+        } else {
+            let opts = from_js::<JsDownloadOptions>(options)?.into_options()?;
+            self.inner
+                .get_public_url_with_options(path, &opts)
+                .map_err(js_err)
+        }
     }
 
     /// Create a signed URL that lets someone upload `path` without signing
     /// in. Use the returned `token` with `uploadToSignedUrl`.
     #[wasm_bindgen(js_name = createSignedUploadUrl, unchecked_return_type = "SignedUploadUrl")]
-    pub async fn create_signed_upload_url(&self, path: &str) -> Result<JsValue, JsValue> {
+    pub async fn create_signed_upload_url(
+        &self,
+        path: &str,
+        #[wasm_bindgen(unchecked_param_type = "SignedUploadUrlOptions | null | undefined")]
+        options: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let js_opts: JsSignedUploadUrlOptions = from_js_or_default(options)?;
+        let mut opts = SignedUploadUrlOptions::new();
+        if let Some(upsert) = js_opts.upsert {
+            opts = opts.upsert(upsert);
+        }
         let signed = self
             .inner
-            .create_signed_upload_url(path)
+            .create_signed_upload_url_with_options(path, &opts)
             .await
             .map_err(js_err)?;
         to_js_value(&json!({

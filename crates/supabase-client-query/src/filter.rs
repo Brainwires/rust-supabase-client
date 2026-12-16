@@ -418,7 +418,10 @@ pub trait Filterable: Sized {
     /// configuration (`fts(english)`); anything else makes `execute()` fail.
     /// `value` is raw PostgREST value syntax (`(1,2)` for `in`, `{a,b}` for
     /// arrays); it is percent-encoded but not escaped, so list syntax in it
-    /// is interpreted by PostgREST.
+    /// is interpreted by PostgREST. **Security:** do not interpolate untrusted
+    /// user input into `value` for list/range operators (`in`, `cs`, `cd`,
+    /// `ov`, etc.) without quoting; prefer typed methods such as [`eq`](Self::eq)
+    /// and [`in_`](Self::in_).
     ///
     /// With direct SQL the common operators are translated to SQL; `value`
     /// is then bound as an integer, float, boolean or text parameter
@@ -521,9 +524,11 @@ pub trait Filterable: Sized {
     /// `.or_raw("age.lt.18,age.gt.65")` sends `or=(age.lt.18,age.gt.65)`.
     ///
     /// The string is PostgREST logic-tree syntax and is sent as-is
-    /// (percent-encoded); quote values containing `,` `.` `(` `)` yourself.
-    /// Unbalanced parentheses are rejected. REST only. For typed values use
-    /// [`or_filter`](Self::or_filter).
+    /// (percent-encoded); quote values containing `,` `.` `(` `)` `"` `\`
+    /// yourself. **Security:** this is a PostgREST filter-injection sink —
+    /// never interpolate untrusted user input directly into `filters`; use
+    /// [`or_filter`](Self::or_filter) for typed values. Unbalanced parentheses
+    /// are rejected. REST only.
     fn or_raw(mut self, filters: &str) -> Self {
         let condition = or_raw_condition(filters, None);
         self.filters_mut().push(condition);

@@ -618,4 +618,126 @@ describe('Cross-tab sync over BroadcastChannel (two clients in one process)', ()
     b.free();
     await m.close();
   });
+
+  it('eager auth initialization in crossTab mode adopts a sign-in even before b.auth() is called', async () => {
+    const m = await createMockServer(API_KEY);
+    const options = { auth: { crossTab: true, storageKey: 'sb-eager-crosstab' } };
+    const a = WasmSupabaseClient.withOptions(m.url, API_KEY, options);
+    // Client B never calls b.auth(): eager initialization still wires up the
+    // BroadcastChannel listener and shared access token slot.
+    const b = WasmSupabaseClient.withOptions(m.url, API_KEY, options);
+    const authA = a.auth();
+
+    await authA.signInWithPassword('test@example.com', 'password123');
+    const deadline = Date.now() + 3000;
+    while (b.getAccessToken() !== MOCK_SESSION.access_token) {
+      if (Date.now() > deadline) throw new Error('timed out waiting for client B to adopt token');
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    m.requestLog.length = 0;
+    await b.fromSelect('users', '*');
+    const req = m.requestLog.find((r) => r.path === '/rest/v1/users');
+    assert.equal(req.headers['authorization'], BEARER_USER);
+
+    authA.free();
+    a.free();
+    b.free();
+    await m.close();
+  });
+});
+
+describe('Auth parity methods (updateUser, verifyOtp, exchangeCodeForSession, options)', () => {
+  it('updateUser sends PUT /auth/v1/user with session token and rejects when signed out', async () => {
+    const m = await createMockServer(API_KEY);
+    m.setResponse('PUT', '/auth/v1/user', {
+      status: 200,
+      body: { ...MOCK_USER, email: 'updated@example.com' },
+    });
+    const client = new WasmSupabaseClient(m.url, API_KEY);
+    const auth = client.auth();
+
+    await assert.rejects(auth.updateUser({ email: 'updated@example.com' }), (err) => {
+      assert.equal(err.name, 'AuthSessionMissingError');
+      return true;
+    });
+
+    await auth.signInWithPassword('test@example.com', 'password123');
+    m.requestLog.length = 0;
+    const updated = await auth.updateUser(
+      { email: 'updated@example.com', data: { name: 'Updated' } },
+      { emailRedirectTo: 'https://app.example.com/confirmed' },
+    );
+    assert.equal(updated.email, 'updated@example.com');
+    const req = m.requestLog.find((r) => r.method === 'PUT' && r.path === '/auth/v1/user');
+    assert.ok(req);
+    assert.equal(req.headers['authorization'], BEARER_USER);
+    assert.match(req.query, /redirect_to=https%3A%2F%2Fapp\.example\.com%2Fconfirmed/);
+    assert.deepEqual(JSON.parse(req.body), {
+      email: 'updated@example.com',
+      data: { name: 'Updated' },
+    });
+
+    auth.free();
+    client.free();
+    await m.close();
+  });
+
+  it('verifyOtp verifies an email OTP and stores the session', async () => {
+    const m = await createMockServer(API_KEY);
+    m.setResponse('POST', '/auth/v1/verify', { status: 200, body: MOCK_SESSION });
+    const client = new WasmSupabaseClient(m.url, API_KEY);
+    const auth = client.auth();
+
+    const session = await auth.verifyOtp(
+      { email: 'test@example.com', token: '123456', type: 'email' },
+      { redirectTo: 'https://app.example.com/done' },
+    );
+    assert.equal(session.access_token, MOCK_SESSION.access_token);
+    assert.equal(client.getAccessToken(), MOCK_SESSION.access_token);
+    const req = m.requestLog.find((r) => r.method === 'POST' && r.path === '/auth/v1/verify');
+    assert.ok(req);
+    assert.match(req.query, /redirect_to=/);
+    assert.equal(JSON.parse(req.body).token, '123456');
+
+    auth.free();
+    client.free();
+    await m.close();
+  });
+
+  it('getOAuthUrl forwards redirectTo/scopes and exchangeCodeForSession exchanges PKCE code', async () => {
+    const m = await createMockServer(API_KEY);
+    const client = WasmSupabaseClient.withOptions(m.url, API_KEY, {
+      auth: { flowType: 'pkce' },
+    });
+    const auth = client.auth();
+
+    const url = await auth.getOAuthUrl('github', {
+      redirectTo: 'https://app.example.com/cb',
+      scopes: 'repo read:user',
+    });
+    assert.match(url, /redirect_to=https%3A%2F%2Fapp\.example\.com%2Fcb/);
+    assert.match(url, /scopes=repo\+read%3Auser|scopes=repo%20read%3Auser/);
+    assert.match(url, /code_challenge=/);
+
+    const session = await auth.exchangeCodeForSession('pkce-auth-code');
+    assert.equal(session.access_token, MOCK_SESSION.access_token);
+    const req = m.requestLog.find((r) => r.path === '/auth/v1/token');
+    assert.ok(req);
+    assert.match(req.query, /grant_type=pkce/);
+    const body = JSON.parse(req.body);
+    assert.equal(body.auth_code, 'pkce-auth-code');
+    assert.ok(body.code_verifier && body.code_verifier.length > 10);
+
+    await auth.resetPasswordForEmail('test@example.com', {
+      redirectTo: 'https://app.example.com/reset',
+    });
+    const recoverReq = m.requestLog.find((r) => r.path === '/auth/v1/recover');
+    assert.ok(recoverReq);
+    assert.match(recoverReq.query, /redirect_to=https%3A%2F%2Fapp\.example\.com%2Freset/);
+
+    auth.free();
+    client.free();
+    await m.close();
+  });
 });

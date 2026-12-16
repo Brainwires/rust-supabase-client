@@ -33,6 +33,20 @@ pub struct ChannelBuilder {
     pub(crate) client_sender: ClientSender,
 }
 
+impl std::fmt::Debug for ChannelBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChannelBuilder")
+            .field("name", &self.name)
+            .field("topic", &self.topic)
+            .field("is_private", &self.is_private)
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "[redacted]"),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
 impl ChannelBuilder {
     /// Listen for postgres database changes.
     pub fn on_postgres_changes<F>(
@@ -238,6 +252,17 @@ impl ChannelBuilder {
 #[derive(Clone)]
 pub struct RealtimeChannel {
     pub(crate) inner: Arc<ChannelShared>,
+}
+
+impl std::fmt::Debug for RealtimeChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = *self.inner.state.read().unwrap_or_else(|e| e.into_inner());
+        f.debug_struct("RealtimeChannel")
+            .field("name", &self.inner.name)
+            .field("topic", &self.inner.topic)
+            .field("state", &state)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The state a channel handle shares with the driver: identity, the

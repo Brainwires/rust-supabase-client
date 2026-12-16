@@ -6,12 +6,20 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
+use serde::Deserialize;
+use serde_json::Value as JsonValue;
 use wasm_bindgen::prelude::*;
 
-use supabase_client_sdk::auth::OAuthProvider;
+use supabase_client_sdk::auth::{
+    OAuthProvider, OtpType, ResetPasswordOptions, UpdateUserOptions, UpdateUserParams,
+    VerifyOtpOptions, VerifyOtpParams,
+};
 use supabase_client_sdk::prelude::*;
 
-use crate::{from_js, get_or_init, js_err, to_js_value, WasmSupabaseClient};
+use crate::{
+    from_js, from_js_or_default, get_or_init, js_err, log_console_error, to_js_value, type_error,
+    WasmSupabaseClient,
+};
 
 #[wasm_bindgen(typescript_custom_section)]
 const TS_AUTH: &'static str = r#"
@@ -70,6 +78,58 @@ export type AuthChangeEvent =
 
 /** Callback of `onAuthStateChange`. */
 export type AuthStateChangeCallback = (event: AuthChangeEvent, session: Session | null) => void;
+
+/** Attributes accepted by `updateUser(attributes, options?)`. */
+export interface UpdateUserAttributes {
+  email?: string;
+  phone?: string;
+  password?: string;
+  data?: Record<string, unknown>;
+  nonce?: string;
+}
+
+/** Options for `updateUser`. */
+export interface UpdateUserOptions {
+  emailRedirectTo?: string;
+}
+
+/** OTP verification kind for `verifyOtp`. */
+export type OtpType =
+  | "email"
+  | "sms"
+  | "phone_change"
+  | "email_change"
+  | "signup"
+  | "recovery"
+  | "invite"
+  | "magiclink";
+
+/** Parameters for `verifyOtp(params, options?)`. */
+export interface VerifyOtpParams {
+  type: OtpType;
+  token?: string;
+  email?: string;
+  phone?: string;
+  token_hash?: string;
+}
+
+/** Options for `verifyOtp`. */
+export interface VerifyOtpOptions {
+  redirectTo?: string;
+  captchaToken?: string;
+}
+
+/** Options for `resetPasswordForEmail(email, options?)`. */
+export interface ResetPasswordOptions {
+  redirectTo?: string;
+  captchaToken?: string;
+}
+
+/** Options for `getOAuthUrl(provider, options?)`. */
+export interface OAuthUrlOptions {
+  redirectTo?: string;
+  scopes?: string;
+}
 "#;
 
 /// Shared between a subscription task and its handle: set once the handle
@@ -133,6 +193,68 @@ impl Drop for WasmAuthSubscription {
 struct SessionTokens {
     access_token: String,
     refresh_token: String,
+}
+
+#[derive(Default, Deserialize)]
+struct JsUpdateUserAttributes {
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    phone: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    data: Option<JsonValue>,
+    #[serde(default)]
+    nonce: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsUpdateUserOptions {
+    #[serde(default)]
+    email_redirect_to: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct JsVerifyOtpParams {
+    #[serde(rename = "type")]
+    otp_type: OtpType,
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    phone: Option<String>,
+    #[serde(default)]
+    token_hash: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsVerifyOtpOptions {
+    #[serde(default)]
+    redirect_to: Option<String>,
+    #[serde(default)]
+    captcha_token: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsResetPasswordOptions {
+    #[serde(default)]
+    redirect_to: Option<String>,
+    #[serde(default)]
+    captcha_token: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsOAuthUrlOptions {
+    #[serde(default)]
+    redirect_to: Option<String>,
+    #[serde(default)]
+    scopes: Option<String>,
 }
 
 /// Auth client for WASM/JavaScript usage.
@@ -247,18 +369,24 @@ impl WasmAuthClient {
     ) -> WasmAuthSubscription {
         let mut subscription = self.inner.on_auth_state_change();
         let state = Rc::new(CancelState::default());
+        let loop_state = Rc::clone(&state);
         let task = Cancellable {
             state: Rc::clone(&state),
             inner: Box::pin(async move {
                 while let Some(change) = subscription.next().await {
+                    if loop_state.cancelled.get() {
+                        break;
+                    }
                     let event = JsValue::from_str(&change.event.to_string());
                     let session = match &change.session {
                         Some(session) => to_js_value(session).unwrap_or(JsValue::NULL),
                         None => JsValue::NULL,
                     };
                     // A throwing callback is the application's bug and does
-                    // not end the subscription (supabase-js logs it too).
-                    let _ = callback.call2(&JsValue::NULL, &event, &session);
+                    // not end the subscription (log it like supabase-js).
+                    if let Err(err) = callback.call2(&JsValue::NULL, &event, &session) {
+                        log_console_error(&err);
+                    }
                 }
             }),
         };
@@ -335,11 +463,136 @@ impl WasmAuthClient {
         to_js_value(&user)
     }
 
+    /// Update attributes of the currently signed-in user (email, phone,
+    /// password, `data` / `user_metadata`, `nonce`). Rejects with
+    /// `AuthSessionMissingError` if no session is active.
+    #[wasm_bindgen(js_name = updateUser, unchecked_return_type = "User")]
+    pub async fn update_user(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "UpdateUserAttributes")] attributes: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "UpdateUserOptions | null | undefined")]
+        options: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let attrs: JsUpdateUserAttributes = from_js(attributes)?;
+        let js_opts: JsUpdateUserOptions = from_js_or_default(options)?;
+        let session = self
+            .inner
+            .get_session()
+            .await
+            .map_err(js_err)?
+            .ok_or_else(|| js_err(AuthError::NoSession))?;
+
+        let mut params = UpdateUserParams::new();
+        if let Some(email) = attrs.email {
+            params = params.email(email);
+        }
+        if let Some(phone) = attrs.phone {
+            params = params.phone(phone);
+        }
+        if let Some(password) = attrs.password {
+            params = params.password(password);
+        }
+        if let Some(data) = attrs.data {
+            params = params.data(data);
+        }
+        if let Some(nonce) = attrs.nonce {
+            params = params.nonce(nonce);
+        }
+
+        let mut opts = UpdateUserOptions::new();
+        if let Some(redirect) = js_opts.email_redirect_to {
+            opts = opts.email_redirect_to(redirect);
+        }
+
+        let user = self
+            .inner
+            .update_user_with_options(&session.access_token, params, opts)
+            .await
+            .map_err(js_err)?;
+        to_js_value(&user)
+    }
+
+    /// Verify an OTP token (email, phone, or `token_hash`) and store the
+    /// resulting session.
+    #[wasm_bindgen(js_name = verifyOtp, unchecked_return_type = "Session")]
+    pub async fn verify_otp(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "VerifyOtpParams")] params: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "VerifyOtpOptions | null | undefined")]
+        options: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let js_params: JsVerifyOtpParams = from_js(params)?;
+        let js_opts: JsVerifyOtpOptions = from_js_or_default(options)?;
+
+        let verify_params = if let Some(hash) = js_params.token_hash {
+            VerifyOtpParams::token_hash(&hash, js_params.otp_type)
+        } else if let Some(email) = js_params.email {
+            let token = js_params
+                .token
+                .ok_or_else(|| type_error("verifyOtp with email requires `token`"))?;
+            VerifyOtpParams::email(&email, &token, js_params.otp_type)
+        } else if let Some(phone) = js_params.phone {
+            let token = js_params
+                .token
+                .ok_or_else(|| type_error("verifyOtp with phone requires `token`"))?;
+            VerifyOtpParams::phone(&phone, &token, js_params.otp_type)
+        } else {
+            return Err(type_error(
+                "verifyOtp requires `token_hash`, `email` + `token`, or `phone` + `token`",
+            ));
+        };
+
+        let mut opts = VerifyOtpOptions::new();
+        if let Some(redirect) = js_opts.redirect_to {
+            opts = opts.redirect_to(redirect);
+        }
+        if let Some(captcha) = js_opts.captcha_token {
+            opts = opts.captcha_token(captcha);
+        }
+
+        let session = self
+            .inner
+            .verify_otp_with_options(verify_params, opts)
+            .await
+            .map_err(js_err)?;
+        to_js_value(&session)
+    }
+
+    /// Exchange a PKCE authorization code for a session. When `codeVerifier`
+    /// is omitted, the verifier stored by `getOAuthUrl` / `resetPasswordForEmail`
+    /// is loaded from the session store.
+    #[wasm_bindgen(js_name = exchangeCodeForSession, unchecked_return_type = "Session")]
+    pub async fn exchange_code_for_session(
+        &self,
+        code: &str,
+        #[wasm_bindgen(js_name = codeVerifier)] code_verifier: Option<String>,
+    ) -> Result<JsValue, JsValue> {
+        let session = self
+            .inner
+            .exchange_code_for_session(code, code_verifier.as_deref())
+            .await
+            .map_err(js_err)?;
+        to_js_value(&session)
+    }
+
     /// Send a password reset email.
     #[wasm_bindgen(js_name = resetPasswordForEmail)]
-    pub async fn reset_password_for_email(&self, email: &str) -> Result<(), JsValue> {
+    pub async fn reset_password_for_email(
+        &self,
+        email: &str,
+        #[wasm_bindgen(unchecked_param_type = "ResetPasswordOptions | null | undefined")]
+        options: JsValue,
+    ) -> Result<(), JsValue> {
+        let js_opts: JsResetPasswordOptions = from_js_or_default(options)?;
+        let mut opts = ResetPasswordOptions::new();
+        if let Some(redirect) = js_opts.redirect_to {
+            opts = opts.redirect_to(redirect);
+        }
+        if let Some(captcha) = js_opts.captcha_token {
+            opts = opts.captcha_token(captcha);
+        }
         self.inner
-            .reset_password_for_email(email, None)
+            .reset_password_for_email_with_options(email, opts)
             .await
             .map_err(js_err)
     }
@@ -350,7 +603,13 @@ impl WasmAuthClient {
     /// Async because in the PKCE flow the code verifier is saved to the
     /// session store first.
     #[wasm_bindgen(js_name = getOAuthUrl)]
-    pub async fn get_oauth_url(&self, provider: &str) -> Result<String, JsValue> {
+    pub async fn get_oauth_url(
+        &self,
+        provider: &str,
+        #[wasm_bindgen(unchecked_param_type = "OAuthUrlOptions | null | undefined")]
+        options: JsValue,
+    ) -> Result<String, JsValue> {
+        let js_opts: JsOAuthUrlOptions = from_js_or_default(options)?;
         let provider = match provider {
             "google" => OAuthProvider::Google,
             "github" => OAuthProvider::GitHub,
@@ -361,7 +620,11 @@ impl WasmAuthClient {
             other => OAuthProvider::Custom(other.to_string()),
         };
         self.inner
-            .get_oauth_sign_in_url(provider, None, None)
+            .get_oauth_sign_in_url(
+                provider,
+                js_opts.redirect_to.as_deref(),
+                js_opts.scopes.as_deref(),
+            )
             .await
             .map_err(js_err)
     }

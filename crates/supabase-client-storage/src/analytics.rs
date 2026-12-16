@@ -126,7 +126,7 @@ impl StorageAnalyticsClient {
         let url = self.client.endpoint(&["iceberg", "bucket"]);
         let resp = self
             .client
-            .request(Method::POST, url)
+            .request(Method::POST, url)?
             .json(&json!({ "name": name }))
             .send()
             .await?;
@@ -162,7 +162,7 @@ impl StorageAnalyticsClient {
                 url.set_query(None);
             }
         }
-        let resp = self.client.request(Method::GET, url).send().await?;
+        let resp = self.client.request(Method::GET, url)?.send().await?;
         self.client.handle_response(resp).await
     }
 
@@ -185,7 +185,7 @@ impl StorageAnalyticsClient {
             .endpoint(&["iceberg", "bucket", bucket_segment(name)?]);
         let resp = self
             .client
-            .request(Method::DELETE, url)
+            .request(Method::DELETE, url)?
             .json(&json!({}))
             .send()
             .await?;
@@ -558,7 +558,7 @@ impl AnalyticsCatalog {
 
     /// `HEAD` a resource: `true` on success, `false` on 404.
     async fn exists(&self, url: Url) -> Result<bool, StorageError> {
-        let resp = self.client.request(Method::HEAD, url).send().await?;
+        let resp = self.client.request(Method::HEAD, url)?.send().await?;
         let status = resp.status().as_u16();
         match status {
             404 => Ok(false),
@@ -594,7 +594,7 @@ impl AnalyticsCatalog {
                 url.set_query(None);
             }
         }
-        self.send(self.client.request(Method::GET, url)).await
+        self.send(self.client.request(Method::GET, url)?).await
     }
 
     /// Create a namespace with optional properties.
@@ -609,7 +609,7 @@ impl AnalyticsCatalog {
         if let Some(p) = properties {
             body["properties"] = json!(p);
         }
-        self.send(self.client.request(Method::POST, url).json(&body))
+        self.send(self.client.request(Method::POST, url)?.json(&body))
             .await
     }
 
@@ -619,7 +619,7 @@ impl AnalyticsCatalog {
         namespace: &[&str],
     ) -> Result<NamespaceMetadata, StorageError> {
         let url = self.namespace_url(namespace, &[])?;
-        self.send(self.client.request(Method::GET, url)).await
+        self.send(self.client.request(Method::GET, url)?).await
     }
 
     /// Whether a namespace exists (`HEAD`; a 404 is `false`).
@@ -636,14 +636,14 @@ impl AnalyticsCatalog {
     ) -> Result<UpdateNamespacePropertiesResponse, StorageError> {
         let url = self.namespace_url(namespace, &["properties"])?;
         let body = json!({ "removals": removals, "updates": updates });
-        self.send(self.client.request(Method::POST, url).json(&body))
+        self.send(self.client.request(Method::POST, url)?.json(&body))
             .await
     }
 
     /// Drop an (empty) namespace.
     pub async fn drop_namespace(&self, namespace: &[&str]) -> Result<(), StorageError> {
         let url = self.namespace_url(namespace, &[])?;
-        self.send_empty(self.client.request(Method::DELETE, url))
+        self.send_empty(self.client.request(Method::DELETE, url)?)
             .await
     }
 
@@ -670,7 +670,7 @@ impl AnalyticsCatalog {
                 url.set_query(None);
             }
         }
-        self.send(self.client.request(Method::GET, url)).await
+        self.send(self.client.request(Method::GET, url)?).await
     }
 
     /// Create a table.
@@ -681,7 +681,7 @@ impl AnalyticsCatalog {
     ) -> Result<LoadTableResult, StorageError> {
         name_segment("table name", &request.name)?;
         let url = self.namespace_url(namespace, &["tables"])?;
-        self.send(self.client.request(Method::POST, url).json(request))
+        self.send(self.client.request(Method::POST, url)?.json(request))
             .await
     }
 
@@ -692,7 +692,7 @@ impl AnalyticsCatalog {
         table: &str,
     ) -> Result<LoadTableResult, StorageError> {
         let url = self.table_url(namespace, table)?;
-        self.send(self.client.request(Method::GET, url)).await
+        self.send(self.client.request(Method::GET, url)?).await
     }
 
     /// Whether a table exists (`HEAD`; a 404 is `false`).
@@ -715,7 +715,7 @@ impl AnalyticsCatalog {
         commit: &Value,
     ) -> Result<CommitTableResponse, StorageError> {
         let url = self.table_url(namespace, table)?;
-        self.send(self.client.request(Method::POST, url).json(commit))
+        self.send(self.client.request(Method::POST, url)?.json(commit))
             .await
     }
 
@@ -730,17 +730,24 @@ impl AnalyticsCatalog {
         let mut url = self.table_url(namespace, table)?;
         url.query_pairs_mut()
             .append_pair("purgeRequested", if purge { "true" } else { "false" });
-        self.send_empty(self.client.request(Method::DELETE, url))
+        self.send_empty(self.client.request(Method::DELETE, url)?)
             .await
     }
 }
 
 /// One name (namespace level or table name): non-empty, not `.`/`..`, and
-/// without a tab or newline (which URL parsing would silently strip).
+/// without control characters (including Iceberg's `0x1F` namespace separator,
+/// tabs/newlines) or `/`.
 fn name_segment<'a>(what: &str, name: &'a str) -> Result<&'a str, StorageError> {
-    if name.is_empty() || name == "." || name == ".." || name.contains(STRIPPED_BY_URL) {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(STRIPPED_BY_URL)
+        || name.contains('/')
+        || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
         return Err(StorageError::InvalidPath(format!(
-            "invalid {} {:?}: must be non-empty and not \".\" or \"..\", without tabs or newlines",
+            "invalid {} {:?}: must be non-empty, not \".\" or \"..\", and free of `/` or control characters",
             what, name
         )));
     }

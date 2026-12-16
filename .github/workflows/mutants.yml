@@ -76,7 +76,7 @@ jobs:
               -p supabase-client-storage --all-features
               -- --lib --test wiremock_tests
           - name: functions
-            # Unit tests only (the crate has no integration test targets).
+            # Unit tests only (integration.rs needs a live Supabase stack).
             args: >-
               -p supabase-client-functions --all-features
               -- --lib

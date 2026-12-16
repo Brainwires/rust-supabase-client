@@ -139,6 +139,21 @@ fn generic_structs_are_supported() {
     assert_eq!(row.bind_update().len(), 1);
 }
 
+#[derive(Debug, Clone, serde::Deserialize, Table)]
+#[table(name = "events")]
+struct RawIdentRow {
+    #[primary_key]
+    id: i32,
+    r#type: String,
+}
+
+#[test]
+fn raw_identifier_strips_prefix_consistently() {
+    assert_eq!(RawIdentRow::column_names(), &["id", "type"]);
+    assert_eq!(RawIdentRow::field_to_column("type"), Some("type"));
+    assert_eq!(RawIdentRow::column_to_field("type"), Some("type"));
+}
+
 /// Typed update sets only the updatable columns.
 #[tokio::test]
 async fn typed_update_skips_generated_columns() {

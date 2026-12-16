@@ -384,18 +384,42 @@ mod file_store {
     }
 
     fn load(path: &Path) -> Result<HashMap<String, String>, AuthError> {
-        match std::fs::read(path) {
-            Ok(bytes) if bytes.is_empty() => Ok(HashMap::new()),
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
-                AuthError::Storage(format!(
-                    "session file {} is not valid JSON: {}",
-                    path.display(),
-                    e
-                ))
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
-            Err(e) => Err(storage_err(path, "read session file", e)),
+        use std::io::Read;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
         }
+        let mut file = match options.open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+            Err(e) => return Err(storage_err(path, "read session file", e)),
+        };
+        let meta = file
+            .metadata()
+            .map_err(|e| storage_err(path, "read session file metadata", e))?;
+        if !meta.is_file() {
+            return Err(storage_err(
+                path,
+                "read session file",
+                std::io::Error::other("not a regular file"),
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|e| storage_err(path, "read session file", e))?;
+        if bytes.is_empty() {
+            return Ok(HashMap::new());
+        }
+        serde_json::from_slice(&bytes).map_err(|e| {
+            AuthError::Storage(format!(
+                "session file {} is not valid JSON: {}",
+                path.display(),
+                e
+            ))
+        })
     }
 
     /// Create the directory of `path` (a write is about to happen there).
@@ -457,18 +481,29 @@ mod file_store {
 
         /// Open the lock file, creating it (mode 0600) if `create`. Opened
         /// for reading and writing, as `File::lock` wants on every
-        /// platform. A symbolic link at that name is refused: the lock file
-        /// has a predictable name, and following one would lock, and open
-        /// for writing, whatever it points at.
+        /// platform. A symbolic link at that name is refused atomically via
+        /// `O_NOFOLLOW` on Unix (preventing dangling-symlink target creation
+        /// and TOCTOU races), and non-regular files (e.g. FIFOs) are rejected.
         fn open(lock_path: &Path, create: bool) -> std::io::Result<File> {
             let mut options = OpenOptions::new();
             options.read(true).write(true).create(create);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
+                options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
             }
-            let file = options.open(lock_path)?;
+            let file = match options.open(lock_path) {
+                Ok(f) => f,
+                #[cfg(unix)]
+                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                    return Err(std::io::Error::other("it is a symbolic link"));
+                }
+                Err(e) => return Err(e),
+            };
+            if !file.metadata()?.is_file() {
+                return Err(std::io::Error::other("lock path is not a regular file"));
+            }
+            #[cfg(not(unix))]
             if std::fs::symlink_metadata(lock_path)?
                 .file_type()
                 .is_symlink()
@@ -642,6 +677,41 @@ mod tests {
         std::fs::write(&victim, b"precious").unwrap();
         std::os::unix::fs::symlink(&victim, dir.join(".session.json.lock")).unwrap();
 
+        let store = FileStore::new(&path);
+        let err = store.set_item("k", "new").await.unwrap_err();
+        assert!(
+            matches!(err, AuthError::Storage(_)),
+            "expected Storage error, got {err:?}"
+        );
+        // Dangling symlink at lock path must NOT create the target file.
+        let _ = std::fs::remove_file(dir.join(".session.json.lock"));
+        let non_existent = dir.join("must-not-be-created.txt");
+        std::os::unix::fs::symlink(&non_existent, dir.join(".session.json.lock")).unwrap();
+        let err = store.set_item("k", "new2").await.unwrap_err();
+        assert!(matches!(err, AuthError::Storage(_)), "{err:?}");
+        assert!(
+            !non_existent.exists(),
+            "dangling lock symlink must not create target file"
+        );
+        let _ = std::fs::remove_file(dir.join(".session.json.lock"));
+
+        // Symlink at the session file itself is refused by load().
+        let _ = std::fs::remove_file(&path);
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        let err = store.get_item("k").await.unwrap_err();
+        assert!(matches!(err, AuthError::Storage(_)), "{err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "file-store", unix))]
+    #[tokio::test]
+    async fn file_store_does_not_follow_a_symlink_at_the_lock_path_victim_untouched() {
+        let dir = scratch_dir("lock-link-victim");
+        let path = dir.join("session.json");
+        std::fs::write(&path, br#"{"k":"old"}"#).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"precious").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join(".session.json.lock")).unwrap();
         let store = FileStore::new(&path);
         let err = store.set_item("k", "new").await.unwrap_err();
         assert!(

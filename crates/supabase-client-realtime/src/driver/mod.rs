@@ -334,21 +334,32 @@ impl Driver {
 
     /// Execute every queued output, in order.
     async fn drain(&mut self) {
+        let mut send_err: Option<RealtimeError> = None;
         while let Some(output) = self.machine.poll_output() {
-            self.execute(output).await;
+            self.execute(output, &mut send_err).await;
         }
         for id in std::mem::take(&mut self.retired) {
             self.channels.remove(&id);
         }
     }
 
-    async fn execute(&mut self, output: Output) {
+    async fn execute(&mut self, output: Output, send_err: &mut Option<RealtimeError>) {
         match output {
-            Output::Send(msg) => self.send(msg).await,
+            Output::Send(msg) => {
+                if let Err(err) = self.send(msg).await {
+                    send_err.get_or_insert(err);
+                }
+            }
             Output::OpenSocket => self.open_socket(),
             Output::CloseSocket => self.close_socket().await,
             Output::Snapshot(delta) => self.apply(delta),
-            Output::Complete { op, result } => self.complete(op, result),
+            Output::Complete { op, result } => {
+                let result = match (result, send_err.as_ref()) {
+                    (Ok(OpOk::Unit), Some(err)) => Err(err.duplicate()),
+                    (res, _) => res,
+                };
+                self.complete(op, result);
+            }
             Output::Dispatch {
                 channel,
                 binding,
@@ -389,26 +400,27 @@ impl Driver {
     /// drops the sink (later frames of this drain are dropped too, as the
     /// old client's writes would have failed) and is reported once the
     /// drain is over.
-    async fn send(&mut self, msg: PhoenixMessage) {
+    async fn send(&mut self, msg: PhoenixMessage) -> Result<(), RealtimeError> {
         let Some(sink) = self.sink.as_mut() else {
             debug!(topic = %msg.topic, event = %msg.event, "No socket; frame dropped");
-            return;
+            return Err(RealtimeError::ConnectionClosed);
         };
         let text = match serde_json::to_string(&msg) {
             Ok(text) => text,
             Err(e) => {
                 error!(error = %e, "Failed to encode a frame; dropped");
-                return;
+                return Err(RealtimeError::Serialization(e));
             }
         };
         trace!(topic = %msg.topic, event = %msg.event, "Sending WS message");
         let send_timeout = self.config.send_timeout;
         match platform::timeout(send_timeout, transport::send_text(sink, text)).await {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => {
                 warn!(topic = %msg.topic, event = %msg.event, error = %e, "WebSocket send failed");
                 self.sink = None;
                 self.lost.get_or_insert(LostReason::Error(e.to_string()));
+                Err(e)
             }
             Err(_) => {
                 warn!(
@@ -418,6 +430,7 @@ impl Driver {
                 );
                 self.sink = None;
                 self.lost.get_or_insert(LostReason::SendTimeout);
+                Err(RealtimeError::SendTimeout(send_timeout))
             }
         }
     }

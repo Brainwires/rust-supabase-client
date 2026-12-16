@@ -6,13 +6,33 @@ use supabase_client_core::{Row, StatusCode, SupabaseError, SupabaseResponse};
 
 use crate::sql::{CountOption, ParamStore, SqlParam, SqlParts};
 
+/// Untyped SQL `NULL` (PostgreSQL OID `0` / `InvalidOid`), allowing
+/// PostgreSQL to infer the parameter type from the target column or operator
+/// rather than forcing `TEXT` OID (`25`).
+struct UntypedNull;
+
+impl sqlx::Type<sqlx::Postgres> for UntypedNull {
+    fn type_info() -> sqlx::postgres::PgTypeInfo {
+        sqlx::postgres::PgTypeInfo::with_oid(sqlx::postgres::types::Oid(0))
+    }
+}
+
+impl sqlx::Encode<'_, sqlx::Postgres> for UntypedNull {
+    fn encode_by_ref(
+        &self,
+        _buf: &mut sqlx::postgres::PgArgumentBuffer,
+    ) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
+        Ok(sqlx::encode::IsNull::Yes)
+    }
+}
+
 /// Bind all SqlParam values into PgArguments.
 pub fn bind_params(params: &ParamStore) -> Result<PgArguments, SupabaseError> {
     let mut args = PgArguments::default();
     for param in params.params() {
         let err_map = |e: sqlx::error::BoxDynError| SupabaseError::QueryBuilder(e.to_string());
         match param {
-            SqlParam::Null => args.add(Option::<String>::None).map_err(err_map)?,
+            SqlParam::Null => args.add(UntypedNull).map_err(err_map)?,
             SqlParam::Bool(v) => args.add(v).map_err(err_map)?,
             SqlParam::I16(v) => args.add(v).map_err(err_map)?,
             SqlParam::I32(v) => args.add(v).map_err(err_map)?,
@@ -64,16 +84,101 @@ where
     // which quotes validated identifiers; every value is a bound parameter.
     let sql = AssertSqlSafe(sql);
 
-    // For operations without RETURNING that don't need rows back
-    if parts.returning.is_none()
-        && matches!(
-            parts.operation,
-            crate::sql::SqlOperation::Insert
-                | crate::sql::SqlOperation::Update
-                | crate::sql::SqlOperation::Delete
-                | crate::sql::SqlOperation::Upsert
-        )
+    // HEAD SELECT: `build_sql` emits `SELECT count(*) FROM ...`; fetch the
+    // scalar count and return no rows (matching PostgREST `HEAD`).
+    if parts.head && parts.operation == crate::sql::SqlOperation::Select && parts.explain.is_none()
     {
+        return match sqlx::query_scalar_with::<_, i64, _>(sql, args)
+            .fetch_one(pool)
+            .await
+        {
+            Ok(count) => SupabaseResponse::ok(Vec::new()).with_count(count),
+            Err(e) => SupabaseResponse::error(SupabaseError::Database(Box::new(e))),
+        };
+    }
+
+    let is_mutation = matches!(
+        parts.operation,
+        crate::sql::SqlOperation::Insert
+            | crate::sql::SqlOperation::Update
+            | crate::sql::SqlOperation::Delete
+            | crate::sql::SqlOperation::Upsert
+    );
+
+    // Mutations with `single()` or `maybe_single()` run inside a transaction
+    // so cardinality violations roll back instead of committing unintended
+    // multi-row changes (matching PostgREST's atomic rollback).
+    if is_mutation && (parts.single || parts.maybe_single) {
+        let mut tx = match pool.begin().await {
+            Ok(tx) => tx,
+            Err(e) => return SupabaseResponse::error(SupabaseError::Database(Box::new(e))),
+        };
+        if parts.returning.is_none() {
+            match sqlx::query_with(sql, args).execute(&mut *tx).await {
+                Ok(result) => {
+                    let affected = result.rows_affected();
+                    if parts.single && affected == 0 {
+                        let _ = tx.rollback().await;
+                        return SupabaseResponse::error(SupabaseError::NoRows);
+                    }
+                    if affected > 1 {
+                        let _ = tx.rollback().await;
+                        return SupabaseResponse::error(SupabaseError::MultipleRows(
+                            affected as usize,
+                        ));
+                    }
+                    if let Err(e) = tx.commit().await {
+                        return SupabaseResponse::error(SupabaseError::Database(Box::new(e)));
+                    }
+                    let mut resp = SupabaseResponse::<T>::no_content();
+                    resp.count = Some(affected as i64);
+                    return resp;
+                }
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    return SupabaseResponse::error(SupabaseError::Database(Box::new(e)));
+                }
+            }
+        }
+        match sqlx::query_as_with::<_, Row, _>(sql, args)
+            .fetch_all(&mut *tx)
+            .await
+        {
+            Ok(rows) => {
+                let mut data = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let obj: serde_json::Map<String, serde_json::Value> =
+                        row.into_inner().into_iter().collect();
+                    match serde_json::from_value::<T>(serde_json::Value::Object(obj)) {
+                        Ok(val) => data.push(val),
+                        Err(e) => {
+                            let _ = tx.rollback().await;
+                            return SupabaseResponse::error(SupabaseError::QueryBuilder(format!(
+                                "Failed to deserialize row: {}",
+                                e
+                            )));
+                        }
+                    }
+                }
+                let resp = build_response(data, parts);
+                if resp.error.is_some() {
+                    let _ = tx.rollback().await;
+                    return resp;
+                }
+                if let Err(e) = tx.commit().await {
+                    return SupabaseResponse::error(SupabaseError::Database(Box::new(e)));
+                }
+                return resp;
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return SupabaseResponse::error(SupabaseError::Database(Box::new(e)));
+            }
+        }
+    }
+
+    // For operations without RETURNING that don't need rows back
+    if parts.returning.is_none() && is_mutation {
         match sqlx::query_with(sql, args).execute(pool).await {
             Ok(result) => {
                 let mut resp = SupabaseResponse::<T>::no_content();
@@ -349,8 +454,8 @@ mod tests {
         let cases: Vec<(SqlParam, &str, String)> = vec![
             (
                 SqlParam::Null,
-                "Text",
-                expected(|a| a.add(Option::<String>::None).unwrap()),
+                "DeclareWithOid(Oid(0))",
+                expected(|a| a.add(UntypedNull).unwrap()),
             ),
             (
                 SqlParam::Bool(true),
@@ -457,7 +562,7 @@ mod tests {
         let want = expected(|a| {
             a.add(1i32).unwrap();
             a.add("a").unwrap();
-            a.add(Option::<String>::None).unwrap();
+            a.add(UntypedNull).unwrap();
             a.add(false).unwrap();
         });
         assert_eq!(format!("{args:?}"), want);

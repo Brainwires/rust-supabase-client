@@ -106,6 +106,7 @@ describe('Storage buckets', () => {
       assert.ok(err instanceof Error, 'rejects with an Error object');
       assert.equal(err.name, 'StorageApiError');
       assert.equal(err.status, 404);
+      assert.equal(err.code, 'not_found');
       assert.match(err.message, /Bucket not found/);
       return true;
     });
@@ -342,6 +343,7 @@ describe('Storage files', () => {
     const signed = await bucket.createSignedUploadUrl('up.txt');
     assert.equal(signed.token, 'tok-1');
     assert.equal(signed.path, 'up.txt');
+    assert.equal(signed.signedUrl, `${mock.url}/storage/v1/object/upload/sign/avatars/up.txt?token=tok-1`);
 
     await bucket.uploadToSignedUrl('up.txt', signed.token, new TextEncoder().encode('data'), {
       contentType: 'text/plain',
@@ -359,5 +361,70 @@ describe('Storage files', () => {
       assert.equal(err.name, 'TypeError');
       return true;
     });
+  });
+
+  it('setAuth and clearAuth override the bearer token on storage requests', async () => {
+    const storage = client.storage();
+    storage.setAuth('storage-override-jwt');
+    await storage.listBuckets();
+    const req1 = find('GET', '/storage/v1/bucket');
+    assert.equal(req1.headers['authorization'], 'Bearer storage-override-jwt');
+
+    mock.requestLog.length = 0;
+    storage.clearAuth();
+    await storage.listBuckets();
+    const req2 = find('GET', '/storage/v1/bucket');
+    assert.equal(req2.headers['authorization'], `Bearer ${API_KEY}`);
+    storage.free();
+  });
+
+  it('info(), listV2(), tryGetPublicUrl() and download/signedUrl options work', async () => {
+    mock.setResponse('GET', '/storage/v1/object/info/authenticated/avatars/', {
+      status: 200,
+      body: { id: 'obj-1', name: 'a.txt', size: 123, content_type: 'text/plain' },
+    });
+    const info = await bucket.info('a.txt');
+    assert.equal(info.id, 'obj-1');
+    assert.equal(info.size, 123);
+
+    mock.setResponse('POST', '/storage/v1/object/list-v2/avatars', {
+      status: 200,
+      body: { hasNext: false, folders: [{ name: 'sub', key: 'sub/' }], objects: [], nextCursor: null },
+    });
+    const v2 = await bucket.listV2({ limit: 5, prefix: 'folder/', withDelimiter: true });
+    assert.equal(v2.hasNext, false);
+    assert.equal(v2.folders[0].name, 'sub');
+
+    const transformed = bucket.tryGetPublicUrl('photo.png', {
+      transform: { width: 200, height: 100, resize: 'cover' },
+      download: 'avatar.png',
+    });
+    assert.match(transformed, /\/storage\/v1\/render\/image\/public\/avatars\/photo\.png/);
+    assert.match(transformed, /width=200/);
+    assert.match(transformed, /download=avatar\.png/);
+
+    assert.throws(() => bucket.tryGetPublicUrl('../secret.txt'), (err) => {
+      assert.equal(err.name, 'StorageError');
+      return true;
+    });
+
+    mock.setResponse('POST', '/storage/v1/object/upload/sign/', {
+      status: 200,
+      body: { url: '/object/upload/sign/avatars/up2.txt?token=tok-2' },
+    });
+    await bucket.createSignedUploadUrl('up2.txt', { upsert: true });
+    const upReq = find('POST', '/storage/v1/object/upload/sign/avatars/up2.txt');
+    assert.equal(upReq.headers['x-upsert'], 'true');
+
+    mock.setResponse('POST', '/storage/v1/object/avatars/', {
+      status: 200,
+      body: { Id: 'obj-gz', Key: 'avatars/data.json.gz' },
+    });
+    await bucket.upload('data.json.gz', new Uint8Array([0x1f, 0x8b]), {
+      contentType: 'application/json',
+      contentEncoding: 'gzip',
+    });
+    const gzReq = find('POST', '/storage/v1/object/avatars/data.json.gz');
+    assert.equal(gzReq.headers['content-encoding'], 'gzip');
   });
 });

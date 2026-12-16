@@ -21,9 +21,12 @@
 //!         .retry(RetryConfig::new().max_retries(2))
 //!         .build()?;
 //!
-//!     let response = client.from("cities").select("*").execute().await;
-//!     for row in response.into_result()? {
-//!         println!("{}", row.get_as::<String>("name").unwrap());
+//!     # #[cfg(feature = "query")]
+//!     {
+//!         let response = client.from("cities").select("*").execute().await;
+//!         for row in response.into_result()? {
+//!             println!("{}", row.get_as::<String>("name").unwrap());
+//!         }
 //!     }
 //!     Ok(())
 //! }
@@ -51,12 +54,13 @@
 //! | `query` | Yes | Query builder (select, insert, update, delete, upsert, rpc) |
 //! | `derive` | Yes | `#[derive(Table)]` proc macro |
 //! | `auth` | No | GoTrue authentication client |
+//! | `file-store` | No | `FileStore` JSON-file `SessionStore` (native only; enables `auth`) |
 //! | `realtime` | No | WebSocket realtime subscriptions |
 //! | `storage` | No | Object storage client |
 //! | `functions` | No | Edge Functions client |
 //! | `graphql` | No | GraphQL client (pg_graphql) |
 //! | `direct-sql` | No | Direct PostgreSQL via sqlx (bypasses PostgREST; not on wasm32) |
-//! | `full` | No | All of the above except `direct-sql` |
+//! | `full` | No | `query`, `derive`, `auth`, `realtime`, `storage`, `functions`, `graphql` |
 //! | `rustls` | Yes | TLS via rustls (aws-lc-rs, OS trust store); no OpenSSL |
 //! | `native-tls` | No | TLS via OpenSSL / SChannel / Secure Transport |
 //!
@@ -164,9 +168,10 @@ pub use supabase_client_graphql as graphql;
 /// use supabase_client_sdk::prelude::*;
 ///
 /// async fn run(client: &SupabaseClient) -> Result<(), supabase_client_sdk::Error> {
-///     let rows = client.from("cities").select("*").execute().await.into_result()?;
+///     # #[cfg(feature = "query")]
+///     let _rows = client.from("cities").select("*").execute().await.into_result()?;
 ///     # #[cfg(feature = "storage")]
-///     let buckets = client.storage()?.list_buckets().await?;
+///     let _buckets = client.storage()?.list_buckets().await?;
 ///     Ok(())
 /// }
 /// ```
@@ -282,8 +287,9 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Prelude module for convenient imports.
 ///
-/// ```ignore
+/// ```rust
 /// use supabase_client_sdk::prelude::*;
+/// let _ = SupabaseConfig::new("https://example.supabase.co", "anon-key");
 /// ```
 pub mod prelude {
     pub use crate::Error;
@@ -304,6 +310,9 @@ pub mod prelude {
 
     #[cfg(feature = "derive")]
     pub use supabase_client_derive::Table;
+
+    #[cfg(all(feature = "file-store", not(target_arch = "wasm32")))]
+    pub use supabase_client_auth::FileStore;
 
     #[cfg(feature = "auth")]
     pub use supabase_client_auth::{
@@ -332,6 +341,7 @@ pub mod prelude {
         Jwk,
         JwksResponse,
         JwtHeader,
+        JwtVerifyOptions,
         // Identity linking
         LinkIdentityResponse,
         // Managed third-party OAuth grants

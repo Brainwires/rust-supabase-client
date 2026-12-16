@@ -67,7 +67,7 @@
     <div id="output"></div>
 
     <script type="module">
-        import init, { WasmSupabaseClient } from '../../pkg/supabase_client_wasm.js';
+        import init, { WasmSupabaseClient } from '../../../pkg/supabase_client_wasm.js';
 
         let client = null;
 
@@ -75,6 +75,10 @@
         window.initClient = async function () {
             try {
                 await init();
+                if (client) {
+                    client.free();
+                    client = null;
+                }
                 const url = document.getElementById('url').value;
                 const key = document.getElementById('key').value;
                 client = new WasmSupabaseClient(url, key);

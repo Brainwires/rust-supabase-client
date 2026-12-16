@@ -87,8 +87,16 @@ pub(crate) async fn connect_ws(
     config: &RealtimeConfig,
     ws_url: &str,
 ) -> Result<(WsSink, WsRead), RealtimeError> {
-    let ws = web_sys::WebSocket::new(ws_url)
-        .map_err(|e| RealtimeError::WebSocket(format!("Failed to create WebSocket: {:?}", e)))?;
+    let ws = web_sys::WebSocket::new(ws_url).map_err(|e| {
+        // Never echo the full URL (which carries `?apikey=...`) in errors/logs.
+        let msg = format!("{:?}", e);
+        let scrubbed = if let Some(idx) = msg.find("apikey=") {
+            format!("{}apikey=[redacted]", &msg[..idx])
+        } else {
+            msg
+        };
+        RealtimeError::WebSocket(format!("Failed to create WebSocket: {scrubbed}"))
+    })?;
 
     ws.set_binary_type(web_sys::BinaryType::Arraybuffer);
 

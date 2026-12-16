@@ -97,33 +97,84 @@ impl<K: Into<String>, V: Into<JsonValue>, const N: usize> From<[(K, V); N]> for 
 #[cfg(feature = "direct-sql")]
 impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for Row {
     fn from_row(row: &'r sqlx::postgres::PgRow) -> Result<Self, sqlx::Error> {
-        use sqlx::Column;
+        use sqlx::{Column, ValueRef};
         let mut map = Row::new();
         for col in row.columns() {
+            let idx = col.ordinal();
             let name = col.name();
-            // Try types in order of likelihood
-            if let Ok(v) = row.try_get::<JsonValue, _>(name) {
+            if row.try_get_raw(idx).is_ok_and(|raw| raw.is_null()) {
+                map.set(name, JsonValue::Null);
+                continue;
+            }
+            // Try types in order of likelihood using the column ordinal so
+            // duplicate column names in joins do not shadow later columns.
+            if let Ok(v) = row.try_get::<JsonValue, _>(idx) {
                 map.set(name, v);
-            } else if let Ok(v) = row.try_get::<String, _>(name) {
+            } else if let Ok(v) = row.try_get::<String, _>(idx) {
                 map.set(name, JsonValue::String(v));
-            } else if let Ok(v) = row.try_get::<i64, _>(name) {
+            } else if let Ok(v) = row.try_get::<i64, _>(idx) {
                 map.set(name, JsonValue::Number(v.into()));
-            } else if let Ok(v) = row.try_get::<i32, _>(name) {
+            } else if let Ok(v) = row.try_get::<i32, _>(idx) {
                 map.set(name, JsonValue::Number(v.into()));
-            } else if let Ok(v) = row.try_get::<f64, _>(name) {
+            } else if let Ok(v) = row.try_get::<i16, _>(idx) {
+                map.set(name, JsonValue::Number(v.into()));
+            } else if let Ok(v) = row.try_get::<f64, _>(idx) {
                 if let Some(n) = serde_json::Number::from_f64(v) {
                     map.set(name, JsonValue::Number(n));
                 } else {
                     map.set(name, JsonValue::Null);
                 }
-            } else if let Ok(v) = row.try_get::<bool, _>(name) {
+            } else if let Ok(v) = row.try_get::<f32, _>(idx) {
+                if let Some(n) = serde_json::Number::from_f64(f64::from(v)) {
+                    map.set(name, JsonValue::Number(n));
+                } else {
+                    map.set(name, JsonValue::Null);
+                }
+            } else if let Ok(v) = row.try_get::<bool, _>(idx) {
                 map.set(name, JsonValue::Bool(v));
-            } else if let Ok(v) = row.try_get::<uuid::Uuid, _>(name) {
+            } else if let Ok(v) = row.try_get::<uuid::Uuid, _>(idx) {
                 map.set(name, JsonValue::String(v.to_string()));
-            } else if let Ok(v) = row.try_get::<time::PrimitiveDateTime, _>(name) {
+            } else if let Ok(v) = row.try_get::<time::PrimitiveDateTime, _>(idx) {
                 map.set(name, JsonValue::String(format_timestamp(v)));
-            } else if let Ok(v) = row.try_get::<time::OffsetDateTime, _>(name) {
+            } else if let Ok(v) = row.try_get::<time::OffsetDateTime, _>(idx) {
                 map.set(name, JsonValue::String(format_timestamptz(v)));
+            } else if let Ok(v) = row.try_get::<time::Date, _>(idx) {
+                let mut out = String::with_capacity(10);
+                crate::datetime_fmt::write_date(&mut out, v.year(), v.month().into(), v.day());
+                map.set(name, JsonValue::String(out));
+            } else if let Ok(v) = row.try_get::<time::Time, _>(idx) {
+                let mut out = String::with_capacity(18);
+                crate::datetime_fmt::write_time(
+                    &mut out,
+                    v.hour(),
+                    v.minute(),
+                    v.second(),
+                    v.nanosecond(),
+                );
+                map.set(name, JsonValue::String(out));
+            } else if let Ok(v) = row.try_get::<Vec<String>, _>(idx) {
+                map.set(
+                    name,
+                    JsonValue::Array(v.into_iter().map(JsonValue::String).collect()),
+                );
+            } else if let Ok(v) = row.try_get::<Vec<i64>, _>(idx) {
+                map.set(
+                    name,
+                    JsonValue::Array(v.into_iter().map(|n| JsonValue::Number(n.into())).collect()),
+                );
+            } else if let Ok(v) = row.try_get::<Vec<i32>, _>(idx) {
+                map.set(
+                    name,
+                    JsonValue::Array(v.into_iter().map(|n| JsonValue::Number(n.into())).collect()),
+                );
+            } else if let Ok(v) = row.try_get::<Vec<u8>, _>(idx) {
+                let mut hex = String::with_capacity(2 + v.len() * 2);
+                hex.push_str("\\x");
+                for b in v {
+                    use std::fmt::Write;
+                    let _ = write!(&mut hex, "{:02x}", b);
+                }
+                map.set(name, JsonValue::String(hex));
             } else {
                 map.set(name, JsonValue::Null);
             }
@@ -171,7 +222,7 @@ macro_rules! row {
     ($(($key:expr, $val:expr)),+ $(,)?) => {{
         let mut row = $crate::Row::new();
         $(
-            row.set($key, serde_json::json!($val));
+            row.set($key, $crate::__serde_json::json!($val));
         )+
         row
     }};

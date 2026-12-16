@@ -83,7 +83,11 @@ async fn main() -> Result<(), supabase_client_sdk::Error> {
     let session = auth
         .sign_in_with_password_email(email, "test-password-123")
         .await?;
-    println!("Session token: {}...", &session.access_token[..20]);
+    println!(
+        "Signed in user: {} (token {} bytes)",
+        session.user.id,
+        session.access_token.len()
+    );
 
     let claims = auth.get_claims(Some(&session.access_token)).await?.claims;
     println!("JWT role: {}", claims["role"]);

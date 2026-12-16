@@ -743,7 +743,7 @@ async fn server_binding_mismatch_fails_subscribe() {
         ]}),
     )
     .await;
-    let err = sub.await.unwrap().err().expect("subscribe must fail");
+    let err = sub.await.unwrap().expect_err("subscribe must fail");
     assert!(err.to_string().contains("mismatch"), "{err}");
     assert_eq!(
         status_list(&statuses),
@@ -868,7 +868,7 @@ async fn unsubscribe_during_join_does_not_resurrect_channel() {
     reply(&mut ws1, &join, json!({})).await;
     // `ChannelNotFound` (not `SubscribeTimeout`) means the join task got the
     // late reply and rejected it; nothing runs for this join after that.
-    let err = sub.await.unwrap().err().expect("withdrawn join must fail");
+    let err = sub.await.unwrap().expect_err("withdrawn join must fail");
     assert!(matches!(err, RealtimeError::ChannelNotFound(_)), "{err:?}");
     assert!(client.channels().is_empty());
     assert_eq!(status_list(&statuses), vec![SubscriptionStatus::Closed]);
@@ -1829,7 +1829,7 @@ async fn join_error_reply_fails_subscribe_without_retry() {
         }),
     )
     .await;
-    let err = sub.await.unwrap().err().expect("a rejected join must fail");
+    let err = sub.await.unwrap().expect_err("a rejected join must fail");
     assert!(
         matches!(&err, RealtimeError::ServerError(reason) if reason == "Unauthorized"),
         "{err:?}"
