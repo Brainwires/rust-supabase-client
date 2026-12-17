@@ -6,7 +6,7 @@ schema_version: 1
 sdk:
   name: supabase-client-sdk
   language: rust
-  version: "1.0.0"
+  version: "1.1.0"
   repository: https://github.com/Brainwires/rust-supabase-client
   formal_verification:
     prover: Lean 4.20.0
@@ -209,9 +209,9 @@ capabilities:
     crate: supabase-client-realtime
     api: RealtimeClient::{notify_foreground,notify_network_available} / RealtimeConfig::disconnect_delay
   - id: realtime.subscriptions.postgres_changes_wait
-    status: planned
+    status: supported
     crate: supabase-client-realtime
-    api: "In progress via community PR #39 (Issue #24)"
+    api: ChannelBuilder::{postgres_changes_wait,postgres_changes_wait_timeout} / WasmRealtimeClient (PR #39)
   - id: realtime.protocol.v2_binary_serializer
     status: planned
     crate: supabase-client-realtime
