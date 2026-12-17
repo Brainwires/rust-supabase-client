@@ -1300,7 +1300,37 @@ impl fmt::Display for AuthChangeEvent {
     }
 }
 
-/// An auth state change notification, containing the event type and optional session.
+/// Why an [`AuthChangeEvent::SignedOut`] event occurred (`auth.session.sign_out_reason`).
+///
+/// Lets listeners distinguish voluntary sign-outs from involuntary session
+/// expiration, storage corruption, or cross-tab sign-outs.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignOutReason {
+    /// The caller explicitly invoked `sign_out()` or `clear_session()`.
+    UserInitiated,
+    /// The session expired or the refresh token was rejected/revoked by GoTrue.
+    SessionExpired,
+    /// The persisted session could not be recovered from storage.
+    UnrecoverableStorage,
+    /// Another tab or process cleared the shared session store.
+    RemoteSync,
+}
+
+impl fmt::Display for SignOutReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UserInitiated => write!(f, "user_initiated"),
+            Self::SessionExpired => write!(f, "session_expired"),
+            Self::UnrecoverableStorage => write!(f, "unrecoverable_storage"),
+            Self::RemoteSync => write!(f, "remote_sync"),
+        }
+    }
+}
+
+/// An auth state change notification, containing the event type, optional
+/// session, and (for [`AuthChangeEvent::SignedOut`]) the [`SignOutReason`].
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct AuthStateChange {
@@ -1308,6 +1338,20 @@ pub struct AuthStateChange {
     pub event: AuthChangeEvent,
     /// The session after the event; `None` when signed out.
     pub session: Option<Session>,
+    /// Why the session ended when `event == AuthChangeEvent::SignedOut`;
+    /// `None` for all other events.
+    pub sign_out_reason: Option<SignOutReason>,
+}
+
+/// Result of starting an OAuth PKCE flow with a dedicated concurrent `flow_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthFlowUrl {
+    /// The full `/auth/v1/authorize` URL to open in a browser.
+    pub url: String,
+    /// Unique identifier for this PKCE verifier slot (`None` in implicit flow).
+    /// Pass this to [`AuthClient::exchange_code_for_session_with_flow`](crate::AuthClient::exchange_code_for_session_with_flow)
+    /// to safely complete concurrent sign-in flows out of order.
+    pub flow_id: Option<String>,
 }
 
 /// Subscription handle for auth state change events.
@@ -1342,6 +1386,7 @@ impl AuthSubscription {
             return Some(AuthStateChange {
                 event: AuthChangeEvent::InitialSession,
                 session,
+                sign_out_reason: None,
             });
         }
         loop {

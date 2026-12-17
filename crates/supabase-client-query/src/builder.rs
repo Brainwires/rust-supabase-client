@@ -9,7 +9,7 @@ use crate::delete::DeleteBuilder;
 use crate::insert::InsertBuilder;
 use crate::select::SelectBuilder;
 use crate::sql::{ParamStore, SqlOperation, SqlParts};
-use crate::table::Table;
+use crate::table::{Table, TableInsert, TableUpdate};
 use crate::update::UpdateBuilder;
 use crate::upsert::UpsertBuilder;
 
@@ -335,6 +335,131 @@ impl<T: Table> TypedQueryBuilder<T> {
             parts,
             params,
             _marker: PhantomData,
+        }
+    }
+
+    /// Start a typed INSERT from a dedicated [`TableInsert<T>`] payload struct
+    /// (e.g. a generated `CityInsert` struct with optional defaulted columns
+    /// and [`ServerTime`](crate::ServerTime) fields).
+    pub fn insert_values<I: TableInsert<T>>(self, value: &I) -> InsertBuilder<T> {
+        let mut parts = SqlParts::new(SqlOperation::Insert, &self.schema, T::table_name());
+        parts.typed_api = true;
+        let mut params = ParamStore::new();
+        push_serializable_object(&mut parts, &mut params, value, "insert_values");
+
+        InsertBuilder {
+            backend: self.backend,
+            parts,
+            params,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Start a typed multi-row INSERT from a slice of [`TableInsert<T>`] structs.
+    pub fn insert_values_many<I: TableInsert<T>>(self, values: &[I]) -> InsertBuilder<T> {
+        let mut parts = SqlParts::new(SqlOperation::Insert, &self.schema, T::table_name());
+        parts.typed_api = true;
+        let mut params = ParamStore::new();
+        let mut rows = Vec::with_capacity(values.len());
+        for value in values {
+            match serialize_to_row(value, "insert_values_many") {
+                Ok(row) => rows.push(row),
+                Err(msg) => {
+                    parts
+                        .filters
+                        .push(crate::sql::FilterCondition::Invalid(msg));
+                    break;
+                }
+            }
+        }
+        if parts.first_invalid().is_none() {
+            push_many_rows(&mut parts, &mut params, rows);
+        }
+
+        InsertBuilder {
+            backend: self.backend,
+            parts,
+            params,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Start a typed partial UPDATE from a dedicated [`TableUpdate<T>`] patch struct
+    /// (e.g. a generated `CityUpdate` struct with optional fields and
+    /// [`ServerTime`](crate::ServerTime) fields).
+    ///
+    /// Chain `.eq(cities::id, ...)` (or any filter) to select the target rows.
+    pub fn update_values<U: TableUpdate<T>>(self, value: &U) -> UpdateBuilder<T> {
+        let mut parts = SqlParts::new(SqlOperation::Update, &self.schema, T::table_name());
+        parts.typed_api = true;
+        let mut params = ParamStore::new();
+        push_serializable_object(&mut parts, &mut params, value, "update_values");
+
+        UpdateBuilder {
+            backend: self.backend,
+            parts,
+            params,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Start a typed UPSERT from a dedicated [`TableInsert<T>`] payload struct.
+    pub fn upsert_values<I: TableInsert<T>>(self, value: &I) -> UpsertBuilder<T> {
+        let mut parts = SqlParts::new(SqlOperation::Upsert, &self.schema, T::table_name());
+        parts.typed_api = true;
+        let mut params = ParamStore::new();
+        push_serializable_object(&mut parts, &mut params, value, "upsert_values");
+        parts.conflict_columns = T::primary_key_columns()
+            .iter()
+            .map(|c| c.to_string())
+            .collect();
+
+        UpsertBuilder {
+            backend: self.backend,
+            parts,
+            params,
+            _marker: PhantomData,
+        }
+    }
+}
+
+fn serialize_to_row<S: serde::Serialize>(value: &S, op: &str) -> Result<Row, String> {
+    let json = serde_json::to_value(value)
+        .map_err(|e| format!("Failed to serialize payload in {op}: {e}"))?;
+    match json {
+        JsonValue::Object(map) => {
+            let mut row = Row::new();
+            for (k, v) in map {
+                row.set(k, v);
+            }
+            Ok(row)
+        }
+        other => Err(format!(
+            "Payload in {op} must serialize to a JSON object, got {}",
+            other
+        )),
+    }
+}
+
+fn push_serializable_object<S: serde::Serialize>(
+    parts: &mut SqlParts,
+    params: &mut ParamStore,
+    value: &S,
+    op: &str,
+) {
+    match serialize_to_row(value, op) {
+        Ok(row) => {
+            let mut entries: Vec<_> = row.into_inner().into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            for (col, val) in entries {
+                let idx = params.push(json_to_sql_param(val));
+                parts.set_clauses.push((col, idx));
+            }
+        }
+        Err(msg) => {
+            parts
+                .filters
+                .push(crate::sql::FilterCondition::Invalid(msg));
         }
     }
 }

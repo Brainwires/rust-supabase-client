@@ -226,6 +226,8 @@ pub async fn execute_rest_with_token<T: DeserializeOwned + Send>(
         .entry("Accept")
         .or_insert(HeaderValue::from_static("application/json"));
 
+    let trace_id = http.apply_trace_headers_str(&mut headers, url);
+
     // The URL carries filter values, so it is not logged.
     tracing::debug!("Executing PostgREST request");
 
@@ -237,7 +239,13 @@ pub async fn execute_rest_with_token<T: DeserializeOwned + Send>(
 
     let response = match send_rest(http, request, parts.retry).await {
         Ok(r) => r,
-        Err(e) => return SupabaseResponse::error(SupabaseError::from(e)),
+        Err(e) => {
+            let mut err = SupabaseError::from(e);
+            if let Some(tid) = trace_id {
+                err = err.with_trace_id(tid);
+            }
+            return SupabaseResponse::error(err);
+        }
     };
 
     let status_code = response.status().as_u16();
@@ -254,11 +262,15 @@ pub async fn execute_rest_with_token<T: DeserializeOwned + Send>(
             }
             return resp;
         } else {
-            return SupabaseResponse::error(SupabaseError::postgrest(
+            let mut err = SupabaseError::postgrest(
                 status_code,
                 format!("HEAD request failed with status {}", status_code),
                 None,
-            ));
+            );
+            if let Some(tid) = trace_id {
+                err = err.with_trace_id(tid);
+            }
+            return SupabaseResponse::error(err);
         }
     }
 
@@ -272,7 +284,11 @@ pub async fn execute_rest_with_token<T: DeserializeOwned + Send>(
             // written, so this is an empty result rather than an error.
             return build_response_from_operation(Vec::new(), parts);
         }
-        return parse_error_response(status_code, &err_text);
+        let mut err = parse_error(status_code, &err_text);
+        if let Some(tid) = trace_id {
+            err = err.with_trace_id(tid);
+        }
+        return SupabaseResponse::error(err);
     }
 
     // Read 2xx response body
@@ -643,6 +659,7 @@ mod tests {
                 status,
                 message,
                 code,
+                ..
             } => {
                 assert_eq!(*status, 404);
                 assert_eq!(message, "Row not found");
@@ -662,6 +679,7 @@ mod tests {
                 status,
                 message,
                 code,
+                ..
             } => {
                 assert_eq!(*status, 500);
                 assert_eq!(message, "Something went wrong");
@@ -694,6 +712,7 @@ mod tests {
                 status,
                 message,
                 code,
+                ..
             } => {
                 assert_eq!(*status, 500);
                 assert_eq!(message, "this is not json");
@@ -884,6 +903,7 @@ mod tests {
                 status,
                 message,
                 code,
+                ..
             } => {
                 assert_eq!(*status, 400);
                 assert_eq!(message, "Bad request");

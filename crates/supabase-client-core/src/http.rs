@@ -261,6 +261,8 @@ pub struct HttpClient {
     timeout: Option<Duration>,
     retry: RetryConfig,
     access_token_provider: Option<crate::auth_token::AccessTokenProvider>,
+    trace_config: crate::trace::TracePropagationConfig,
+    project_host: Option<Arc<str>>,
 }
 
 impl HttpClient {
@@ -273,6 +275,8 @@ impl HttpClient {
             timeout: None,
             retry: RetryConfig::default(),
             access_token_provider: None,
+            trace_config: crate::trace::TracePropagationConfig::default(),
+            project_host: None,
         }
     }
 
@@ -289,6 +293,8 @@ impl HttpClient {
             timeout,
             retry,
             access_token_provider: None,
+            trace_config: crate::trace::TracePropagationConfig::default(),
+            project_host: None,
         }
     }
 
@@ -313,7 +319,51 @@ impl HttpClient {
             timeout: self.timeout,
             retry: self.retry.clone(),
             access_token_provider: self.access_token_provider.clone(),
+            trace_config: self.trace_config,
+            project_host: self.project_host.clone(),
         }
+    }
+
+    /// Configure W3C Trace Context propagation and origination on this transport.
+    pub fn with_trace_config(&self, trace_config: crate::trace::TracePropagationConfig) -> Self {
+        Self {
+            trace_config,
+            ..self.clone()
+        }
+    }
+
+    /// Associate the Supabase project host with this transport so unsampled W3C
+    /// trace origination applies to self-hosted or local project URLs as well as
+    /// `*.supabase.co`.
+    pub fn with_project_host(&self, host: Option<String>) -> Self {
+        Self {
+            project_host: host.map(Arc::from),
+            ..self.clone()
+        }
+    }
+
+    /// Current W3C Trace Context propagation configuration.
+    pub fn trace_config(&self) -> crate::trace::TracePropagationConfig {
+        self.trace_config
+    }
+
+    /// Configured Supabase project host used for unsampled trace origination.
+    pub fn project_host(&self) -> Option<&str> {
+        self.project_host.as_deref()
+    }
+
+    /// Inject or originate W3C `traceparent` / `tracestate` headers for `url`
+    /// into `headers`, returning the effective 32-hex `trace_id` if present.
+    pub fn apply_trace_headers(&self, headers: &mut HeaderMap, url: &url::Url) -> Option<String> {
+        crate::trace::inject_trace_headers(headers, url, self.trace_config, self.project_host())
+    }
+
+    /// Like [`apply_trace_headers`](Self::apply_trace_headers), parsing `url`
+    /// from a string slice.
+    pub fn apply_trace_headers_str(&self, headers: &mut HeaderMap, url: &str) -> Option<String> {
+        url::Url::parse(url)
+            .ok()
+            .and_then(|parsed| self.apply_trace_headers(headers, &parsed))
     }
 
     /// This transport with an optional third-party [`crate::AccessTokenProvider`].
@@ -409,9 +459,11 @@ impl HttpClient {
         self.request(reqwest::Method::HEAD, url)
     }
 
-    /// Add the default headers (for names the request does not set) and the
-    /// timeout (when the request has none) to a built request.
+    /// Add the default headers (for names the request does not set), W3C
+    /// `traceparent` / `tracestate` headers, and the timeout (when the request
+    /// has none) to a built request.
     pub fn prepare(&self, request: &mut reqwest::Request) {
+        let url = request.url().clone();
         let headers = request.headers_mut();
         for name in self.defaults.keys() {
             if !headers.contains_key(name) {
@@ -420,6 +472,12 @@ impl HttpClient {
                 }
             }
         }
+        let _ = crate::trace::inject_trace_headers(
+            headers,
+            &url,
+            self.trace_config,
+            self.project_host(),
+        );
         if request.timeout().is_none() {
             if let Some(timeout) = self.timeout {
                 *request.timeout_mut() = Some(timeout);
@@ -427,13 +485,63 @@ impl HttpClient {
         }
     }
 
-    /// [`prepare`](Self::prepare) `request` and send it.
+    /// [`prepare`](Self::prepare) `request` and send it (recording OpenTelemetry
+    /// client spans and `http.client.request.duration` histograms when the
+    /// `otel` feature is enabled).
     pub async fn execute(
         &self,
         mut request: reqwest::Request,
     ) -> reqwest::Result<reqwest::Response> {
         self.prepare(&mut request);
-        self.inner.execute(request).await
+        self.execute_prepared(request).await
+    }
+
+    async fn execute_prepared(
+        &self,
+        request: reqwest::Request,
+    ) -> reqwest::Result<reqwest::Response> {
+        #[cfg(feature = "otel")]
+        {
+            let method = request.method().as_str().to_string();
+            let url = request.url().clone();
+            let trace_id = crate::trace::extract_trace_id(request.headers());
+            #[cfg(not(target_arch = "wasm32"))]
+            let started = std::time::Instant::now();
+            #[cfg(target_arch = "wasm32")]
+            let started_ms = js_sys::Date::now();
+            let result = self.inner.execute(request).await;
+            #[cfg(not(target_arch = "wasm32"))]
+            let elapsed = started.elapsed();
+            #[cfg(target_arch = "wasm32")]
+            let elapsed =
+                Duration::from_secs_f64(((js_sys::Date::now() - started_ms).max(0.0)) / 1000.0);
+            match &result {
+                Ok(resp) => crate::trace::otel_impl::record_http_telemetry(
+                    &method,
+                    &url,
+                    Some(resp.status().as_u16()),
+                    None,
+                    trace_id.as_deref(),
+                    elapsed,
+                ),
+                Err(err) => {
+                    let msg = err.to_string();
+                    crate::trace::otel_impl::record_http_telemetry(
+                        &method,
+                        &url,
+                        err.status().map(|s| s.as_u16()),
+                        Some(&msg),
+                        trace_id.as_deref(),
+                        elapsed,
+                    );
+                }
+            }
+            result
+        }
+        #[cfg(not(feature = "otel"))]
+        {
+            self.inner.execute(request).await
+        }
     }
 }
 
@@ -536,7 +644,7 @@ impl RequestBuilder {
     pub async fn send(self) -> reqwest::Result<reqwest::Response> {
         let client = self.client.clone();
         let request = self.build()?;
-        client.inner.execute(request).await
+        client.execute_prepared(request).await
     }
 }
 

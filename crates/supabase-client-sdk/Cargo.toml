@@ -52,6 +52,8 @@ storage = ["dep:supabase-client-storage"]
 functions = ["dep:supabase-client-functions"]
 graphql = ["dep:supabase-client-graphql"]
 ssr = ["auth", "dep:supabase-client-ssr"]
+## OpenTelemetry client spans and `http.client.request.duration` histograms.
+otel = ["supabase-client-core/otel"]
 direct-sql = ["supabase-client-core/direct-sql", "supabase-client-query?/direct-sql"]
 full = ["query", "derive", "auth", "realtime", "storage", "functions", "graphql"]
 
@@ -77,6 +79,7 @@ serde_json = { workspace = true }
 time = { workspace = true }
 uuid = { workspace = true }
 wiremock.workspace = true
+supabase-client-codegen.workspace = true
 
 [[test]]
 name = "session_token"

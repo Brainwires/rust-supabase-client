@@ -1,0 +1,236 @@
+# Supabase SDK Capability Matrix Compliance Manifest
+# Cross-referenced against https://github.com/supabase/sdk (packages/capability-matrix/capabilities/*.yaml)
+# Verified automatically in CI via `crates/supabase-client-sdk/tests/wiremock_tests.rs`.
+
+schema_version: 1
+sdk:
+  name: supabase-client-sdk
+  language: rust
+  version: "1.0.0"
+  repository: https://github.com/Brainwires/rust-supabase-client
+  formal_verification:
+    prover: Lean 4.20.0
+    theorems: 58
+    sorry_count: 0
+    custom_axioms: 0
+
+capabilities:
+  # ── Client / Core (capabilities/client.yaml) ────────────────────────────────
+  - id: client.initialization.basic
+    status: supported
+    crate: supabase-client-core
+    api: SupabaseClient::new / ClientBuilder::build
+  - id: client.initialization.custom_headers
+    status: supported
+    crate: supabase-client-core
+    api: ClientBuilder::header
+  - id: client.initialization.custom_fetch_transport
+    status: supported
+    crate: supabase-client-core
+    api: ClientBuilder::http_client
+  - id: client.initialization.third_party_auth_access_token
+    status: supported
+    crate: supabase-client-core
+    api: ClientBuilder::access_token_provider / AccessTokenProvider
+  - id: client.headers.x_client_info
+    status: supported
+    crate: supabase-client-core
+    api: ClientBuilder::client_info_param / client_info::default_client_info
+  - id: client.observability.trace_propagation
+    status: supported
+    crate: supabase-client-core
+    api: trace::with_trace_context / TraceContext / TracePropagationConfig
+  - id: client.observability.trace_origination
+    status: supported
+    crate: supabase-client-core
+    api: TraceContext::originate_unsampled / SupabaseError::trace_id
+
+  # ── Database / PostgREST (capabilities/database.yaml) ───────────────────────
+  - id: database.queries.select_insert_update_upsert_delete
+    status: supported
+    crate: supabase-client-query
+    api: QueryBuilder / TypedQueryBuilder
+  - id: database.filters.full_operator_set
+    status: supported
+    crate: supabase-client-query
+    api: Filterable::{eq,neq,gt,gte,lt,lte,in_,not_in,like,ilike,regex,regex_icase,is,contains,contained_by,overlaps,text_search,or_filter,not_filter}
+  - id: database.modifiers.order_limit_range_single_count_explain_csv_geojson
+    status: supported
+    crate: supabase-client-query
+    api: Modifiable / SelectBuilder::{csv,geojson,explain}
+  - id: database.modifiers.strip_nulls
+    status: supported
+    crate: supabase-client-query
+    api: Modifiable::strip_nulls
+  - id: database.mutations.rollback_dry_run
+    status: supported
+    crate: supabase-client-query
+    api: InsertBuilder::rollback / UpdateBuilder::rollback / DeleteBuilder::rollback / UpsertBuilder::rollback / RpcBuilder::rollback
+  - id: database.mutations.max_affected
+    status: supported
+    crate: supabase-client-query
+    api: UpdateBuilder::max_affected / DeleteBuilder::max_affected / RpcBuilder::max_affected
+  - id: database.schema.openapi_spec
+    status: supported
+    crate: supabase-client-query
+    api: SupabaseClientQueryExt::openapi_spec / OpenApiBuilder
+  - id: database.rpc.post_get_head_typed
+    status: supported
+    crate: supabase-client-query
+    api: SupabaseClientQueryExt::{rpc,rpc_get,rpc_typed}
+  - id: database.generated_types.typed_queries
+    status: supported
+    crate: supabase-client-codegen
+    api: cargo-supabase gen types / Column<T, V> / TableInsert / TableUpdate
+  - id: database.generated_types.server_time
+    status: supported
+    crate: supabase-client-query
+    api: ServerTime::Now / SqlParam::ServerNow
+  - id: database.generated_types.typed_rpc
+    status: supported
+    crate: supabase-client-codegen
+    api: generated::rpc::*
+  - id: database.observability.client_spans
+    status: supported
+    crate: supabase-client-core
+    api: otel feature (CLIENT spans + http.client.request.duration histogram)
+
+  # ── Auth (capabilities/auth.yaml) ───────────────────────────────────────────
+  - id: auth.sign_in.password_otp_oauth_sso_id_token_anonymous
+    status: supported
+    crate: supabase-client-auth
+    api: AuthClient::{sign_in_with_password_email,sign_in_with_otp,get_oauth_sign_in_url,sign_in_with_sso,sign_in_with_id_token,sign_in_anonymously}
+  - id: auth.sign_in.pkce_and_redirect_detection
+    status: supported
+    crate: supabase-client-auth
+    api: AuthClient::{exchange_code_for_session,handle_redirect_url} / DetectSessionInUrl
+  - id: auth.sign_in.concurrent_pkce_flows
+    status: supported
+    crate: supabase-client-auth
+    api: AuthClient::{get_oauth_sign_in_url_with_flow,exchange_code_for_session_with_flow} / PkceSlotStore
+  - id: auth.session.lifecycle_auto_refresh_and_cross_tab
+    status: supported
+    crate: supabase-client-auth
+    api: AuthClient::{initialize,get_session,refresh_session,start_auto_refresh,on_auth_state_change}
+  - id: auth.session.sign_out_reason
+    status: supported
+    crate: supabase-client-auth
+    api: AuthStateChange::sign_out_reason / SignOutReason
+  - id: auth.session.verified_claims_jwks
+    status: supported
+    crate: supabase-client-auth
+    api: AuthClient::get_claims / VerifiedClaims
+  - id: auth.session.storage_backends
+    status: supported
+    crate: supabase-client-auth
+    api: MemoryStore / FileStore / KeyringStore / LocalStorageStore
+  - id: auth.mfa.totp_phone_webauthn
+    status: supported
+    crate: supabase-client-auth
+    api: AuthClient::{mfa_enroll,mfa_challenge,mfa_verify,mfa_unenroll,mfa_list_factors,mfa_get_authenticator_assurance_level}
+  - id: auth.mfa_recovery_codes.generate
+    status: supported
+    crate: supabase-client-auth
+    api: AuthClient::mfa_generate_recovery_codes
+  - id: auth.mfa_recovery_codes.get_status
+    status: supported
+    crate: supabase-client-auth
+    api: AuthClient::mfa_get_recovery_codes_status
+  - id: auth.mfa_recovery_codes.regenerate
+    status: supported
+    crate: supabase-client-auth
+    api: AuthClient::mfa_regenerate_recovery_codes
+  - id: auth.mfa_recovery_codes.unenroll
+    status: supported
+    crate: supabase-client-auth
+    api: AuthClient::mfa_unenroll_recovery_codes
+  - id: auth.mfa_recovery_codes.verify
+    status: supported
+    crate: supabase-client-auth
+    api: AuthClient::mfa_verify_recovery_code
+  - id: auth.passkey.register_and_sign_in
+    status: supported
+    crate: supabase-client-auth
+    api: AuthClient::{register_passkey,sign_in_with_passkey,start_passkey_registration,verify_passkey_registration,start_passkey_authentication,verify_passkey_authentication} / PasskeyAuthenticator
+  - id: auth.passkey.manage
+    status: supported
+    crate: supabase-client-auth
+    api: AuthClient::{list_passkeys,update_passkey,delete_passkey}
+  - id: auth.passkey_admin.manage
+    status: supported
+    crate: supabase-client-auth
+    api: AdminClient::{list_passkeys,delete_passkey}
+  - id: auth.sso_admin.crud
+    status: supported
+    crate: supabase-client-auth
+    api: AdminClient::{create_sso_provider,get_sso_provider,list_sso_providers,update_sso_provider,delete_sso_provider}
+  - id: auth.admin.custom_providers
+    status: supported
+    crate: supabase-client-auth
+    api: AdminClient::{create_custom_provider,get_custom_provider,list_custom_providers,update_custom_provider,delete_custom_provider}
+  - id: auth.admin.update_mfa_factor
+    status: supported
+    crate: supabase-client-auth
+    api: AdminClient::update_mfa_factor
+  - id: auth.admin.users_and_oauth_clients
+    status: supported
+    crate: supabase-client-auth
+    api: AdminClient::{list_users,get_user_by_id,create_user,update_user_by_id,delete_user,generate_link,oauth_list_clients}
+
+  # ── Storage (capabilities/storage.yaml — 100% / 75-of-75 parity) ───────────
+  - id: storage.buckets.crud_and_cache_purge
+    status: supported
+    crate: supabase-client-storage
+    api: StorageClient::{list_buckets,get_bucket,create_bucket,update_bucket,empty_bucket,delete_bucket,purge_project_cache}
+  - id: storage.objects.crud_signed_urls_transforms_progress
+    status: supported
+    crate: supabase-client-storage
+    api: StorageBucketApi::{upload,upload_with_progress,update,download,download_with_progress,create_signed_url,create_signed_upload_url,move_object,copy_object,remove,remove_entries,remove_version}
+  - id: storage.objects.versioning_and_search_v2
+    status: supported
+    crate: supabase-client-storage
+    api: StorageBucketApi::{list,list_v2} / VersionFilter
+  - id: storage.resilience.read_only_auto_retry
+    status: supported
+    crate: supabase-client-storage
+    api: StorageClient::with_auto_retry
+
+  # ── Realtime (capabilities/realtime.yaml) ───────────────────────────────────
+  - id: realtime.channels.broadcast_presence_postgres_changes
+    status: supported
+    crate: supabase-client-realtime
+    api: RealtimeClient / ChannelBuilder::{on_broadcast,on_presence_sync,on_postgres_changes,with_filters}
+  - id: realtime.broadcast.persist_and_replay
+    status: supported
+    crate: supabase-client-realtime
+    api: BroadcastReplayConfig / BroadcastPersist / BroadcastSendOptions
+  - id: realtime.lifecycle.foreground_network_deferred_disconnect_dynamic_token
+    status: supported
+    crate: supabase-client-realtime
+    api: RealtimeClient::{notify_foreground,notify_network_available} / RealtimeConfig::disconnect_delay
+  - id: realtime.subscriptions.postgres_changes_wait
+    status: planned
+    crate: supabase-client-realtime
+    api: "In progress via community PR #39 (Issue #24)"
+  - id: realtime.protocol.v2_binary_serializer
+    status: planned
+    crate: supabase-client-realtime
+    api: "Tracked with contributor on Issue #24"
+
+  # ── Edge Functions, GraphQL, SSR, WASM ──────────────────────────────────────
+  - id: functions.invoke.json_binary_text_stream_region
+    status: supported
+    crate: supabase-client-functions
+    api: FunctionsClient::invoke / InvokeOptions
+  - id: graphql.pg_graphql.query_and_mutation
+    status: supported
+    crate: supabase-client-graphql
+    api: GraphqlClient::{query,execute}
+  - id: ssr.cookie_chunking_pkce_and_frameworks
+    status: supported
+    crate: supabase-client-ssr
+    api: CookieSessionStore / create_server_client / handle_pkce_callback / axum / actix / leptos / dioxus
+  - id: wasm.js_bindings
+    status: supported
+    crate: supabase-client-wasm
+    api: WasmSupabaseClient / WasmAuthClient / WasmRealtimeClient / WasmSsrClient

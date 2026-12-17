@@ -95,11 +95,11 @@ pub use supabase_client_core::row;
 #[cfg(feature = "direct-sql")]
 #[cfg_attr(docsrs, doc(cfg(feature = "direct-sql")))]
 pub use supabase_client_core::PoolConfig;
-pub use supabase_client_core::{http, platform, retry, RetryConfig};
+pub use supabase_client_core::{http, platform, retry, trace, RetryConfig};
 pub use supabase_client_core::{
-    AccessToken, AccessTokenProvider, BoxError, ClientBuilder, Extension, Extensions, HttpClient,
-    Row, StatusCode, SupabaseClient, SupabaseConfig, SupabaseError, SupabaseResponse,
-    SupabaseResult,
+    with_trace_context, AccessToken, AccessTokenProvider, BoxError, ClientBuilder, Extension,
+    Extensions, HttpClient, Row, StatusCode, SupabaseClient, SupabaseConfig, SupabaseError,
+    SupabaseResponse, SupabaseResult, TraceContext, TracePropagationConfig,
 };
 
 /// The core crate (client, config, errors, HTTP transport).
@@ -303,15 +303,17 @@ pub mod prelude {
     #[cfg(feature = "direct-sql")]
     pub use supabase_client_core::PoolConfig;
     pub use supabase_client_core::{
-        AccessToken, AccessTokenProvider, ClientBuilder, RetryConfig, Row, SupabaseClient,
-        SupabaseConfig, SupabaseError, SupabaseResponse, SupabaseResult,
+        with_trace_context, AccessToken, AccessTokenProvider, ClientBuilder, RetryConfig, Row,
+        SupabaseClient, SupabaseConfig, SupabaseError, SupabaseResponse, SupabaseResult,
+        TraceContext, TracePropagationConfig,
     };
 
     #[cfg(feature = "query")]
     pub use supabase_client_query::{
-        CountOption, CsvResponse, CsvSelectBuilder, ExplainFormat, ExplainOptions, Filterable,
-        GeoJsonResponse, GeoJsonSelectBuilder, IsValue, Modifiable, OpenApiBuilder, OrderDirection,
-        PatternQuantifier, RpcMethod, SupabaseClientQueryExt, Table, TextSearchType,
+        serde_time, Column, CountOption, CsvResponse, CsvSelectBuilder, ExplainFormat,
+        ExplainOptions, Filterable, GeoJsonResponse, GeoJsonSelectBuilder, IsValue, Modifiable,
+        OpenApiBuilder, OrderDirection, PatternQuantifier, RpcMethod, ServerTime,
+        SupabaseClientQueryExt, Table, TableInsert, TableUpdate, TextSearchType, TypedEnum,
     };
 
     #[cfg(feature = "derive")]
@@ -324,6 +326,7 @@ pub mod prelude {
 
     #[cfg(feature = "auth")]
     pub use supabase_client_auth::{
+        AdminUpdateMfaFactorParams,
         AmrEntry,
         // Session state management
         AuthChangeEvent,
@@ -338,7 +341,11 @@ pub mod prelude {
         AuthenticatorAssuranceLevelInfo,
         AutoRefreshConfig,
         ClientBuilderAuthExt,
+        CreateCustomProviderParams,
         CreateOAuthClientParams,
+        CreateSsoProviderParams,
+        CustomProvider,
+        CustomProviderType,
         DetectSessionInUrl,
         FactorStatus,
         FactorType,
@@ -363,6 +370,8 @@ pub mod prelude {
         MfaEnrollParams,
         MfaEnrollResponse,
         MfaListFactorsResponse,
+        MfaRecoveryCodesResponse,
+        MfaRecoveryCodesStatus,
         MfaTotpInfo,
         MfaUnenrollResponse,
         MfaVerifyParams,
@@ -379,6 +388,7 @@ pub mod prelude {
         OAuthClientRegistrationType,
         OAuthClientResponseType,
         OAuthClientType,
+        OAuthFlowUrl,
         OAuthGrant,
         OAuthGrantEvent,
         OAuthRedirect,
@@ -386,6 +396,12 @@ pub mod prelude {
         OAuthTokenResponse,
         OAuthTokens,
         OpenIdConfiguration,
+        Passkey,
+        PasskeyAuthenticationChallenge,
+        PasskeyAuthenticationOptionsParams,
+        PasskeyAuthenticator,
+        PasskeyRegistrationChallenge,
+        PasskeyRegistrationOptionsParams,
         PkceCodeChallenge,
         // OAuth Client-Side Flow types
         PkceCodeVerifier,
@@ -402,20 +418,29 @@ pub mod prelude {
         SignInWithIdTokenParams,
         SignInWithOtpParams,
         SignInWithPasswordParams,
+        SignOutReason,
         SignOutScope,
         SignUpParams,
+        SsoDomain,
+        SsoProvider,
+        SsoSamlConfig,
         // SSO
         SsoSignInParams,
         SsoSignInResponse,
         SupabaseClientAuthExt,
         TokenPersister,
+        UpdateCustomProviderParams,
         UpdateOAuthClientParams,
+        UpdatePasskeyParams,
+        UpdateSsoProviderParams,
         UpdateUserOptions,
         UpdateUserParams,
         User,
         VerifiedClaims,
         VerifyOtpOptions,
         VerifyOtpParams,
+        VerifyPasskeyAuthenticationParams,
+        VerifyPasskeyRegistrationParams,
         // Web3 auth
         Web3Chain,
         Web3SignInParams,

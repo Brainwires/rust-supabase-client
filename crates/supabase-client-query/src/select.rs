@@ -24,6 +24,7 @@ pub struct SelectBuilder<T> {
 }
 
 impl<T> Filterable for SelectBuilder<T> {
+    type Row = T;
     fn filters_mut(&mut self) -> &mut Vec<FilterCondition> {
         &mut self.parts.filters
     }
@@ -450,6 +451,7 @@ mod tests {
                 status,
                 message,
                 code,
+                ..
             } => {
                 assert_eq!(*status, 404);
                 assert_eq!(message, "Relation not found");

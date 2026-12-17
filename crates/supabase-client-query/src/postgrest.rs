@@ -824,6 +824,7 @@ pub fn render_param_value(param: &SqlParam) -> String {
                 .collect::<Vec<_>>()
                 .join(",")
         ),
+        SqlParam::ServerNow => "now".to_string(),
     }
 }
 
@@ -883,6 +884,7 @@ fn param_to_json(param: &SqlParam) -> Result<JsonValue, String> {
         SqlParam::I64Array(arr) => {
             JsonValue::Array(arr.iter().map(|n| JsonValue::Number((*n).into())).collect())
         }
+        SqlParam::ServerNow => JsonValue::String("now".to_string()),
     })
 }
 

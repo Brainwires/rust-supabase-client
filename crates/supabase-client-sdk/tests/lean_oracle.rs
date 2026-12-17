@@ -361,3 +361,110 @@ fn lean_oracle_ssr_chunking_and_redirect_match_rust() {
         );
     }
 }
+
+#[test]
+fn lean_oracle_codegen_ident_matches_rust() {
+    let Some(mut oracle) = LeanOracle::spawn() else {
+        return;
+    };
+
+    // Exhaustively cross-check every Rust keyword + tricky edge cases against Lean 4.
+    let mut inputs: Vec<&str> = supabase_client_codegen::ident::RUST_KEYWORDS.to_vec();
+    inputs.extend_from_slice(&[
+        "country_id",
+        "camelCaseCol",
+        "123col",
+        "foo-bar.baz",
+        "___",
+        "-", // maps to empty string in oracle
+        "2fa_codes",
+        "order_status",
+        "in-progress",
+        "userProfile",
+        "HTTPSServer",
+    ]);
+
+    for raw in inputs {
+        let rust_input = if raw == "-" { "" } else { raw };
+        let expected_snake = oracle.query(&format!("codegen-snake {raw}"));
+        let got_snake = supabase_client_codegen::sanitize_snake_ident(rust_input);
+        assert_eq!(
+            got_snake, expected_snake,
+            "snake mismatch for raw={rust_input:?}"
+        );
+
+        let expected_pascal = oracle.query(&format!("codegen-pascal {raw}"));
+        let got_pascal = supabase_client_codegen::sanitize_pascal_ident(rust_input);
+        assert_eq!(
+            got_pascal, expected_pascal,
+            "pascal mismatch for raw={rust_input:?}"
+        );
+    }
+}
+
+#[test]
+fn lean_oracle_traceparent_and_pkce_slots_match_rust() {
+    let Some(mut oracle) = LeanOracle::spawn() else {
+        return;
+    };
+
+    // Cross-check W3C traceparent validator against Lean 4
+    let trace_cases = [
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00",
+        "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+        "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+        "00-short-00f067aa0ba902b7-01",
+        "-",
+    ];
+    for raw in trace_cases {
+        let rust_in = if raw == "-" { "" } else { raw };
+        let expected = oracle.query(&format!("trace-valid {raw}")) == "1";
+        let got = supabase_client_sdk::TraceContext::parse_traceparent(rust_in).is_some();
+        assert_eq!(
+            got, expected,
+            "traceparent validity mismatch for {rust_in:?}"
+        );
+    }
+
+    // Cross-check W3C traceparent formatter
+    let ctx = supabase_client_sdk::TraceContext::new(
+        "4bf92f3577b34da6a3ce929d0e0e4736",
+        "00f067aa0ba902b7",
+        1,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        ctx.format_traceparent(),
+        oracle.query("trace-format 4bf92f3577b34da6a3ce929d0e0e4736 00f067aa0ba902b7 1")
+    );
+
+    // Cross-check bounded concurrent PKCE FIFO eviction against Lean 4
+    #[cfg(feature = "auth")]
+    for n in [1usize, 4, 8, 9, 15] {
+        let cap = supabase_client_sdk::auth::MAX_CONCURRENT_PKCE_FLOWS;
+        let expected = oracle.query(&format!("pkce-evict {n} {cap}"));
+        let mut store = supabase_client_sdk::auth::PkceSlotStore::default();
+        for i in 0..n {
+            store.insert(format!("f{i}"), format!("v{i}"), false);
+        }
+        let head = store
+            .entries
+            .first()
+            .map(|e| e.flow_id.as_str())
+            .unwrap_or("-");
+        let last = store
+            .entries
+            .last()
+            .map(|e| e.flow_id.as_str())
+            .unwrap_or("-");
+        assert_eq!(
+            format!("{} {head} {last}", store.len()),
+            expected,
+            "PKCE slot eviction mismatch for n={n}"
+        );
+    }
+}

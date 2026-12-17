@@ -64,14 +64,22 @@
 
 /// Admin (service_role) API: user management, invites, generated links, OAuth clients.
 pub mod admin;
+/// Admin SAML SSO providers, custom OIDC/OAuth providers, and admin MFA factor update.
+pub mod admin_providers;
 /// The [`AuthClient`] and its options.
 pub mod client;
 /// Error types and GoTrue error codes.
 pub mod error;
 pub mod jwt;
+/// MFA recovery codes (`generate`, `get_status`, `regenerate`, `unenroll`, `verify`).
+pub mod mfa_recovery;
 pub mod oauth_grant;
 /// Request parameter types for the auth endpoints.
 pub mod params;
+/// Passkeys / WebAuthn registration, sign-in, and management.
+pub mod passkeys;
+/// Bounded concurrent PKCE flow verifier storage.
+pub mod pkce;
 pub mod store;
 /// Response and data types returned by GoTrue.
 pub mod types;
@@ -94,14 +102,30 @@ mod token_machine;
 
 // Re-exports for convenient access
 pub use admin::AdminClient;
+pub use admin_providers::{
+    AdminUpdateMfaFactorParams, CreateCustomProviderParams, CreateSsoProviderParams,
+    CustomProvider, CustomProviderType, SsoDomain, SsoProvider, SsoSamlConfig,
+    UpdateCustomProviderParams, UpdateSsoProviderParams,
+};
 pub use client::{AuthClient, AuthClientOptions, DetectSessionInUrl, RedirectUrlOutcome};
 pub use error::{AuthError, AuthErrorCode, GoTrueErrorResponse, WeakPassword};
 pub use jwt::{JwtHeader, JwtVerifyOptions, VerifiedClaims, JWT_LEEWAY_SECS};
+pub use mfa_recovery::{MfaRecoveryCodesResponse, MfaRecoveryCodesStatus};
 pub use oauth_grant::{
     ManagedOAuthGrant, ManagedOAuthGrantBuilder, OAuthGrantEvent, OAuthGrantSubscription,
     OAuthTokens, TokenPersister, DEFAULT_GRANT_REFRESH_MARGIN,
 };
 pub use params::*;
+#[cfg(target_arch = "wasm32")]
+#[cfg_attr(docsrs, doc(cfg(target_arch = "wasm32")))]
+pub use passkeys::BrowserPasskeyAuthenticator;
+pub use passkeys::{
+    Passkey, PasskeyAuthenticationChallenge, PasskeyAuthenticationOptionsParams,
+    PasskeyAuthenticator, PasskeyFuture, PasskeyRegistrationChallenge,
+    PasskeyRegistrationOptionsParams, UpdatePasskeyParams, VerifyPasskeyAuthenticationParams,
+    VerifyPasskeyRegistrationParams,
+};
+pub use pkce::{PkceFlowEntry, PkceSlotStore, MAX_CONCURRENT_PKCE_FLOWS};
 #[cfg(all(feature = "file-store", not(target_arch = "wasm32")))]
 #[cfg_attr(docsrs, doc(cfg(feature = "file-store")))]
 pub use store::FileStore;

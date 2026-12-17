@@ -60,3 +60,23 @@ appears and only standard Lean 4 core axioms (`propext`, `Quot.sound`,
 #print axioms SupabaseFormal.SsrCookie.protocol_relative_rejected
 #print axioms SupabaseFormal.SsrCookie.backslash_prefix_rejected
 #print axioms SupabaseFormal.SsrCookie.non_slash_prefix_rejected
+
+-- Codegen Identifier Sanitization & Keyword Escaping (8 theorems)
+#print axioms SupabaseFormal.CodegenIdent.non_raw_subset_of_keywords
+#print axioms SupabaseFormal.CodegenIdent.non_raw_keyword_gets_underscore
+#print axioms SupabaseFormal.CodegenIdent.raw_escapable_keyword_gets_r_hash
+#print axioms SupabaseFormal.CodegenIdent.non_keyword_unchanged
+#print axioms SupabaseFormal.CodegenIdent.escapeRustIdent_never_keyword
+#print axioms SupabaseFormal.CodegenIdent.sanitizeSnake_non_empty
+#print axioms SupabaseFormal.CodegenIdent.sanitizePascal_non_empty
+#print axioms SupabaseFormal.CodegenIdent.sanitizePascal_never_self
+
+-- Concurrent PKCE Flow Slots & W3C Trace Context (8 theorems)
+#print axioms SupabaseFormal.TraceAndPkce.pkce_insert_bounded
+#print axioms SupabaseFormal.TraceAndPkce.pkce_insert_last_is_new
+#print axioms SupabaseFormal.TraceAndPkce.pkce_consume_removes_target
+#print axioms SupabaseFormal.TraceAndPkce.pkce_consume_preserves_other
+#print axioms SupabaseFormal.TraceAndPkce.traceparent_exact_length
+#print axioms SupabaseFormal.TraceAndPkce.traceparent_prefix_v00
+#print axioms SupabaseFormal.TraceAndPkce.zero_trace_id_rejected
+#print axioms SupabaseFormal.TraceAndPkce.zero_span_id_rejected

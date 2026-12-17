@@ -18,6 +18,8 @@ open SupabaseFormal.AuthRedirect
 open SupabaseFormal.StorageRetry
 open SupabaseFormal.QueryFilter
 open SupabaseFormal.SsrCookie
+open SupabaseFormal.CodegenIdent
+open SupabaseFormal.TraceAndPkce
 
 private def parseBoolBit (s : String) : Option Bool :=
   match s with
@@ -100,6 +102,25 @@ private def handleCommand (tokens : List String) : String :=
             s!"{chunks.length} {chunks.flatten.length}"
           else
             "ERROR cap must be > 0"
+      | _, _ => "ERROR bad args"
+  | ["codegen-snake", raw] =>
+      sanitizeSnake (if raw == "-" then "" else raw)
+  | ["codegen-pascal", raw] =>
+      sanitizePascal (if raw == "-" then "" else raw)
+  | ["trace-valid", raw] =>
+      boolBit (isValidTraceparent (if raw == "-" then "" else raw))
+  | ["trace-format", tid, sid, flagsS] =>
+      match flagsS.toNat? with
+      | some f => formatTraceparent tid sid f
+      | none => "ERROR bad flags"
+  | ["pkce-evict", countS, capS] =>
+      match countS.toNat?, capS.toNat? with
+      | some n, some cap =>
+          let finalSlots := (List.range n).foldl (fun acc i =>
+            pkceInsert acc cap s!"f{i}" s!"v{i}" false) []
+          let headId := match finalSlots.head? with | some e => e.flowId | none => "-"
+          let lastId := match finalSlots.getLast? with | some e => e.flowId | none => "-"
+          s!"{finalSlots.length} {headId} {lastId}"
       | _, _ => "ERROR bad args"
   | _ => "ERROR unknown command"
 
