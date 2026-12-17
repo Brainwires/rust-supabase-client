@@ -130,8 +130,9 @@ struct ChannelEntry {
 
 /// What woke the loop.
 enum Event {
-    /// A request, or `None` once every client handle is gone.
-    Command(Option<Request>),
+    /// A request, or `None` once every client handle is gone. Boxed: a
+    /// `Subscribe` request is much larger than the other events.
+    Command(Option<Box<Request>>),
     /// A frame (or the end) of the socket stream.
     Frame(Option<Result<WsMessage, RealtimeError>>),
     /// The in-flight open finished.
@@ -301,7 +302,7 @@ impl Driver {
         pin_mut!(sleep);
         poll_fn(|cx| {
             if let Poll::Ready(cmd) = cmd_rx.poll_recv(cx) {
-                return Poll::Ready(Event::Command(cmd));
+                return Poll::Ready(Event::Command(cmd.map(Box::new)));
             }
             if let Some(open) = connecting.as_mut() {
                 if let Poll::Ready(result) = open.as_mut().poll(cx) {
@@ -609,6 +610,7 @@ mod fuzz {
                     postgres_changes: vec![PostgresChangesFilter::new("public", "a")],
                     private: false,
                     access_token: None,
+                    postgres_changes_wait: None,
                 },
                 bindings: vec![
                     BindingSpec::PostgresChanges {

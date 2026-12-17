@@ -525,6 +525,64 @@ async fn subscribe_after_client_dropped_fails() {
     assert!(matches!(err, RealtimeError::ConnectionClosed), "{err:?}");
 }
 
+/// `postgres_changes_wait` sends `postgres_changes_options` in the join
+/// config (timeout in ms), and the server's `PostgresChangesSubscribeTimeout`
+/// rejection fails the subscribe with that reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn postgres_changes_wait_in_join_config_and_its_rejection() {
+    let (l, client) = setup().await;
+    let mut ws = connect(&client, &l).await;
+
+    let builder = client
+        .channel("db")
+        .on_postgres_changes(
+            PostgresChangesEvent::All,
+            PostgresChangesFilter::new("public", "messages"),
+            |_| {},
+        )
+        .postgres_changes_wait(true)
+        .postgres_changes_wait_timeout(Duration::from_secs(5));
+    let (_ch, statuses, join) = subscribe_ok(&mut ws, builder, json!({})).await;
+    assert_eq!(
+        join["payload"]["config"]["postgres_changes_options"],
+        json!({"wait": true, "timeout": 5000})
+    );
+    assert_eq!(status_list(&statuses), vec![SubscriptionStatus::Subscribed]);
+
+    let reason = "PostgresChangesSubscribeTimeout: Timed out after 5000ms";
+    let (statuses, cb) = recorder();
+    let sub = tokio::spawn(
+        client
+            .channel("late")
+            .on_postgres_changes(
+                PostgresChangesEvent::All,
+                PostgresChangesFilter::new("public", "messages"),
+                |_| {},
+            )
+            .postgres_changes_wait(true)
+            .subscribe(cb),
+    );
+    let join = next_event(&mut ws, "phx_join").await;
+    assert_eq!(
+        join["payload"]["config"]["postgres_changes_options"],
+        json!({"wait": true, "timeout": 15000})
+    );
+    reply_status(&mut ws, &join, "error", json!({"reason": reason})).await;
+    let err = expect_err(sub.await.unwrap());
+    assert!(
+        matches!(&err, RealtimeError::ServerError(r) if r == reason),
+        "{err:?}"
+    );
+    assert_eq!(
+        snap(&statuses),
+        vec![(
+            SubscriptionStatus::ChannelError,
+            Some(format!("Server error: {reason}"))
+        )]
+    );
+    client.disconnect().await.unwrap();
+}
+
 /// A server `error` join reply fails the subscribe with the reason and
 /// reports `ChannelError`; an error reply without a reason reports the
 /// response, and an empty response "unknown".

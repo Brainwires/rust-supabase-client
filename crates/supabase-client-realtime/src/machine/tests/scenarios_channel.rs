@@ -312,6 +312,171 @@ fn error_reply_to_first_join_fails_subscribe_without_retry() {
     h.assert_all_ops_completed_once();
 }
 
+// ── Waiting for postgres_changes ─────────────────────────────────────────────
+
+/// A machine with a heartbeat interval longer than every wait below, so
+/// only the channel's deadlines fire.
+fn open_quiet() -> Harness {
+    let mut h = Harness::new(&Harness::default_config().with_heartbeat_interval(secs(3600)));
+    h.connect_ok();
+    h
+}
+
+/// A `postgres_changes` spec on `public.t` that waits up to `wait` for the
+/// server's confirmation.
+fn waiting_pg_spec(wait: Duration) -> (JoinSpec, Vec<BindingSpec>) {
+    let (join_spec, bindings) = pg_spec(vec![PostgresChangesFilter::new("public", "t")]);
+    (
+        JoinSpec {
+            postgres_changes_wait: Some(wait),
+            ..join_spec
+        },
+        bindings,
+    )
+}
+
+/// A wait shorter than a millisecond is sent as 1 ms: the server rejects 0.
+#[test]
+fn postgres_changes_wait_sends_at_least_one_millisecond() {
+    let mut h = open_quiet();
+    let (join_spec, bindings) = waiting_pg_spec(Duration::ZERO);
+    h.subscribe_with("realtime:db", join_spec, bindings, JOIN_TIMEOUT);
+    let join = h.expect_join("realtime:db");
+    assert_eq!(
+        join.payload["config"]["postgres_changes_options"],
+        json!({"wait": true, "timeout": 1})
+    );
+}
+
+/// Without the option, the join sends no `postgres_changes_options` and its
+/// timeout is the channel timeout: the default behaviour is unchanged.
+#[test]
+fn postgres_changes_wait_is_off_by_default() {
+    let mut h = open_quiet();
+    let (join_spec, bindings) = pg_spec(vec![PostgresChangesFilter::new("public", "t")]);
+    h.subscribe_with("realtime:db", join_spec, bindings, JOIN_TIMEOUT);
+    let join = h.expect_join("realtime:db");
+    assert!(join.payload["config"]
+        .get("postgres_changes_options")
+        .is_none());
+    assert_eq!(h.machine.poll_timeout(), Some(h.now + JOIN_TIMEOUT));
+}
+
+/// With the option, the join asks the server to hold its reply until the
+/// bindings are live (`postgres_changes_options`, timeout in ms), and the
+/// join timeout grows by that wait: the reply may come after the channel
+/// timeout. The `ok` reply then confirms the subscription.
+#[test]
+fn postgres_changes_wait_sends_the_options_and_extends_the_join_timeout() {
+    let mut h = open_quiet();
+    let (join_spec, bindings) = waiting_pg_spec(secs(15));
+    let op = h.subscribe_with("realtime:db", join_spec, bindings, JOIN_TIMEOUT);
+    let join = h.expect_join("realtime:db");
+    h.expect_nothing();
+    assert_eq!(
+        join.payload["config"]["postgres_changes_options"],
+        json!({"wait": true, "timeout": 15000})
+    );
+    let id = h.channel_id("realtime:db").unwrap();
+    assert_eq!(
+        h.machine.poll_timeout(),
+        Some(h.now + JOIN_TIMEOUT + secs(15))
+    );
+
+    // Past the channel timeout, the join still waits.
+    h.advance(JOIN_TIMEOUT + secs(14));
+    h.expect_nothing();
+    assert_eq!(h.channel_state(id), Some(ChannelState::Joining));
+    assert_eq!(h.completions_of(op), 0);
+
+    h.reply_ok(
+        &join,
+        json!({"postgres_changes": [{"id": 7, "event": "*", "schema": "public", "table": "t"}]}),
+    );
+    h.expect_status(id, SubscriptionStatus::Subscribed);
+    assert_eq!(h.expect_subscribed(op), id);
+    h.expect_nothing();
+    assert_eq!(h.channel_state(id), Some(ChannelState::Joined));
+    assert_eq!(pg_map(&h, id), vec![(7, 0)]);
+    h.assert_all_ops_completed_once();
+}
+
+/// The server refuses the join when it cannot confirm the bindings in time
+/// ("subscription not confirmed" / server-side timeout in the spec): the
+/// subscribe fails with the server's reason and is not retried, so the
+/// caller never sees a false success.
+#[test]
+fn postgres_changes_wait_refused_by_the_server_fails_the_subscribe_without_retry() {
+    let mut h = open_quiet();
+    let (join_spec, bindings) = waiting_pg_spec(secs(15));
+    let op = h.subscribe_with("realtime:db", join_spec, bindings, JOIN_TIMEOUT);
+    let join = h.expect_join("realtime:db");
+    let id = h.channel_id("realtime:db").unwrap();
+    let reason = "PostgresChangesSubscribeTimeout: Timed out after 15000ms";
+    h.reply_error(&join, json!({ "reason": reason }));
+    h.expect_status_error(
+        id,
+        SubscriptionStatus::ChannelError,
+        &format!("Server error: {reason}"),
+    );
+    assert!(matches!(
+        h.expect_complete_err(op),
+        RealtimeError::ServerError(r) if r == reason
+    ));
+    h.expect_nothing();
+    assert!(h.topics().is_empty());
+
+    h.advance(secs(60));
+    h.expect_nothing();
+    h.assert_all_ops_completed_once();
+}
+
+/// No reply at all within the channel timeout plus the wait: the join times
+/// out like any other join (`TimedOut`, then a rejoin), and the rejoin asks
+/// for the confirmation again.
+#[test]
+fn postgres_changes_wait_without_a_reply_times_out_and_the_rejoin_waits_again() {
+    let mut h = open_quiet();
+    let (join_spec, bindings) = waiting_pg_spec(secs(15));
+    let op = h.subscribe_with("realtime:db", join_spec, bindings, JOIN_TIMEOUT);
+    let join = h.expect_join("realtime:db");
+    let id = h.channel_id("realtime:db").unwrap();
+
+    h.advance(JOIN_TIMEOUT + secs(15) - ms(1));
+    h.expect_nothing();
+    h.advance(ms(1));
+    h.expect_status(id, SubscriptionStatus::TimedOut);
+    assert_eq!(h.expect_subscribed(op), id);
+    h.expect_nothing();
+
+    let at = h.machine.poll_timeout().expect("a rejoin is armed");
+    h.advance_to(at);
+    let rejoin = h.expect_join("realtime:db");
+    assert_ne!(rejoin.join_ref, join.join_ref);
+    assert_eq!(rejoin.payload, join.payload);
+    assert_eq!(
+        h.machine.poll_timeout(),
+        Some(h.now + JOIN_TIMEOUT + secs(15))
+    );
+}
+
+/// The option only applies to `postgres_changes` bindings: on a channel
+/// without any, nothing is sent and the timeout is the channel timeout.
+#[test]
+fn postgres_changes_wait_without_postgres_changes_bindings_is_ignored() {
+    let mut h = open_quiet();
+    let join_spec = JoinSpec {
+        postgres_changes_wait: Some(secs(15)),
+        ..spec()
+    };
+    h.subscribe_with("realtime:room", join_spec, vec![], JOIN_TIMEOUT);
+    let join = h.expect_join("realtime:room");
+    assert!(join.payload["config"]
+        .get("postgres_changes_options")
+        .is_none());
+    assert_eq!(h.machine.poll_timeout(), Some(h.now + JOIN_TIMEOUT));
+}
+
 // ── Binding validation ────────────────────────────────────────────────────────
 
 /// `server_binding_mismatch_fails_subscribe` (protocol_regressions).

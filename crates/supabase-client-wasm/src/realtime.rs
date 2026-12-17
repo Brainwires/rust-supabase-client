@@ -50,12 +50,21 @@ export interface RealtimePresenceConfig {
   enabled?: boolean;
 }
 
+/** `postgres_changes` options of `realtime.channel(name, { config: { postgresChangesOptions } })`. */
+export interface RealtimePostgresChangesOptions {
+  /** Report `SUBSCRIBED` only once the server has set up the `postgres_changes` bindings. */
+  wait?: boolean;
+  /** How long the server may wait for the bindings, in milliseconds (default 15000). */
+  timeout?: number;
+}
+
 /** Channel configuration passed to `realtime.channel(name, options)`. */
 export interface RealtimeChannelConfig {
   broadcast?: RealtimeBroadcastConfig;
   presence?: RealtimePresenceConfig;
   /** Mark the channel as private (authorized via RLS on `realtime.messages`). */
   private?: boolean;
+  postgresChangesOptions?: RealtimePostgresChangesOptions;
 }
 
 /** Options for `realtime.channel(name, options)`. */
@@ -179,6 +188,15 @@ struct JsPresenceConfig {
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct JsPostgresChangesOptions {
+    #[serde(default)]
+    wait: Option<bool>,
+    #[serde(default)]
+    timeout: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct JsChannelConfig {
     #[serde(default)]
     broadcast: Option<JsBroadcastConfig>,
@@ -186,6 +204,8 @@ struct JsChannelConfig {
     presence: Option<JsPresenceConfig>,
     #[serde(default)]
     private: Option<bool>,
+    #[serde(default)]
+    postgres_changes_options: Option<JsPostgresChangesOptions>,
 }
 
 #[derive(Default, Deserialize)]
@@ -404,6 +424,15 @@ impl WasmRealtimeClient {
             }
             if cfg.private == Some(true) {
                 builder = builder.private();
+            }
+            if let Some(pg) = cfg.postgres_changes_options {
+                if let Some(wait) = pg.wait {
+                    builder = builder.postgres_changes_wait(wait);
+                }
+                if let Some(timeout_ms) = pg.timeout {
+                    builder =
+                        builder.postgres_changes_wait_timeout(Duration::from_millis(timeout_ms));
+                }
             }
         }
         if let Some(timeout_ms) = opts.timeout_ms {

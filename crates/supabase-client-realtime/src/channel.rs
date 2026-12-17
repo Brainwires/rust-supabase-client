@@ -13,6 +13,10 @@ use crate::types::{
     PostgresChangesEvent, PostgresChangesFilter, PresenceConfig, PresenceState, SubscriptionStatus,
 };
 
+/// The default of [`ChannelBuilder::postgres_changes_wait_timeout`], as
+/// supabase-js and supabase-swift.
+pub(crate) const DEFAULT_POSTGRES_CHANGES_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+
 // ── ChannelBuilder ────────────────────────────────────────────────────────────
 
 /// Builder for configuring and subscribing to a realtime channel.
@@ -28,6 +32,8 @@ pub struct ChannelBuilder {
     pub(crate) bindings: Vec<Binding>,
     pub(crate) is_private: bool,
     pub(crate) subscribe_timeout: Duration,
+    pub(crate) postgres_changes_wait: bool,
+    pub(crate) postgres_changes_wait_timeout: Duration,
     pub(crate) access_token: Option<String>,
     /// Back-reference to the client for sending messages.
     pub(crate) client_sender: ClientSender,
@@ -185,6 +191,35 @@ impl ChannelBuilder {
         self
     }
 
+    /// Make [`subscribe`](Self::subscribe) report `Subscribed` only once the
+    /// server has set up this channel's `postgres_changes` bindings (sent as
+    /// `config.postgres_changes_options.wait`). Off by default.
+    ///
+    /// Without it, the join is confirmed as soon as the server accepts it,
+    /// and changes made right after `subscribe` returns can be missed while
+    /// replication starts. With it, the server holds its reply up to
+    /// [`postgres_changes_wait_timeout`](Self::postgres_changes_wait_timeout),
+    /// and the channel's join timeout grows by that much. If the server
+    /// cannot set up the bindings in time, it rejects the join: the status
+    /// callback gets `ChannelError` and `subscribe` returns the server's
+    /// reason, without a retry.
+    ///
+    /// It has no effect on a channel without `on_postgres_changes`, and
+    /// needs Realtime v2.130.0 or later.
+    pub fn postgres_changes_wait(mut self, wait: bool) -> Self {
+        self.postgres_changes_wait = wait;
+        self
+    }
+
+    /// How long the server may wait for the `postgres_changes` bindings
+    /// when [`postgres_changes_wait`](Self::postgres_changes_wait) is on
+    /// (default: 15 s, as in the other Supabase SDKs). It is sent in whole
+    /// milliseconds, at least 1, and the server caps it.
+    pub fn postgres_changes_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.postgres_changes_wait_timeout = timeout;
+        self
+    }
+
     /// Subscribe to the channel. Sends `phx_join` and waits for acknowledgement.
     ///
     /// The `status_callback` is called when subscription status changes:
@@ -236,6 +271,9 @@ impl ChannelBuilder {
             postgres_changes: self.postgres_changes,
             private: self.is_private,
             access_token: self.access_token,
+            postgres_changes_wait: self
+                .postgres_changes_wait
+                .then_some(self.postgres_changes_wait_timeout),
         };
         let specs = self.bindings.iter().map(Binding::spec).collect();
         let cmd = Command::Subscribe {

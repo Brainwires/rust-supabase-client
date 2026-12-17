@@ -27,7 +27,8 @@ use crate::protocol::{
     self, join_reply_bindings, match_server_bindings, reply_error_reason, reply_status,
 };
 use crate::types::{
-    ChannelState, JoinConfig, JoinPayload, PresenceDiff, PresenceState, SubscriptionStatus,
+    ChannelState, JoinConfig, JoinPayload, PostgresChangesOptions, PresenceDiff, PresenceState,
+    SubscriptionStatus,
 };
 
 /// One registered channel.
@@ -414,12 +415,24 @@ impl Machine {
             None if self.has_token_provider => None,
             None => Some(self.api_key.clone()),
         };
+        // Like supabase-swift: only a channel with `postgres_changes`
+        // bindings waits, and the server then holds the join reply for up to
+        // `wait`, so the join may take that much longer than its timeout.
+        let wait = sm
+            .join
+            .postgres_changes_wait
+            .filter(|_| !sm.join.postgres_changes.is_empty());
         let payload = JoinPayload {
             config: JoinConfig {
                 broadcast: sm.join.broadcast.clone(),
                 presence: sm.join.presence.clone(),
                 postgres_changes: sm.join.postgres_changes.clone(),
                 private: sm.join.private,
+                postgres_changes_options: wait.map(|wait| PostgresChangesOptions {
+                    wait: true,
+                    // The server rejects a timeout of 0.
+                    timeout: u64::try_from(wait.as_millis()).unwrap_or(u64::MAX).max(1),
+                }),
             },
             access_token: token.clone(),
         };
@@ -429,7 +442,7 @@ impl Machine {
         sm.join_token = token;
         sm.join_ref = Some(reference);
         sm.join_gen = conn_gen;
-        let timeout = sm.timeout;
+        let timeout = sm.timeout.saturating_add(wait.unwrap_or_default());
         let topic = sm.topic.clone();
         self.set_state(id, ChannelState::Joining);
         self.seed_synced_token(managed_join_token);

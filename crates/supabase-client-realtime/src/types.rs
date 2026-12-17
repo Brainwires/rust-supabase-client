@@ -454,6 +454,21 @@ pub(crate) struct JoinConfig {
     /// `realtime.messages` instead of allowing every client.
     #[serde(default)]
     pub private: bool,
+    /// Sent only when the channel waits for its `postgres_changes` bindings
+    /// (see `ChannelBuilder::postgres_changes_wait`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub postgres_changes_options: Option<PostgresChangesOptions>,
+}
+
+/// The `postgres_changes_options` of a join: the server holds its reply until
+/// the `postgres_changes` bindings are set up, for up to `timeout` ms
+/// (Realtime v2.130.0 or later).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PostgresChangesOptions {
+    /// Hold the join reply until the bindings are set up.
+    pub wait: bool,
+    /// How long the server may hold the reply, in milliseconds.
+    pub timeout: u64,
 }
 
 /// Replay options for historical broadcast messages on a private channel
@@ -1031,6 +1046,7 @@ mod tests {
                 },
                 postgres_changes: vec![PostgresChangesFilter::new("public", "a")],
                 private: true,
+                postgres_changes_options: None,
             },
             access_token: None,
         };
@@ -1191,6 +1207,7 @@ mod tests {
                 presence: PresenceConfig::default(),
                 postgres_changes: vec![],
                 private: true,
+                postgres_changes_options: None,
             },
             access_token: None,
         };
