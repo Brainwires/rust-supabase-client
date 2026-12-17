@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Realtime (`#24`):** `ChannelBuilder::postgres_changes_wait(true)` makes `subscribe` report `Subscribed` only once the server has set up the channel's `postgres_changes` bindings (`config.postgres_changes_options`, Realtime v2.130.0 or later), and `postgres_changes_wait_timeout` sets how long the server may wait (default 15 s). The join timeout grows by that wait, as in supabase-swift. The WASM wrapper takes `config.postgresChangesOptions: { wait, timeout }`.
+
 ## [0.8.0] - 2026-12-16
 
 Full-stack SSR & native desktop/CLI ecosystem release: `@supabase/ssr`-compatible cookie authentication crate (`supabase-client-ssr`), Axum / Actix-web middleware & extractors, Leptos & Dioxus fullstack SSR + WASM hydration helpers, native OS `KeyringStore`, starter templates, and expanded Lean 4 formal proofs (42 theorems).

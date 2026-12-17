@@ -52,6 +52,7 @@ pub(super) fn spec() -> JoinSpec {
         postgres_changes: vec![],
         private: false,
         access_token: None,
+        postgres_changes_wait: None,
     }
 }
 

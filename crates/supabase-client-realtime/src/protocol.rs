@@ -402,6 +402,7 @@ pub(crate) mod tests {
                 presence: PresenceConfig::default(),
                 postgres_changes: vec![],
                 private: false,
+                postgres_changes_options: None,
             },
             access_token: Some("jwt".into()),
         };

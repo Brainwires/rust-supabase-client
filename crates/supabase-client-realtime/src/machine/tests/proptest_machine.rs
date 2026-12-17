@@ -335,9 +335,10 @@ fn arb_subscription() -> impl Strategy<Value = (JoinSpec, Vec<BindingSpec>)> {
         any::<(bool, bool, bool, bool)>(),
         prop::option::of(prop::sample::select(vec!["", "me"])),
         prop::option::of(prop::sample::select(vec!["ct1", "ct2"])),
+        prop::option::of(0u64..20_000),
     )
         .prop_map(
-            |(picked, (ack, self_send, presence, private), key, token)| {
+            |(picked, (ack, self_send, presence, private), key, token, wait_ms)| {
                 let mut filters = Vec::new();
                 let bindings = picked
                     .into_iter()
@@ -370,6 +371,7 @@ fn arb_subscription() -> impl Strategy<Value = (JoinSpec, Vec<BindingSpec>)> {
                     postgres_changes: filters,
                     private,
                     access_token: token.map(str::to_owned),
+                    postgres_changes_wait: wait_ms.map(Duration::from_millis),
                 };
                 (join, bindings)
             },
@@ -650,7 +652,7 @@ struct JoinModel {
 
 #[derive(Default)]
 struct JoinStep {
-    /// A `Subscribe` of this topic with this timeout.
+    /// A `Subscribe` of this topic with this join timeout.
     subscribe: Option<(String, Duration)>,
     /// A timeout call.
     timeout: bool,
@@ -737,8 +739,18 @@ impl JoinModel {
     ) {
         self.step = JoinStep::default();
         match rec {
-            Rec::Command(Command::Subscribe { topic, timeout, .. }) => {
-                self.step.subscribe = Some((topic.clone(), *timeout));
+            Rec::Command(Command::Subscribe {
+                topic,
+                join,
+                timeout,
+                ..
+            }) => {
+                // A `postgres_changes_wait` join may take that much longer.
+                let wait = join
+                    .postgres_changes_wait
+                    .filter(|_| !join.postgres_changes.is_empty())
+                    .unwrap_or_default();
+                self.step.subscribe = Some((topic.clone(), timeout.saturating_add(wait)));
             }
             Rec::Command(Command::Unsubscribe { channel, .. }) => {
                 if registered.contains_key(channel) {

@@ -7,7 +7,9 @@ use supabase_client_core::AccessToken;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 
-use crate::channel::{ChannelBuilder, ChannelShared, RealtimeChannel};
+use crate::channel::{
+    ChannelBuilder, ChannelShared, RealtimeChannel, DEFAULT_POSTGRES_CHANGES_WAIT_TIMEOUT,
+};
 use crate::driver::{Done, Driver, Request, SubscribeExtras};
 use crate::error::RealtimeError;
 use crate::machine::{ChannelId, Command, OpId};
@@ -487,6 +489,8 @@ impl RealtimeClient {
             bindings: Vec::new(),
             is_private: false,
             subscribe_timeout: self.inner.config.subscribe_timeout,
+            postgres_changes_wait: false,
+            postgres_changes_wait_timeout: DEFAULT_POSTGRES_CHANGES_WAIT_TIMEOUT,
             access_token,
             client_sender: ClientSender::new(Arc::downgrade(&self.inner)),
         }

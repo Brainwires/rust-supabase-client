@@ -92,6 +92,9 @@ pub(crate) struct JoinSpec {
     /// is the join token while the client manages none (no `set_auth`, no
     /// session slot); see [`Machine::managed_token`].
     pub access_token: Option<String>,
+    /// `Some(wait)` when the join waits up to `wait` for the server to set up
+    /// the `postgres_changes` bindings. Ignored without such a binding.
+    pub postgres_changes_wait: Option<Duration>,
 }
 
 /// What the machine needs of a binding for routing: no callback. The
