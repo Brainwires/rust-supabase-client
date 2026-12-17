@@ -310,7 +310,7 @@ describe('Fluent PostgREST query builder (from + rpc)', () => {
       assert.match(qReq.query, /status=not\.in\./);
       assert.match(qReq.query, /body=wfts\(english\)\./);
       assert.equal(qReq.headers['range'], '10-19');
-      assert.match(qReq.headers['accept'], /nulls=stripped/);
+      assert.equal(qReq.headers['accept'], 'application/vnd.pgrst.array+json;nulls=stripped');
 
       // rollback() and maxAffected() on update()
       m.requestLog.length = 0;
