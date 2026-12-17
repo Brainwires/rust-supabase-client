@@ -73,5 +73,9 @@ name = "supabase-client-ssr"
 version_group = "supabase-client"
 
 [[package]]
+name = "supabase-client-codegen"
+version_group = "supabase-client"
+
+[[package]]
 name = "supabase-client-wasm"
 version_group = "supabase-client"

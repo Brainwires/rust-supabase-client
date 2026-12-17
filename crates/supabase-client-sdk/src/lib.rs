@@ -309,9 +309,10 @@ pub mod prelude {
 
     #[cfg(feature = "query")]
     pub use supabase_client_query::{
-        CountOption, CsvResponse, CsvSelectBuilder, ExplainFormat, ExplainOptions, Filterable,
-        GeoJsonResponse, GeoJsonSelectBuilder, IsValue, Modifiable, OpenApiBuilder, OrderDirection,
-        PatternQuantifier, RpcMethod, SupabaseClientQueryExt, Table, TextSearchType,
+        serde_time, Column, CountOption, CsvResponse, CsvSelectBuilder, ExplainFormat,
+        ExplainOptions, Filterable, GeoJsonResponse, GeoJsonSelectBuilder, IsValue, Modifiable,
+        OpenApiBuilder, OrderDirection, PatternQuantifier, RpcMethod, ServerTime,
+        SupabaseClientQueryExt, Table, TableInsert, TableUpdate, TextSearchType, TypedEnum,
     };
 
     #[cfg(feature = "derive")]

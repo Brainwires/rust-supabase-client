@@ -19,6 +19,7 @@ pub struct UpdateBuilder<T> {
 }
 
 impl<T> Filterable for UpdateBuilder<T> {
+    type Row = T;
     fn filters_mut(&mut self) -> &mut Vec<FilterCondition> {
         &mut self.parts.filters
     }

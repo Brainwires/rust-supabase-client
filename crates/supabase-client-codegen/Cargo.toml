@@ -1,0 +1,47 @@
+[package]
+name = "supabase-client-codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Schema introspection and typed Rust code generator (cargo-supabase gen types) for Supabase"
+keywords = ["supabase", "codegen", "postgres", "postgrest", "types"]
+categories = ["database", "development-tools::build-utils"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["rustls"]
+## TLS via rustls (aws-lc-rs crypto, OS trust store).
+rustls = ["supabase-client-core/rustls", "supabase-client-query/rustls"]
+## TLS via the platform library (OpenSSL / SChannel / Secure Transport).
+native-tls = ["supabase-client-core/native-tls", "supabase-client-query/native-tls"]
+## Direct PostgreSQL `information_schema` / `pg_catalog` introspection via sqlx.
+postgres = ["supabase-client-core/direct-sql", "dep:sqlx"]
+
+[lib]
+name = "supabase_client_codegen"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cargo-supabase"
+path = "src/main.rs"
+
+[dependencies]
+supabase-client-core.workspace = true
+supabase-client-query.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+sqlx = { workspace = true, optional = true }
+
+[dev-dependencies]
+supabase-client-derive.workspace = true
+time.workspace = true
+uuid.workspace = true
+wiremock.workspace = true

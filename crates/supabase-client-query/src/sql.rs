@@ -45,6 +45,8 @@ pub enum SqlParam {
     I32Array(Vec<i32>),
     /// A `bigint[]` array.
     I64Array(Vec<i64>),
+    /// Server-evaluated current timestamp/date (`now()` / PostgreSQL `"now"` literal).
+    ServerNow,
 }
 
 /// Trait for converting Rust types into `SqlParam`.

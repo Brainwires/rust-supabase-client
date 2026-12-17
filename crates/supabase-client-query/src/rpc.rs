@@ -318,6 +318,7 @@ pub struct RpcBuilder {
 }
 
 impl Filterable for RpcBuilder {
+    type Row = Row;
     fn filters_mut(&mut self) -> &mut Vec<FilterCondition> {
         &mut self.call.parts.filters
     }
@@ -414,6 +415,7 @@ pub struct TypedRpcBuilder<T> {
 }
 
 impl<T> Filterable for TypedRpcBuilder<T> {
+    type Row = T;
     fn filters_mut(&mut self) -> &mut Vec<FilterCondition> {
         &mut self.call.parts.filters
     }

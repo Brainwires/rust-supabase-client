@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-17
+
+Schema codegen & compile-time typed query release (`supabase-client-codegen` / `cargo-supabase gen types`), closing the TypeScript `supabase gen types` DX gap and all 3 `database.generated_types.*` capabilities from `supabase/sdk`, plus 50 machine-checked Lean 4 theorems.
+
+### Added
+
+- **Codegen CLI & Library (`supabase-client-codegen`, `#33`):**
+  - New workspace crate `supabase-client-codegen` with `cargo-supabase` binary (`cargo supabase gen types`) and `build.rs` library helpers (`generate_from_openapi_file_to_file`, `generate_from_url`, `generate_from_database_url`, `write_generated_file`).
+  - Dual schema sources: PostgREST Swagger 2.0 / OpenAPI 3.0 (`GET /rest/v1/`, no database password required) AND direct PostgreSQL `information_schema` / `pg_catalog` introspection (behind the `postgres` feature).
+  - Generates `#[derive(Table)]` row structs, typed `INSERT` (`<Table>Insert`) and partial `UPDATE` (`<Table>Update`) structs, PostgreSQL enum types, compile-time-checked column marker modules (`cities::country_id`), embedded foreign-key relation structs (`<Table>WithRelations`), and typed `pub mod rpc` wrappers (scalar & set-returning functions).
+  - Golden-file snapshot & compile-verification tests proving generated Rust compiles cleanly under `#![deny(warnings)]` and executes end-to-end against `wiremock`.
+- **Typed Columns & Server-Evaluated Timestamps (`supabase-client-query`, `#33`):**
+  - Compile-time-checked `Column<T, V>` markers (`FilterColumn`, `AnyColumn`, `ColumnValue`, `TypedEnum`) supported directly by `Filterable` (`.eq(cities::country_id, 1)`) and `Modifiable::order` while preserving 100% backwards compatibility with `&str` column names.
+  - `ServerTime<T>` (`ServerTime::Now` / `ServerTime::Value(T)`) sentinel and `SqlParam::ServerNow`, serializing as PostgreSQL's special `"now"` literal over PostgREST and untyped `"now"` over `direct-sql`.
+  - `TableInsert<T>` / `TableUpdate<T>` traits and `TypedQueryBuilder::{insert_values, insert_values_many, update_values, upsert_values}`.
+  - PostgREST-compatible `serde_time` modules (`timestamptz`, `timestamp`, `date`, `time_only` + `::option`) handling both RFC 3339 and Postgres `+00` / space-separated timestamp strings.
+- **Formal Verification (Lean 4):** Added [`formal/lean/SupabaseFormal/CodegenIdent.lean`](formal/lean/SupabaseFormal/CodegenIdent.lean) (+8 theorems, now **50 machine-checked theorems**, 0 `sorry`, 0 custom axioms) proving Rust keyword escaping, non-raw keyword safety (`self`/`Self`/`super`/`crate`), and identifier non-emptiness, differentially verified against Rust across all 52 Rust keywords in `lean_oracle.rs`.
+
 ## [0.8.0] - 2026-12-16
 
 Full-stack SSR & native desktop/CLI ecosystem release: `@supabase/ssr`-compatible cookie authentication crate (`supabase-client-ssr`), Axum / Actix-web middleware & extractors, Leptos & Dioxus fullstack SSR + WASM hydration helpers, native OS `KeyringStore`, starter templates, and expanded Lean 4 formal proofs (42 theorems).

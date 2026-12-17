@@ -3,17 +3,27 @@ use crate::sql::{
     FilterOperator, IntoSqlParam, IsValue, ParamStore, PatternOperator, PatternQuantifier,
     SqlParam, TextSearchType,
 };
+use crate::typed_column::{AnyColumn, FilterColumn};
+
 /// Trait providing all filter methods for query builders.
 ///
 /// Implementors must provide access to the internal filter list and param store.
+///
+/// Column arguments accept both dynamic `&str` names and compile-time-checked
+/// [`Column<T, V>`](crate::Column) markers matching `Self::Row` and the value's
+/// [`ColumnValue`](crate::ColumnValue) type.
 pub trait Filterable: Sized {
+    /// Row type of this query builder (used to type-check [`Column`](crate::Column) markers).
+    type Row;
+
     /// Get a mutable reference to the filter list.
     fn filters_mut(&mut self) -> &mut Vec<FilterCondition>;
     /// Get a mutable reference to the parameter store.
     fn params_mut(&mut self) -> &mut ParamStore;
 
     /// Filter: column = value
-    fn eq(mut self, column: &str, value: impl IntoSqlParam) -> Self {
+    fn eq<V: IntoSqlParam>(mut self, column: impl FilterColumn<Self::Row, V>, value: V) -> Self {
+        let column = column.column_name();
         if let Err(e) = validate_column_name(column) {
             self.filters_mut().push(FilterCondition::Invalid(format!(
                 "Invalid column name in eq filter: {e}"
@@ -30,7 +40,8 @@ pub trait Filterable: Sized {
     }
 
     /// Filter: column != value
-    fn neq(mut self, column: &str, value: impl IntoSqlParam) -> Self {
+    fn neq<V: IntoSqlParam>(mut self, column: impl FilterColumn<Self::Row, V>, value: V) -> Self {
+        let column = column.column_name();
         if let Err(e) = validate_column_name(column) {
             self.filters_mut().push(FilterCondition::Invalid(format!(
                 "Invalid column name in neq filter: {e}"
@@ -47,7 +58,8 @@ pub trait Filterable: Sized {
     }
 
     /// Filter: column > value
-    fn gt(mut self, column: &str, value: impl IntoSqlParam) -> Self {
+    fn gt<V: IntoSqlParam>(mut self, column: impl FilterColumn<Self::Row, V>, value: V) -> Self {
+        let column = column.column_name();
         if let Err(e) = validate_column_name(column) {
             self.filters_mut().push(FilterCondition::Invalid(format!(
                 "Invalid column name in gt filter: {e}"
@@ -64,7 +76,8 @@ pub trait Filterable: Sized {
     }
 
     /// Filter: column >= value
-    fn gte(mut self, column: &str, value: impl IntoSqlParam) -> Self {
+    fn gte<V: IntoSqlParam>(mut self, column: impl FilterColumn<Self::Row, V>, value: V) -> Self {
+        let column = column.column_name();
         if let Err(e) = validate_column_name(column) {
             self.filters_mut().push(FilterCondition::Invalid(format!(
                 "Invalid column name in gte filter: {e}"
@@ -81,7 +94,8 @@ pub trait Filterable: Sized {
     }
 
     /// Filter: column < value
-    fn lt(mut self, column: &str, value: impl IntoSqlParam) -> Self {
+    fn lt<V: IntoSqlParam>(mut self, column: impl FilterColumn<Self::Row, V>, value: V) -> Self {
+        let column = column.column_name();
         if let Err(e) = validate_column_name(column) {
             self.filters_mut().push(FilterCondition::Invalid(format!(
                 "Invalid column name in lt filter: {e}"
@@ -98,7 +112,8 @@ pub trait Filterable: Sized {
     }
 
     /// Filter: column <= value
-    fn lte(mut self, column: &str, value: impl IntoSqlParam) -> Self {
+    fn lte<V: IntoSqlParam>(mut self, column: impl FilterColumn<Self::Row, V>, value: V) -> Self {
+        let column = column.column_name();
         if let Err(e) = validate_column_name(column) {
             self.filters_mut().push(FilterCondition::Invalid(format!(
                 "Invalid column name in lte filter: {e}"
@@ -115,7 +130,12 @@ pub trait Filterable: Sized {
     }
 
     /// Filter: column LIKE pattern
-    fn like(mut self, column: &str, pattern: impl IntoSqlParam) -> Self {
+    fn like<V: IntoSqlParam>(
+        mut self,
+        column: impl FilterColumn<Self::Row, V>,
+        pattern: V,
+    ) -> Self {
+        let column = column.column_name();
         if let Err(e) = validate_column_name(column) {
             self.filters_mut().push(FilterCondition::Invalid(format!(
                 "Invalid column name in like filter: {e}"
@@ -132,7 +152,12 @@ pub trait Filterable: Sized {
     }
 
     /// Filter: column ILIKE pattern (case-insensitive)
-    fn ilike(mut self, column: &str, pattern: impl IntoSqlParam) -> Self {
+    fn ilike<V: IntoSqlParam>(
+        mut self,
+        column: impl FilterColumn<Self::Row, V>,
+        pattern: V,
+    ) -> Self {
+        let column = column.column_name();
         if let Err(e) = validate_column_name(column) {
             self.filters_mut().push(FilterCondition::Invalid(format!(
                 "Invalid column name in ilike filter: {e}"
@@ -150,7 +175,12 @@ pub trait Filterable: Sized {
 
     /// Filter: column matches POSIX regular expression case-sensitively
     /// (PostgreSQL `~`, PostgREST `match`).
-    fn regex(mut self, column: &str, pattern: impl IntoSqlParam) -> Self {
+    fn regex<V: IntoSqlParam>(
+        mut self,
+        column: impl FilterColumn<Self::Row, V>,
+        pattern: V,
+    ) -> Self {
+        let column = column.column_name();
         if let Err(e) = validate_column_name(column) {
             self.filters_mut().push(FilterCondition::Invalid(format!(
                 "Invalid column name in regex filter: {e}"
@@ -168,7 +198,12 @@ pub trait Filterable: Sized {
 
     /// Filter: column matches POSIX regular expression case-insensitively
     /// (PostgreSQL `~*`, PostgREST `imatch`).
-    fn regex_icase(mut self, column: &str, pattern: impl IntoSqlParam) -> Self {
+    fn regex_icase<V: IntoSqlParam>(
+        mut self,
+        column: impl FilterColumn<Self::Row, V>,
+        pattern: V,
+    ) -> Self {
+        let column = column.column_name();
         if let Err(e) = validate_column_name(column) {
             self.filters_mut().push(FilterCondition::Invalid(format!(
                 "Invalid column name in regex_icase filter: {e}"
@@ -185,7 +220,8 @@ pub trait Filterable: Sized {
     }
 
     /// Filter: column IS NULL / IS NOT NULL / IS TRUE / IS FALSE
-    fn is(mut self, column: &str, value: IsValue) -> Self {
+    fn is(mut self, column: impl AnyColumn<Self::Row>, value: IsValue) -> Self {
+        let column = column.column_name();
         if let Err(e) = validate_column_name(column) {
             self.filters_mut().push(FilterCondition::Invalid(format!(
                 "Invalid column name in is filter: {e}"
@@ -200,7 +236,12 @@ pub trait Filterable: Sized {
     }
 
     /// Filter: column IN (val1, val2, ...)
-    fn in_<V: IntoSqlParam>(mut self, column: &str, values: Vec<V>) -> Self {
+    fn in_<V: IntoSqlParam>(
+        mut self,
+        column: impl FilterColumn<Self::Row, V>,
+        values: Vec<V>,
+    ) -> Self {
+        let column = column.column_name();
         if let Err(e) = validate_column_name(column) {
             self.filters_mut().push(FilterCondition::Invalid(format!(
                 "Invalid column name in in_ filter: {e}"
@@ -219,7 +260,12 @@ pub trait Filterable: Sized {
     }
 
     /// Filter: column NOT IN (val1, val2, ...) (PostgREST `not.in.(...)`).
-    fn not_in<V: IntoSqlParam>(mut self, column: &str, values: Vec<V>) -> Self {
+    fn not_in<V: IntoSqlParam>(
+        mut self,
+        column: impl FilterColumn<Self::Row, V>,
+        values: Vec<V>,
+    ) -> Self {
+        let column = column.column_name();
         if let Err(e) = validate_column_name(column) {
             self.filters_mut().push(FilterCondition::Invalid(format!(
                 "Invalid column name in not_in filter: {e}"
@@ -964,6 +1010,7 @@ pub(crate) fn parse_postgrest_list(
 }
 
 impl Filterable for FilterCollector<'_> {
+    type Row = supabase_client_core::Row;
     fn filters_mut(&mut self) -> &mut Vec<FilterCondition> {
         &mut self.filters
     }

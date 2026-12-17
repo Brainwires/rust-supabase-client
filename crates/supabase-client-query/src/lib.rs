@@ -52,10 +52,14 @@ pub mod postgrest_execute;
 pub mod rpc;
 /// `SELECT` query builder.
 pub mod select;
+/// Server-evaluated timestamp/date sentinel ([`ServerTime`]) and `serde_time` helpers.
+pub mod server_time;
 /// Type-erased SQL parameters, filter conditions and query parts shared by all builders.
 pub mod sql;
 /// The [`Table`] trait mapping Rust types to database tables.
 pub mod table;
+/// Compile-time-checked column markers ([`Column`]).
+pub mod typed_column;
 /// `UPDATE` query builder.
 pub mod update;
 /// `UPSERT` (`INSERT ... ON CONFLICT`) query builder.
@@ -79,7 +83,9 @@ pub use modifier::Modifiable;
 pub use openapi::OpenApiBuilder;
 pub use rpc::{RpcBuilder, RpcMethod, TypedRpcBuilder};
 pub use select::{CsvResponse, FormattedResponse, GeoJsonResponse, SelectBuilder};
-pub use table::Table;
+pub use server_time::{serde_time, ServerTime, ServerTimeFormat};
+pub use table::{Table, TableInsert, TableUpdate};
+pub use typed_column::{AnyColumn, Column, ColumnValue, FilterColumn, TypedEnum};
 pub use update::UpdateBuilder;
 pub use upsert::UpsertBuilder;
 

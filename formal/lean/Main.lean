@@ -18,6 +18,7 @@ open SupabaseFormal.AuthRedirect
 open SupabaseFormal.StorageRetry
 open SupabaseFormal.QueryFilter
 open SupabaseFormal.SsrCookie
+open SupabaseFormal.CodegenIdent
 
 private def parseBoolBit (s : String) : Option Bool :=
   match s with
@@ -101,6 +102,10 @@ private def handleCommand (tokens : List String) : String :=
           else
             "ERROR cap must be > 0"
       | _, _ => "ERROR bad args"
+  | ["codegen-snake", raw] =>
+      sanitizeSnake (if raw == "-" then "" else raw)
+  | ["codegen-pascal", raw] =>
+      sanitizePascal (if raw == "-" then "" else raw)
   | _ => "ERROR unknown command"
 
 private def runLine (line : String) : String :=

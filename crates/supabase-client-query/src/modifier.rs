@@ -8,8 +8,9 @@ pub trait Modifiable: Sized {
     /// Get a mutable reference to the SQL parts.
     fn parts_mut(&mut self) -> &mut SqlParts;
 
-    /// Order by a column.
-    fn order(mut self, column: &str, direction: OrderDirection) -> Self {
+    /// Order by a column (accepts `&str` or a typed [`Column`](crate::Column)).
+    fn order(mut self, column: impl AsRef<str>, direction: OrderDirection) -> Self {
+        let column = column.as_ref();
         if let Err(e) = validate_order_column(column) {
             self.parts_mut()
                 .filters
@@ -29,10 +30,11 @@ pub trait Modifiable: Sized {
     /// Order by a column with explicit nulls positioning.
     fn order_with_nulls(
         mut self,
-        column: &str,
+        column: impl AsRef<str>,
         direction: OrderDirection,
         nulls: NullsPosition,
     ) -> Self {
+        let column = column.as_ref();
         if let Err(e) = validate_order_column(column) {
             self.parts_mut()
                 .filters

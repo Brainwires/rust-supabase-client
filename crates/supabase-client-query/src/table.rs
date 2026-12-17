@@ -54,3 +54,18 @@ pub trait Table: Sized + Send + serde::de::DeserializeOwned {
     /// Extract primary key values as SqlParam.
     fn bind_primary_key(&self) -> Vec<SqlParam>;
 }
+
+/// Marker trait linking a generated (or hand-written) typed `INSERT` payload
+/// struct `Self` to its target [`Table`] `T`.
+///
+/// Used by [`TypedQueryBuilder::insert_values`](crate::TypedQueryBuilder::insert_values)
+/// and [`TypedQueryBuilder::upsert_values`](crate::TypedQueryBuilder::upsert_values)
+/// to enforce at compile time that an insert struct matches the table being written.
+pub trait TableInsert<T: Table>: serde::Serialize {}
+
+/// Marker trait linking a generated (or hand-written) typed `UPDATE` patch
+/// struct `Self` to its target [`Table`] `T`.
+///
+/// Used by [`TypedQueryBuilder::update_values`](crate::TypedQueryBuilder::update_values)
+/// to enforce at compile time that an update struct matches the table being updated.
+pub trait TableUpdate<T: Table>: serde::Serialize {}

@@ -361,3 +361,43 @@ fn lean_oracle_ssr_chunking_and_redirect_match_rust() {
         );
     }
 }
+
+#[test]
+fn lean_oracle_codegen_ident_matches_rust() {
+    let Some(mut oracle) = LeanOracle::spawn() else {
+        return;
+    };
+
+    // Exhaustively cross-check every Rust keyword + tricky edge cases against Lean 4.
+    let mut inputs: Vec<&str> = supabase_client_codegen::ident::RUST_KEYWORDS.to_vec();
+    inputs.extend_from_slice(&[
+        "country_id",
+        "camelCaseCol",
+        "123col",
+        "foo-bar.baz",
+        "___",
+        "-", // maps to empty string in oracle
+        "2fa_codes",
+        "order_status",
+        "in-progress",
+        "userProfile",
+        "HTTPSServer",
+    ]);
+
+    for raw in inputs {
+        let rust_input = if raw == "-" { "" } else { raw };
+        let expected_snake = oracle.query(&format!("codegen-snake {raw}"));
+        let got_snake = supabase_client_codegen::sanitize_snake_ident(rust_input);
+        assert_eq!(
+            got_snake, expected_snake,
+            "snake mismatch for raw={rust_input:?}"
+        );
+
+        let expected_pascal = oracle.query(&format!("codegen-pascal {raw}"));
+        let got_pascal = supabase_client_codegen::sanitize_pascal_ident(rust_input);
+        assert_eq!(
+            got_pascal, expected_pascal,
+            "pascal mismatch for raw={rust_input:?}"
+        );
+    }
+}

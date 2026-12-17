@@ -19,6 +19,7 @@ pub struct DeleteBuilder<T> {
 }
 
 impl<T> Filterable for DeleteBuilder<T> {
+    type Row = T;
     fn filters_mut(&mut self) -> &mut Vec<FilterCondition> {
         &mut self.parts.filters
     }

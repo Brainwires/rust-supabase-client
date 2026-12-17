@@ -1,0 +1,135 @@
+{
+  "swagger": "2.0",
+  "info": {
+    "title": "PostgREST API",
+    "version": "12.0.0"
+  },
+  "definitions": {
+    "countries": {
+      "type": "object",
+      "description": "ISO countries catalog",
+      "required": ["id", "code", "name"],
+      "properties": {
+        "id": {
+          "type": "integer",
+          "format": "integer",
+          "default": "nextval('countries_id_seq'::regclass)",
+          "description": "Note:\nThis is a Primary Key.<pk/>"
+        },
+        "code": {
+          "type": "string",
+          "format": "character varying(2)"
+        },
+        "name": {
+          "type": "string",
+          "format": "text"
+        }
+      }
+    },
+    "cities": {
+      "type": "object",
+      "description": "Cities around the world",
+      "required": ["id", "country_id", "name", "status", "type", "self"],
+      "properties": {
+        "id": {
+          "type": "integer",
+          "format": "integer",
+          "default": "nextval('cities_id_seq'::regclass)",
+          "description": "Primary city identifier\n\nNote:\nThis is a Primary Key.<pk/>"
+        },
+        "country_id": {
+          "type": "integer",
+          "format": "integer",
+          "description": "Note:\nThis is a Foreign Key to `countries.id`.<fk table='countries' column='id'/>"
+        },
+        "name": {
+          "type": "string",
+          "format": "text"
+        },
+        "status": {
+          "type": "string",
+          "format": "public.city_status",
+          "enum": ["active", "archived"]
+        },
+        "type": {
+          "type": "string",
+          "format": "text"
+        },
+        "self": {
+          "type": "string",
+          "format": "text"
+        },
+        "population": {
+          "type": "integer",
+          "format": "bigint"
+        },
+        "founded_on": {
+          "type": "string",
+          "format": "date"
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "timestamp with time zone",
+          "default": "now()"
+        }
+      }
+    },
+    "active_cities": {
+      "type": "object",
+      "required": ["id", "name"],
+      "properties": {
+        "id": {
+          "type": "integer",
+          "format": "integer"
+        },
+        "name": {
+          "type": "string",
+          "format": "text"
+        }
+      }
+    }
+  },
+  "paths": {
+    "/countries": { "get": {}, "post": {}, "patch": {}, "delete": {} },
+    "/cities": { "get": {}, "post": {}, "patch": {}, "delete": {} },
+    "/active_cities": { "get": {} },
+    "/rpc/cities_by_country": {
+      "post": {
+        "summary": "List cities belonging to a country",
+        "parameters": [
+          {
+            "name": "args",
+            "in": "body",
+            "schema": {
+              "type": "object",
+              "required": ["country_id"],
+              "properties": {
+                "country_id": { "type": "integer", "format": "integer" },
+                "min_population": { "type": "integer", "format": "bigint" }
+              }
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "schema": {
+              "type": "array",
+              "items": { "$ref": "#/definitions/cities" }
+            }
+          }
+        }
+      }
+    },
+    "/rpc/city_count": {
+      "post": {
+        "summary": "Return total city count",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "schema": { "type": "integer", "format": "bigint" }
+          }
+        }
+      }
+    }
+  }
+}

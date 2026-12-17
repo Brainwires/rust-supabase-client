@@ -26,6 +26,27 @@ impl sqlx::Encode<'_, sqlx::Postgres> for UntypedNull {
     }
 }
 
+/// Untyped PostgreSQL special datetime literal `"now"` (OID `0` / `UNKNOWN`),
+/// letting PostgreSQL parse `"now"` as the server transaction timestamp for
+/// `timestamptz`, `timestamp`, `date`, and `time` columns.
+struct UntypedServerNow;
+
+impl sqlx::Type<sqlx::Postgres> for UntypedServerNow {
+    fn type_info() -> sqlx::postgres::PgTypeInfo {
+        sqlx::postgres::PgTypeInfo::with_oid(sqlx::postgres::types::Oid(0))
+    }
+}
+
+impl sqlx::Encode<'_, sqlx::Postgres> for UntypedServerNow {
+    fn encode_by_ref(
+        &self,
+        buf: &mut sqlx::postgres::PgArgumentBuffer,
+    ) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
+        buf.extend_from_slice(b"now");
+        Ok(sqlx::encode::IsNull::No)
+    }
+}
+
 /// Bind all SqlParam values into PgArguments.
 pub fn bind_params(params: &ParamStore) -> Result<PgArguments, SupabaseError> {
     let mut args = PgArguments::default();
@@ -50,6 +71,7 @@ pub fn bind_params(params: &ParamStore) -> Result<PgArguments, SupabaseError> {
             SqlParam::TextArray(v) => args.add(v).map_err(err_map)?,
             SqlParam::I32Array(v) => args.add(v).map_err(err_map)?,
             SqlParam::I64Array(v) => args.add(v).map_err(err_map)?,
+            SqlParam::ServerNow => args.add(UntypedServerNow).map_err(err_map)?,
         }
     }
     Ok(args)
