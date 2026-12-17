@@ -6,6 +6,7 @@ use axum::response::{Html, Redirect};
 use axum::routing::{get, post};
 use axum::Router;
 use serde::Deserialize;
+use supabase_client_sdk::auth::OAuthProvider;
 use supabase_client_sdk::prelude::*;
 use supabase_client_ssr::axum::{
     pkce_callback_handler, OptionalSupabaseUser, SupabaseSsrLayer, SupabaseUser,
@@ -43,7 +44,7 @@ async fn login(
     Form(form): Form<LoginForm>,
 ) -> Result<Redirect, supabase_client_ssr::SsrError> {
     ssr.auth()
-        .sign_in_with_password(SignInWithPasswordParams::email(form.email, form.password))
+        .sign_in_with_password(SignInWithPasswordParams::email(&form.email, &form.password))
         .await?;
     Ok(Redirect::to("/dashboard"))
 }
@@ -51,13 +52,17 @@ async fn login(
 async fn oauth_github(ssr: ServerSupabaseClient) -> Result<Redirect, supabase_client_ssr::SsrError> {
     let url = ssr
         .auth()
-        .get_oauth_url("github", Some("http://localhost:3000/auth/callback?next=/dashboard"))
+        .get_oauth_sign_in_url(
+            OAuthProvider::GitHub,
+            Some("http://localhost:3000/auth/callback?next=/dashboard"),
+            None,
+        )
         .await?;
     Ok(Redirect::to(&url))
 }
 
 async fn logout(ssr: ServerSupabaseClient) -> Result<Redirect, supabase_client_ssr::SsrError> {
-    let _ = ssr.auth().sign_out().await;
+    let _ = ssr.auth().sign_out_current().await;
     Ok(Redirect::to("/"))
 }
 

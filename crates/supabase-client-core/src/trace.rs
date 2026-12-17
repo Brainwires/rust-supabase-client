@@ -569,4 +569,81 @@ mod tests {
         })
         .await;
     }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn wasm32_with_trace_context_propagates_nests_and_restores() {
+        let outer = TraceContext::parse_traceparent(
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        )
+        .unwrap()
+        .with_trace_state("outer=1");
+        let inner = TraceContext::parse_traceparent(
+            "00-11111111111111111111111111111111-2222222222222222-00",
+        )
+        .unwrap();
+
+        assert!(current_trace_context().is_none());
+        with_trace_context(outer.clone(), async {
+            assert_eq!(current_trace_context().as_ref(), Some(&outer));
+            with_trace_context(inner.clone(), async {
+                assert_eq!(current_trace_context().as_ref(), Some(&inner));
+            })
+            .await;
+            assert_eq!(current_trace_context().as_ref(), Some(&outer));
+        })
+        .await;
+        assert!(current_trace_context().is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn parse_traceparent_never_panics_and_roundtrips_valid(s in "\\PC{0,128}") {
+                if let Some(ctx) = TraceContext::parse_traceparent(&s) {
+                    prop_assert_eq!(ctx.format_traceparent(), s);
+                    prop_assert_eq!(ctx.trace_id.len(), 32);
+                    prop_assert_eq!(ctx.span_id.len(), 16);
+                    prop_assert!(ctx.trace_id.bytes().any(|b| b != b'0'));
+                    prop_assert!(ctx.span_id.bytes().any(|b| b != b'0'));
+                }
+            }
+
+            #[test]
+            fn valid_hex_traceparent_always_parses(
+                tid in "[0-9a-f]{32}",
+                sid in "[0-9a-f]{16}",
+                flags in any::<u8>(),
+            ) {
+                let raw = format!("00-{tid}-{sid}-{flags:02x}");
+                let nonzero_t = tid.bytes().any(|b| b != b'0');
+                let nonzero_s = sid.bytes().any(|b| b != b'0');
+                let parsed = TraceContext::parse_traceparent(&raw);
+                if nonzero_t && nonzero_s {
+                    let ctx = parsed.expect("valid traceparent must parse");
+                    prop_assert_eq!(ctx.format_traceparent(), raw);
+                    prop_assert_eq!(ctx.is_sampled(), (flags & 0x01) != 0);
+                } else {
+                    prop_assert!(parsed.is_none());
+                }
+            }
+
+            #[test]
+            fn redact_url_never_leaks_secret_query_or_credentials(
+                secret in "[A-Za-z0-9]{8,24}",
+                key in "[a-z_]{1,12}",
+            ) {
+                let raw = format!("https://user:{secret}@demo.supabase.co/rest/v1/t?{key}={secret}#frag_{secret}");
+                let url = Url::parse(&raw).unwrap();
+                let redacted = redact_url(&url);
+                prop_assert!(!redacted.contains(&secret), "leaked secret in {redacted}");
+                let needle = format!("{key}=[REDACTED]");
+                prop_assert!(redacted.contains(&needle));
+            }
+        }
+    }
 }

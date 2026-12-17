@@ -367,5 +367,171 @@ fn build_rs_file_write_is_idempotent() {
 
     // Second write with identical content is a no-op.
     write_generated_file(&out_file, &first).unwrap();
+
+    // Third write with changed content overwrites cleanly.
+    write_generated_file(&out_file, "// updated\n").unwrap();
+    assert_eq!(std::fs::read_to_string(&out_file).unwrap(), "// updated\n");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn generate_from_openapi_value_and_empty_url_schema_default() {
+    let doc: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/sample_openapi.json")).unwrap();
+    let generated = supabase_client_codegen::generate_from_openapi_value(
+        &doc,
+        "public",
+        &CodegenConfig::standalone_crates(),
+    )
+    .unwrap();
+    assert_eq!(generated, include_str!("fixtures/generated_sample.rs"));
+
+    // Invalid JSON value (not an OpenAPI object) surfaces a parse error.
+    let err = supabase_client_codegen::generate_from_openapi_value(
+        &json!("not-an-object"),
+        "public",
+        &CodegenConfig::default(),
+    )
+    .unwrap_err();
+    assert!(!err.to_string().is_empty());
+}
+
+#[tokio::test]
+async fn cargo_supabase_cli_binary_end_to_end() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_cargo-supabase");
+    let fixture_path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/sample_openapi.json"
+    );
+
+    // 1. --help
+    let out = Command::new(bin).arg("--help").output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("cargo supabase gen types"));
+
+    // 2. --version
+    let out = Command::new(bin)
+        .args(["supabase", "--version"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("cargo-supabase"));
+
+    // 3. OpenAPI file -> stdout matches golden snapshot
+    let out = Command::new(bin)
+        .args([
+            "supabase",
+            "gen",
+            "types",
+            "--openapi-file",
+            fixture_path,
+            "--standalone-crates",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        include_str!("fixtures/generated_sample.rs")
+    );
+
+    // 4. OpenAPI file -> --out file (with --no-relations --no-rpc --query-crate overrides)
+    let tmp_dir = std::env::temp_dir().join(format!("cargo_supabase_cli_{}", std::process::id()));
+    let out_file = tmp_dir.join("db.rs");
+    let out = Command::new(bin)
+        .args([
+            "gen",
+            "types",
+            "--openapi-file",
+            fixture_path,
+            "--standalone-crates",
+            "--out",
+            out_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        std::fs::read_to_string(&out_file).unwrap(),
+        include_str!("fixtures/generated_sample.rs")
+    );
+
+    // Optional flags (--no-relations, --no-rpc, custom crate paths)
+    let out_minimal = Command::new(bin)
+        .args([
+            "gen",
+            "types",
+            "--openapi-file",
+            fixture_path,
+            "--no-relations",
+            "--no-rpc",
+            "--query-crate",
+            "my_query",
+            "--derive-crate",
+            "my_derive",
+            "--core-crate",
+            "my_core",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_minimal.status.success());
+    let minimal_code = String::from_utf8(out_minimal.stdout).unwrap();
+    assert!(!minimal_code.contains("pub mod rpc"));
+    assert!(!minimal_code.contains("WithRelations"));
+    assert!(minimal_code.contains("my_query"));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 5. --url + --apikey against wiremock (with empty default schema = public)
+    let server = MockServer::start().await;
+    let fixture_json: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/sample_openapi.json")).unwrap();
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/"))
+        .and(header("accept", "application/openapi+json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fixture_json))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let out = Command::new(bin)
+        .args([
+            "gen",
+            "types",
+            "--url",
+            &server.uri(),
+            "--apikey",
+            "anon-key",
+            "--standalone-crates",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("pub struct City"));
+
+    // 6. Error exit code on invalid arguments, missing value, unknown subcommand, and nonexistent file
+    for bad_args in [
+        &["gen", "types", "--bogus"][..],
+        &["gen", "types", "--openapi-file"][..],
+        &["bad-subcmd"][..],
+        &[
+            "gen",
+            "types",
+            "--openapi-file",
+            "/nonexistent/path/schema.json",
+        ][..],
+    ] {
+        let bad = Command::new(bin).args(bad_args).output().unwrap();
+        assert!(!bad.status.success(), "expected failure for {bad_args:?}");
+        assert!(String::from_utf8_lossy(&bad.stderr).contains("error:"));
+    }
 }

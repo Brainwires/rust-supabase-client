@@ -35,7 +35,7 @@ jobs:
       - id: pick
         uses: Brainwires/.github/actions/pick-runners@8a0cb356b969132668442f9539b75d3173d59b3e # pick-runners (ETA overflow)
         with:
-          jobs: test=linux-x64 clippy=linux-x64 msrv=linux-x64 features_1=linux-x64 features_2=linux-x64 features_3=linux-x64 features_4=linux-x64 features_5=linux-x64 features_6=linux-x64 features_7=linux-x64 wasm=linux-x64 fmt=linux-x64 clippy_wasm=linux-x64 wasm_node=linux-x64 machine_proptest=linux-x64 coverage=linux-x64 semver=linux-x64 native_tls_macos=macos-arm64 native_tls_windows=windows-x64
+          jobs: test=linux-x64 clippy=linux-x64 msrv=linux-x64 examples=linux-x64 features_1=linux-x64 features_2=linux-x64 features_3=linux-x64 features_4=linux-x64 features_5=linux-x64 features_6=linux-x64 features_7=linux-x64 wasm=linux-x64 fmt=linux-x64 clippy_wasm=linux-x64 wasm_node=linux-x64 machine_proptest=linux-x64 coverage=linux-x64 semver=linux-x64 native_tls_macos=macos-arm64 native_tls_windows=windows-x64
           vars: ${{ toJSON(vars) }}
 
   fmt:
@@ -145,6 +145,26 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: make test-auth-machine-proptest
+
+  examples:
+    name: Starter examples
+    needs: runners
+    if: ${{ !cancelled() }}
+    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').examples || 'ubuntu-latest' }}
+    env:
+      # Standalone example crates resolve third-party framework deps (axum/leptos/dioxus);
+      # do not fail on upstream framework deprecation notices.
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: examples
+          shared-key: examples
+      - run: ./scripts/check-examples.sh
 
   msrv:
     name: MSRV (1.94)
@@ -301,6 +321,8 @@ jobs:
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: wasm-bindgen@${{ steps.wasm_bindgen.outputs.version }}
+      - name: Core trace context tests on wasm32
+        run: make wasm-test-core
       - name: Realtime machine scenarios on wasm32
         run: make wasm-test-machine
       # The real RealtimeClient over the wasm transport against the mock
@@ -408,6 +430,15 @@ jobs:
       - name: sdk (direct-sql)
         if: ${{ !cancelled() }}
         run: make live-sdk
+      - name: codegen (PostgreSQL + OpenAPI)
+        if: ${{ !cancelled() }}
+        run: make live-codegen
+      - name: ssr (cookie auth)
+        if: ${{ !cancelled() }}
+        run: make live-ssr
+      - name: graphql (pg_graphql)
+        if: ${{ !cancelled() }}
+        run: make live-graphql
 
       - name: Supabase container logs
         if: ${{ failure() }}
@@ -438,10 +469,39 @@ jobs:
         with:
           tool: cargo-llvm-cov
       # Offline tests only (unit + wiremock); the live suites need the
-      # Supabase stack and run in `live_integration`. Fails below 90% line
-      # coverage (COV_FAIL_UNDER_LINES in the Makefile); the reports are
-      # still uploaded, and the Codecov upload stays informational.
+      # Supabase stack and run in `live_integration`. Fails below
+      # COV_FAIL_UNDER_LINES (Makefile); prints a per-crate summary table to
+      # $GITHUB_STEP_SUMMARY, uploads lcov.info, and uploads to Codecov.
       - run: make coverage-ci
+      - name: Per-crate coverage summary
+        if: ${{ !cancelled() && hashFiles('coverage/lcov.info') != '' }}
+        run: |
+          python3 - coverage/lcov.info >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import sys, collections
+          by_crate = collections.defaultdict(lambda: [0, 0])
+          cur = None
+          with open(sys.argv[1]) as f:
+              for line in f:
+                  line = line.strip()
+                  if line.startswith("SF:"):
+                      p = line[3:]
+                      cur = p.split("/crates/", 1)[1].split("/", 1)[0] if "/crates/" in p else "other"
+                  elif line.startswith("DA:") and cur:
+                      hits = int(line[3:].split(",")[1])
+                      by_crate[cur][1] += 1
+                      if hits > 0:
+                          by_crate[cur][0] += 1
+          tot_h = sum(v[0] for v in by_crate.values())
+          tot_f = sum(v[1] for v in by_crate.values())
+          print("## Per-Crate Offline Line Coverage\n")
+          print("| Crate | Covered / Total | Line % | Uncovered |")
+          print("|---|---:|---:|---:|")
+          for crate, (h, t) in sorted(by_crate.items(), key=lambda kv: kv[1][0]/max(kv[1][1], 1)):
+              pct = 100.0 * h / t if t else 100.0
+              print(f"| `{crate}` | {h} / {t} | **{pct:.2f}%** | {t - h} |")
+          tot_pct = 100.0 * tot_h / tot_f if tot_f else 100.0
+          print(f"| **Total** | **{tot_h} / {tot_f}** | **{tot_pct:.2f}%** | **{tot_f - tot_h}** |")
+          PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:

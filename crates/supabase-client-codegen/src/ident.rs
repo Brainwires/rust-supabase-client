@@ -271,4 +271,30 @@ mod tests {
         assert_eq!(serde_default_name("self_"), "self_");
         assert_eq!(serde_default_name("name"), "name");
     }
+
+    mod prop_tests {
+        use super::*;
+        use crate::openapi::parse_openapi_json;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn sanitize_idents_are_always_non_empty_and_keyword_safe(raw in "\\PC{0,96}") {
+                let snake = sanitize_snake_ident(&raw);
+                prop_assert!(!snake.is_empty());
+                prop_assert!(!is_rust_keyword(&snake), "unescaped keyword: {snake}");
+                prop_assert!(!is_non_raw_keyword(&snake), "non-raw keyword: {snake}");
+
+                let pascal = sanitize_pascal_ident(&raw);
+                prop_assert!(!pascal.is_empty());
+                prop_assert!(!is_rust_keyword(&pascal), "unescaped pascal keyword: {pascal}");
+                prop_assert!(!is_non_raw_keyword(&pascal), "non-raw pascal keyword: {pascal}");
+            }
+
+            #[test]
+            fn parse_openapi_json_never_panics_on_arbitrary_input(raw in "\\PC{0,256}") {
+                let _ = parse_openapi_json(&raw, "public");
+            }
+        }
+    }
 }

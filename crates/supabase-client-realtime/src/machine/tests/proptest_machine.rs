@@ -1569,15 +1569,31 @@ impl Run {
             }
             Step::Advance(by) => {
                 let target = self.h.now + ms(by);
-                let mut fired = 0;
+                let mut fired = 0usize;
+                let mut same_instant = 0usize;
+                let max_fired = usize::try_from(by)
+                    .unwrap_or(usize::MAX / 4)
+                    .saturating_mul(4)
+                    .saturating_add(64);
                 while let Some(at) = self.h.machine.poll_timeout() {
                     if at > target {
                         break;
                     }
+                    let prev = self.h.now;
                     self.h.now = at.max(self.h.now);
+                    if self.h.now == prev {
+                        same_instant += 1;
+                        prop_assert!(
+                            same_instant < 32,
+                            "zero-progress deadline storm at {:?}",
+                            self.h.now
+                        );
+                    } else {
+                        same_instant = 0;
+                    }
                     self.input(Rec::Timeout, Kind::Timeout)?;
                     fired += 1;
-                    prop_assert!(fired < 10_000, "deadline storm");
+                    prop_assert!(fired <= max_fired, "deadline storm ({fired} > {max_fired})");
                 }
                 self.h.now = target;
             }

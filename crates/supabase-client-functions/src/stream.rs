@@ -451,4 +451,22 @@ mod tests {
         let v: serde_json::Value = ev("m", r#"{"n":1}"#, None).json().unwrap();
         assert_eq!(v["n"], 1);
     }
+
+    #[test]
+    fn sse_bom_split_crlf_comments_retry_and_nul_id_edge_cases() {
+        // UTF-8 BOM split across 2 chunks + CRLF split across chunks + comments + retry + NUL id
+        let events = parse_chunks(&[
+            b"\xEF\xBB",
+            b"\xBF: keepalive comment\r",
+            b"\nevent: custom\r\nid: bad\0id\r\nretry: notanumber\r\nretry: 1500\r\ndata: line1\r",
+            b"\ndata: line2\r\n\r\n",
+            b"data\n\n",
+        ]);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event, "custom");
+        assert_eq!(events[0].data, "line1\nline2");
+        assert_eq!(events[0].id, None);
+        assert_eq!(events[0].retry, Some(1500));
+        assert_eq!(events[1].data, "");
+    }
 }

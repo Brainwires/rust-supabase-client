@@ -1,3 +1,5 @@
+[workspace]
+
 [package]
 name = "leptos-fullstack-example"
 version = "0.1.0"
@@ -9,7 +11,9 @@ ssr = [
     "leptos/ssr",
     "leptos_axum",
     "axum",
+    "http",
     "tokio",
+    "supabase-client-sdk",
     "supabase-client-ssr/axum",
     "supabase-client-ssr/leptos",
 ]
@@ -18,8 +22,9 @@ hydrate = ["leptos/hydrate", "supabase-client-ssr/leptos"]
 [dependencies]
 leptos = "0.8"
 serde = { version = "1", features = ["derive"] }
-supabase-client-sdk = { version = "0.8", features = ["query", "auth"] }
-supabase-client-ssr = { version = "0.8", optional = true }
+supabase-client-sdk = { version = "1", features = ["query", "auth"], optional = true }
+supabase-client-ssr = { version = "1", optional = true }
 axum = { version = "0.8", optional = true }
+http = { version = "1", optional = true }
 leptos_axum = { version = "0.8", optional = true }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"], optional = true }

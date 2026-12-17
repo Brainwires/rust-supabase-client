@@ -1447,4 +1447,73 @@ mod integration_0_4_1 {
             }
         }
     }
+
+    #[tokio::test]
+    async fn live_list_v2_progress_and_auto_retry() {
+        let storage = storage_client().with_auto_retry(true);
+        let name = test_bucket_name("v2-prog");
+
+        storage
+            .create_bucket(&name, BucketOptions::new())
+            .await
+            .expect("create_bucket failed");
+
+        let file_api = storage.from(&name);
+        let payload = b"hello storage v2 and progress".to_vec();
+        let up_ticks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let up_ticks_cb = std::sync::Arc::clone(&up_ticks);
+        let _ = file_api
+            .upload_with_progress(
+                "folder/item.txt",
+                payload.clone(),
+                FileOptions::new().content_type("text/plain"),
+                move |p| {
+                    if p.bytes_transferred > 0 {
+                        up_ticks_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                },
+            )
+            .await
+            .expect("upload_with_progress failed");
+        assert!(
+            up_ticks.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+            "expected upload progress callback"
+        );
+
+        let dl_ticks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dl_ticks_cb = std::sync::Arc::clone(&dl_ticks);
+        let downloaded = file_api
+            .download_with_progress(
+                "folder/item.txt",
+                &supabase_client_storage::DownloadOptions::new(),
+                move |p: supabase_client_storage::TransferProgress| {
+                    if p.bytes_transferred > 0 {
+                        dl_ticks_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                },
+            )
+            .await
+            .expect("download_with_progress failed");
+        assert_eq!(downloaded, payload);
+        assert!(
+            dl_ticks.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+            "expected download progress callback"
+        );
+
+        let v2 = file_api
+            .list_v2(Some(
+                supabase_client_storage::SearchV2Options::new()
+                    .prefix("folder/")
+                    .limit(10),
+            ))
+            .await
+            .expect("list_v2 failed");
+        assert!(
+            v2.objects.iter().any(|o| o.name.ends_with("item.txt")),
+            "expected item.txt in list_v2: {:?}",
+            v2.objects
+        );
+
+        cleanup_bucket(&storage, &name).await;
+    }
 }

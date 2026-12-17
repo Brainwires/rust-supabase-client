@@ -322,7 +322,7 @@ fn apply_mutation_accept(parts: &SqlParts, headers: &mut HeaderMap) {
         (false, true) => {
             headers.insert(
                 "Accept",
-                HeaderValue::from_static("application/json;nulls=stripped"),
+                HeaderValue::from_static("application/vnd.pgrst.array+json;nulls=stripped"),
             );
         }
         (false, false) => {}
@@ -390,7 +390,7 @@ pub fn build_postgrest_select(
         (false, true) => {
             headers.insert(
                 "Accept",
-                HeaderValue::from_static("application/json;nulls=stripped"),
+                HeaderValue::from_static("application/vnd.pgrst.array+json;nulls=stripped"),
             );
         }
         (false, false) => {}
@@ -728,7 +728,7 @@ pub fn build_postgrest_rpc_request(
         (false, true) => {
             headers.insert(
                 "Accept",
-                HeaderValue::from_static("application/json;nulls=stripped"),
+                HeaderValue::from_static("application/vnd.pgrst.array+json;nulls=stripped"),
             );
         }
         (false, false) => {}
@@ -3162,7 +3162,7 @@ mod encoding_proptests {
         let (_, headers) = build_postgrest_select("http://localhost", &s.parts, &s.params).unwrap();
         assert_eq!(
             headers.get("Accept").unwrap().to_str().unwrap(),
-            "application/json;nulls=stripped"
+            "application/vnd.pgrst.array+json;nulls=stripped"
         );
 
         let s_single = qb().select("*").single().strip_nulls();
@@ -3180,7 +3180,7 @@ mod encoding_proptests {
             build_postgrest_update("http://localhost", &upd.parts, &upd.params).unwrap();
         assert_eq!(
             headers.get("Accept").unwrap().to_str().unwrap(),
-            "application/json;nulls=stripped"
+            "application/vnd.pgrst.array+json;nulls=stripped"
         );
 
         let del_single = qb()
@@ -3212,7 +3212,7 @@ mod encoding_proptests {
         .unwrap();
         assert_eq!(
             headers.get("Accept").unwrap().to_str().unwrap(),
-            "application/json;nulls=stripped"
+            "application/vnd.pgrst.array+json;nulls=stripped"
         );
         assert_eq!(
             headers.get("Prefer").unwrap().to_str().unwrap(),

@@ -191,4 +191,51 @@ theorem zero_span_id_rejected :
     isValidHexId zeroSpanId 16 = false := by
   decide
 
+-- ─── Part 3: Auth Sign-Out Reason Classification (`SignOutReason`) ───────────
+
+inductive SignOutReason where
+  | userInitiated
+  | sessionExpired
+  | unrecoverableStorage
+  | remoteSync
+  deriving DecidableEq, Repr
+
+inductive AuthEventKind where
+  | initialSession
+  | signedIn
+  | tokenRefreshed
+  | userUpdated
+  | signedOut (reason : SignOutReason)
+  deriving DecidableEq, Repr
+
+def eventSignOutReason : AuthEventKind → Option SignOutReason
+  | .signedOut r => some r
+  | _            => none
+
+/-- Theorem 9: An auth state change carries a `SignOutReason` if and only if
+    the event is `SignedOut`. -/
+theorem sign_out_reason_iff_signed_out (ev : AuthEventKind) :
+    (eventSignOutReason ev).isSome = true ↔ ∃ r, ev = .signedOut r := by
+  cases ev with
+  | signedOut r =>
+      constructor
+      · intro _; exact ⟨r, rfl⟩
+      · intro _; rfl
+  | initialSession =>
+      constructor
+      · intro h; simp [eventSignOutReason] at h
+      · intro ⟨_, h⟩; cases h
+  | signedIn =>
+      constructor
+      · intro h; simp [eventSignOutReason] at h
+      · intro ⟨_, h⟩; cases h
+  | tokenRefreshed =>
+      constructor
+      · intro h; simp [eventSignOutReason] at h
+      · intro ⟨_, h⟩; cases h
+  | userUpdated =>
+      constructor
+      · intro h; simp [eventSignOutReason] at h
+      · intro ⟨_, h⟩; cases h
+
 end SupabaseFormal.TraceAndPkce

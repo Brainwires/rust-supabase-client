@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["examples/*"]
 members = [
     "crates/supabase-client-sdk",
     "crates/supabase-client-core",
@@ -101,6 +102,7 @@ proc-macro2 = "1"
 
 # Testing
 wiremock = "0.6"
+proptest = "1"
 
 # Size-optimized profile for the wasm bindings:
 # `cargo build -p supabase-client-wasm --target wasm32-unknown-unknown --profile wasm-release`

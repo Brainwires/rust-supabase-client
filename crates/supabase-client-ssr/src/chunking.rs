@@ -302,4 +302,49 @@ mod tests {
             Some(r#"{"access_token":"raw"}"#)
         );
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod prop_tests {
+        use super::*;
+        use crate::callback::{is_safe_relative_path, validate_next_redirect};
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn chunking_roundtrips_arbitrary_utf8_and_respects_size_ceiling(
+                payload in "\\PC{0,9000}",
+                max_chunk in 64usize..4000,
+            ) {
+                let encoded = encode_cookie_payload(&payload);
+                prop_assert!(encoded.starts_with(BASE64_PREFIX));
+                let chunks = split_chunks(&encoded, max_chunk);
+                prop_assert!(!chunks.is_empty());
+                for val in &chunks {
+                    prop_assert!(val.len() <= max_chunk, "chunk exceeded max_chunk: {}", val.len());
+                }
+                let mut jar = Vec::new();
+                let writes = build_set_cookie_writes_with_limit(
+                    "sb-prop",
+                    &payload,
+                    &jar,
+                    &CookieOptions::default(),
+                    max_chunk,
+                );
+                apply(&mut jar, writes);
+                let recovered = read_chunked_cookie("sb-prop", &jar);
+                prop_assert_eq!(recovered.as_deref(), Some(payload.as_str()));
+            }
+
+            #[test]
+            fn validate_next_redirect_never_panics_and_blocks_open_redirects(raw in "\\PC{0,160}") {
+                let out = validate_next_redirect(Some(&raw), "/fallback");
+                prop_assert!(out.starts_with('/'));
+                prop_assert!(!out.starts_with("//"));
+                prop_assert!(!out.starts_with("/\\"));
+                prop_assert!(!out.contains('\r'));
+                prop_assert!(!out.contains('\n'));
+                prop_assert!(is_safe_relative_path(&out));
+            }
+        }
+    }
 }

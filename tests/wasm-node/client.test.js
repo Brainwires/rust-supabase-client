@@ -140,8 +140,11 @@ describe('Sub-client handles are independent of the parent wrapper', () => {
   });
 });
 
-describe('free()', () => {
-  it('free() works without throwing', () => {
+describe('free() & initPanicHook()', () => {
+  it('initPanicHook() is idempotent and free() works without throwing', () => {
+    const { initPanicHook } = require('../../pkg/node/supabase_client_wasm.js');
+    assert.doesNotThrow(() => initPanicHook());
+    assert.doesNotThrow(() => initPanicHook());
     const client = new WasmSupabaseClient(TEST_URL, TEST_KEY);
     assert.doesNotThrow(() => client.free());
   });

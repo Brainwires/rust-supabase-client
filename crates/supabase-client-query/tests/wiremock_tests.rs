@@ -720,3 +720,79 @@ async fn typed_query_sends_features_typed_api_in_x_client_info() {
     let resp = c.from_typed::<Item>().select().execute().await;
     assert!(resp.is_ok(), "{:?}", resp.error);
 }
+
+#[tokio::test]
+async fn rpc_and_typed_rpc_modifiers_rollback_max_affected_get_and_access_token() {
+    let server = MockServer::start().await;
+
+    // 1. Dynamic RPC POST with rollback, max_affected, custom schema, and per-call access_token
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rebalance"))
+        .and(header("authorization", "Bearer rpc-jwt-1"))
+        .and(header("content-profile", "billing"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"ok": true}])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let c = SupabaseClient::builder(server.uri(), "anon")
+        .schema("billing")
+        .retry(RetryConfig::disabled())
+        .build()
+        .unwrap();
+    let resp = c
+        .rpc("rebalance", json!({"dry_run": true}))
+        .unwrap()
+        .access_token("rpc-jwt-1")
+        .rollback()
+        .max_affected(5)
+        .execute()
+        .await;
+    assert!(resp.is_ok(), "{:?}", resp.error);
+    let reqs = server.received_requests().await.unwrap();
+    let prefer = reqs[0].headers.get("prefer").unwrap().to_str().unwrap();
+    assert!(prefer.contains("tx=rollback"), "prefer={prefer}");
+    assert!(prefer.contains("max-affected=5"), "prefer={prefer}");
+    assert!(prefer.contains("handling=strict"), "prefer={prefer}");
+
+    // 2. Typed RPC GET with rollback, max_affected, access_token, and single
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/rpc/get_total"))
+        .and(header("authorization", "Bearer rpc-jwt-2"))
+        .and(query_param("account_id", "7"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!(123)))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let typed_resp = c
+        .rpc_typed::<i64>("get_total", json!({"account_id": 7}))
+        .unwrap()
+        .get()
+        .access_token("rpc-jwt-2")
+        .rollback()
+        .max_affected(1)
+        .single()
+        .execute()
+        .await;
+    assert_eq!(typed_resp.into_single().unwrap(), 123);
+
+    // 3. Invalid per-call access_token fails closed without sending any HTTP request
+    server.reset().await;
+    let bad_dyn = c
+        .rpc("rebalance", json!({}))
+        .unwrap()
+        .access_token("bad\r\ntoken")
+        .execute()
+        .await;
+    assert!(bad_dyn.is_err());
+
+    let bad_typed = c
+        .rpc_typed::<i64>("get_total", json!({}))
+        .unwrap()
+        .access_token("bad\r\ntoken")
+        .execute()
+        .await;
+    assert!(bad_typed.is_err());
+    assert!(server.received_requests().await.unwrap().is_empty());
+}

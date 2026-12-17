@@ -10,7 +10,7 @@ sdk:
   repository: https://github.com/Brainwires/rust-supabase-client
   formal_verification:
     prover: Lean 4.20.0
-    theorems: 58
+    theorems: 62
     sorry_count: 0
     custom_axioms: 0
 

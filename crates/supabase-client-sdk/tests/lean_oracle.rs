@@ -312,6 +312,9 @@ fn lean_oracle_realtime_rules_roundtrip() {
     assert_eq!(oracle.query("rt-fg-probe 1 0 0"), "1 1 1 1");
     // Foreground probe with already-unacked heartbeat sends NO frame and pauses regular timer.
     assert_eq!(oracle.query("rt-fg-probe 1 1 0"), "0 1 1 0");
+    // postgres_changes_wait extends join timeout by server wait budget; disabled keeps base.
+    assert_eq!(oracle.query("rt-join-timeout 10000 1 15000"), "25000");
+    assert_eq!(oracle.query("rt-join-timeout 10000 0 15000"), "10000");
 }
 
 #[cfg(feature = "ssr")]

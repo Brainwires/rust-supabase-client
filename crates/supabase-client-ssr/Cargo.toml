@@ -44,5 +44,7 @@ actix-web = { version = "4", default-features = false, optional = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 wiremock.workspace = true
+proptest.workspace = true
+uuid.workspace = true
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

@@ -540,3 +540,26 @@ impl AdminClient<'_> {
         self.auth_client().handle_json_response(resp).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saml_xml_and_direct_list_envelopes() {
+        let params = CreateSsoProviderParams::saml_xml("<EntityDescriptor/>");
+        assert_eq!(params.provider_type, "saml");
+        assert!(params.metadata_url.is_none());
+        assert_eq!(params.metadata_xml.as_deref(), Some("<EntityDescriptor/>"));
+
+        let sso_direct: SsoProviderListEnvelope =
+            serde_json::from_str(r#"[{"id":"p1","domains":[]}]"#).unwrap();
+        assert_eq!(sso_direct.into_vec().len(), 1);
+
+        let custom_direct: CustomProviderListEnvelope = serde_json::from_str(
+            r#"[{"id":"c1","identifier":"custom:corp","provider_type":"oidc","name":"Corp","client_id":"cid-1"}]"#,
+        )
+        .unwrap();
+        assert_eq!(custom_direct.into_vec().len(), 1);
+    }
+}

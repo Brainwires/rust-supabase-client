@@ -317,4 +317,66 @@ mod tests {
             assert!(d2 <= Duration::from_millis(1000), "{d2:?}");
         }
     }
+
+    #[test]
+    fn imf_fixdate_covers_all_months_leap_years_and_invalid_inputs() {
+        // Every month & leap-year boundaries
+        for (date, expected) in [
+            ("Thu, 01 Jan 1970 00:00:00 GMT", Some(0)),
+            ("Thu, 29 Feb 2024 12:30:00 GMT", Some(1_709_209_800)),
+            ("Tue, 29 Feb 2000 00:00:00 GMT", Some(951_782_400)),
+            ("Sun, 31 Mar 2024 23:59:59 GMT", Some(1_711_929_599)),
+            ("Tue, 30 Apr 2024 00:00:00 GMT", Some(1_714_435_200)),
+            ("Fri, 31 May 2024 00:00:00 GMT", Some(1_717_113_600)),
+            ("Sun, 30 Jun 2024 00:00:00 GMT", Some(1_719_705_600)),
+            ("Wed, 31 Jul 2024 00:00:00 GMT", Some(1_722_384_000)),
+            ("Sat, 31 Aug 2024 00:00:00 GMT", Some(1_725_062_400)),
+            ("Mon, 30 Sep 2024 00:00:00 GMT", Some(1_727_654_400)),
+            ("Thu, 31 Oct 2024 00:00:00 GMT", Some(1_730_332_800)),
+            ("Tue, 31 Dec 2024 00:00:00 GMT", Some(1_735_603_200)),
+        ] {
+            assert_eq!(parse_imf_fixdate(date), expected, "date={date}");
+        }
+
+        // Invalid dates rejected cleanly
+        for bad in [
+            "",
+            "2024-02-29",
+            "Wed, 29 Feb 2023 00:00:00 GMT", // non-leap year
+            "Sun, 29 Feb 2100 00:00:00 GMT", // century non-leap year
+            "Tue, 31 Apr 2024 00:00:00 GMT", // April has 30 days
+            "Tue, 00 Jan 2024 00:00:00 GMT", // day 0
+            "Tue, 14 Foo 2024 00:00:00 GMT", // invalid month
+            "Tue, 14 Jan 1969 00:00:00 GMT", // pre-epoch
+            "Tue, 14 Jan 2024 24:00:00 GMT", // hour 24
+            "Tue, 14 Jan 2024 00:60:00 GMT", // min 60
+            "Tue, 14 Jan 2024 00:00:61 GMT", // sec 61
+            "Tue, 14 Jan 2024 00:00:00 UTC", // non-GMT
+            "Tue, 14 Jan 2024 00:00 GMT",    // missing seconds
+        ] {
+            assert_eq!(parse_imf_fixdate(bad), None, "expected None for {bad:?}");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn parse_retry_after_never_panics_and_respects_max_delay(
+                raw in "\\PC{0,64}",
+                now in 0i64..4_000_000_000i64,
+            ) {
+                match parse_retry_after(&raw, now) {
+                    RetryAfter::Wait(d) => {
+                        prop_assert!(d >= Duration::from_secs(1));
+                        prop_assert!(d <= MAX_DELAY);
+                    }
+                    RetryAfter::TooLong | RetryAfter::Unusable => {}
+                }
+            }
+        }
+    }
 }
