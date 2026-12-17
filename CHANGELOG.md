@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-17
+
+Stable `1.0.0` release completing 100% Auth capability-matrix parity (`#34`, `#35`), W3C Trace Context propagation/origination & OpenTelemetry observability (`#36`), automated `sdk-compliance.yaml` matrix verification, and **58 machine-checked Lean 4 theorems** with 0 `sorry` and 0 custom axioms.
+
+### Added
+
+- **Auth Concurrent PKCE, Sign-Out Reason & MFA Recovery Codes (`#34`):**
+  - Bounded multi-slot concurrent PKCE flow storage (`PkceSlotStore`, `MAX_CONCURRENT_PKCE_FLOWS = 8`, FIFO eviction) alongside `@supabase/ssr`-compatible single-slot storage, plus `AuthClient::get_oauth_sign_in_url_with_flow` (`OAuthFlowUrl`) and `AuthClient::exchange_code_for_session_with_flow(code, verifier, flow_id)`.
+  - `SignOutReason` (`UserInitiated`, `SessionExpired`, `UnrecoverableStorage`, `RemoteSync`) surfaced on `AuthStateChange::sign_out_reason` for `AuthChangeEvent::SignedOut` events across the Sans-IO token machine and cross-tab sync.
+  - Complete MFA Recovery Codes lifecycle on `AuthClient`: `mfa_generate_recovery_codes`, `mfa_get_recovery_codes_status`, `mfa_regenerate_recovery_codes`, `mfa_unenroll_recovery_codes`, and `mfa_verify_recovery_code` (upgrading session to AAL2 and emitting `MfaChallengeVerified`).
+- **Auth Passkeys / WebAuthn & Admin Providers (`#35`):**
+  - Full WebAuthn / Passkey support: 2-step `start_passkey_registration` / `verify_passkey_registration` / `start_passkey_authentication` / `verify_passkey_authentication`, 1-step `register_passkey` / `sign_in_with_passkey` via pluggable `PasskeyAuthenticator` trait (with `BrowserPasskeyAuthenticator` on `wasm32`), user management (`list_passkeys`, `update_passkey`, `delete_passkey`), and admin management (`admin.list_passkeys`, `admin.delete_passkey`).
+  - Admin SAML SSO Providers CRUD: `admin.create_sso_provider`, `get_sso_provider`, `list_sso_providers`, `update_sso_provider`, `delete_sso_provider`.
+  - Admin Custom OIDC / OAuth2 Providers CRUD: `admin.create_custom_provider`, `get_custom_provider`, `list_custom_providers`, `update_custom_provider`, `delete_custom_provider`.
+  - Admin MFA factor update: `admin.update_mfa_factor(user_id, factor_id, params)`.
+- **Observability & Compliance (`#36`):**
+  - W3C Trace Context (`traceparent` / `tracestate`) propagation (`with_trace_context`, `TraceContext`, `TracePropagationConfig`, `ClientBuilder::trace_propagation` / `disable_trace_propagation`) and automatic unsampled (`00-...-00`) trace origination for Supabase/project hosts.
+  - `SupabaseError::trace_id()` (`trace_id: Option<String>` on `PostgRest` and `Http` variants) surfacing the failed request's 32-hex W3C trace ID.
+  - Optional `otel` feature on `supabase-client-core` and `supabase-client-sdk` emitting OpenTelemetry `CLIENT` spans (with Supabase service classification and redacted URLs) and `http.client.request.duration` histograms.
+  - Workspace-root [`sdk-compliance.yaml`](sdk-compliance.yaml) mapping all public Rust APIs to `github.com/supabase/sdk` capability IDs, verified automatically in CI.
+- **Formal Verification (Lean 4):** Added [`formal/lean/SupabaseFormal/TraceAndPkce.lean`](formal/lean/SupabaseFormal/TraceAndPkce.lean) (+8 theorems, now **58 machine-checked theorems**, 0 `sorry`, 0 custom axioms) proving bounded PKCE slot capacity ceilings, isolated single-flow consumption, exact 55-char W3C `traceparent` wire format, and all-zero trace/span ID rejection, differentially verified in `lean_oracle.rs`.
+
 ## [0.9.0] - 2026-12-17
 
 Schema codegen & compile-time typed query release (`supabase-client-codegen` / `cargo-supabase gen types`), closing the TypeScript `supabase gen types` DX gap and all 3 `database.generated_types.*` capabilities from `supabase/sdk`, plus 50 machine-checked Lean 4 theorems.

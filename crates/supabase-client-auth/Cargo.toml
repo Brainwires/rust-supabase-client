@@ -46,6 +46,7 @@ url.workspace = true
 base64.workspace = true
 sha2.workspace = true
 rand.workspace = true
+getrandom.workspace = true
 # Default features off: they turn on getrandom (and std), which verification
 # does not need and which does not build for wasm32-unknown-unknown as is.
 # rsa >= 0.10 is not affected by RUSTSEC-2023-0071 (and only public-key
@@ -70,6 +71,7 @@ libc = { version = "0.2", optional = true }
 # BroadcastChannel the tabs share session events on, and the
 # `visibilitychange` listener that pauses auto-refresh in hidden tabs.
 wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
 web-sys = { workspace = true, features = [
     "Window", "Storage", "BroadcastChannel", "MessageEvent", "Document",
@@ -87,7 +89,6 @@ serde_json.workspace = true
 wasm-bindgen-test = "0.3"
 # The browser suite (`tests/browser.rs`, `make wasm-test-browser`): awaiting
 # JS promises and racing an event against a timeout.
-wasm-bindgen-futures.workspace = true
 futures-util.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

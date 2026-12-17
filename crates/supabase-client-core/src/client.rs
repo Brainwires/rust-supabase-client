@@ -288,6 +288,7 @@ pub struct ClientBuilder {
     retry: RetryConfig,
     allow_privileged_key: bool,
     access_token_provider: Option<AccessTokenProvider>,
+    trace_config: crate::trace::TracePropagationConfig,
     extensions: Extensions,
 }
 
@@ -309,6 +310,7 @@ impl ClientBuilder {
             retry: RetryConfig::default(),
             allow_privileged_key: false,
             access_token_provider: None,
+            trace_config: crate::trace::TracePropagationConfig::default(),
             extensions: Extensions::new(),
         }
     }
@@ -535,6 +537,19 @@ impl ClientBuilder {
         self
     }
 
+    /// Configure W3C Trace Context (`traceparent` / `tracestate`) propagation
+    /// and unsampled trace origination for outgoing requests.
+    pub fn trace_propagation(mut self, config: crate::trace::TracePropagationConfig) -> Self {
+        self.trace_config = config;
+        self
+    }
+
+    /// Disable automatic W3C `traceparent` propagation and origination.
+    pub fn disable_trace_propagation(mut self) -> Self {
+        self.trace_config = crate::trace::TracePropagationConfig::disabled();
+        self
+    }
+
     /// Set the PostgreSQL connection string for [`connect`](Self::connect).
     #[cfg(feature = "direct-sql")]
     #[cfg_attr(docsrs, doc(cfg(feature = "direct-sql")))]
@@ -657,6 +672,7 @@ impl ClientBuilder {
                     status: None,
                     message: format!("failed to build the HTTP client: {err}"),
                     source: Some(Box::new(err)),
+                    trace_id: None,
                 })?
             }
         };
@@ -674,8 +690,13 @@ impl ClientBuilder {
             })?;
             defaults.insert(crate::http::X_CLIENT_INFO, value);
         }
+        let project_host = url::Url::parse(self.config.url())
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string));
         let http = HttpClient::with_options(client, defaults, self.timeout, self.retry)
-            .with_access_token_provider(self.access_token_provider.clone());
+            .with_access_token_provider(self.access_token_provider.clone())
+            .with_trace_config(self.trace_config)
+            .with_project_host(project_host);
 
         // wasm32 is single-threaded and extension values need not be Send/Sync
         // there (see `Extensions`); on native targets they are.

@@ -2272,6 +2272,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "opentelemetry"
+version = "0.29.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e87237e2775f74896f9ad219d26a2081751187eb7c9f5c58dde20a23b95d16c"
+dependencies = [
+ "futures-core",
+ "futures-sink",
+ "js-sys",
+ "pin-project-lite",
+ "thiserror",
+]
+
+[[package]]
 name = "ordered-stream"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3463,11 +3476,12 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "supabase-client-auth"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "futures-util",
+ "getrandom 0.4.3",
  "js-sys",
  "keyring",
  "libc",
@@ -3497,7 +3511,7 @@ dependencies = [
 
 [[package]]
 name = "supabase-client-codegen"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3514,7 +3528,7 @@ dependencies = [
 
 [[package]]
 name = "supabase-client-core"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -3522,6 +3536,7 @@ dependencies = [
  "gloo-timers",
  "http 1.5.0",
  "js-sys",
+ "opentelemetry",
  "reqwest",
  "serde",
  "serde_json",
@@ -3538,7 +3553,7 @@ dependencies = [
 
 [[package]]
 name = "supabase-client-derive"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -3554,7 +3569,7 @@ dependencies = [
 
 [[package]]
 name = "supabase-client-functions"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -3571,7 +3586,7 @@ dependencies = [
 
 [[package]]
 name = "supabase-client-graphql"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "reqwest",
  "serde",
@@ -3586,7 +3601,7 @@ dependencies = [
 
 [[package]]
 name = "supabase-client-query"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "percent-encoding",
  "proptest",
@@ -3605,7 +3620,7 @@ dependencies = [
 
 [[package]]
 name = "supabase-client-realtime"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "futures-util",
  "js-sys",
@@ -3630,7 +3645,7 @@ dependencies = [
 
 [[package]]
 name = "supabase-client-sdk"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "reqwest",
  "serde",
@@ -3655,7 +3670,7 @@ dependencies = [
 
 [[package]]
 name = "supabase-client-ssr"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "actix-web",
  "axum",
@@ -3678,7 +3693,7 @@ dependencies = [
 
 [[package]]
 name = "supabase-client-storage"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3697,7 +3712,7 @@ dependencies = [
 
 [[package]]
 name = "supabase-client-wasm"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "console_error_panic_hook",
  "js-sys",

@@ -321,6 +321,7 @@ mod tests {
                 status,
                 message,
                 code,
+                ..
             } => {
                 assert_eq!(*status, 409);
                 assert_eq!(message, "Duplicate key");

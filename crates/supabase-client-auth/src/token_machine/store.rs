@@ -302,6 +302,7 @@ impl TokenMachine {
                 self.emit(Output::Emit(Change::Session(Box::new(AuthStateChange {
                     event,
                     session: set.and_then(TokenSet::to_session),
+                    sign_out_reason: None,
                 }))))
             }
             TokenKind::OAuthGrant => {
@@ -369,10 +370,15 @@ impl TokenMachine {
     pub(super) fn emit_cleared(&mut self, reason: RevokedReason) {
         match self.kind {
             TokenKind::UserSession => {
+                let sign_out_reason = match &reason {
+                    RevokedReason::Explicit => crate::types::SignOutReason::UserInitiated,
+                    RevokedReason::Terminal(_) => crate::types::SignOutReason::SessionExpired,
+                };
                 self.emit(Output::RemoveCodeVerifier);
                 self.emit(Output::Emit(Change::Session(Box::new(AuthStateChange {
                     event: AuthChangeEvent::SignedOut,
                     session: None,
+                    sign_out_reason: Some(sign_out_reason),
                 }))));
             }
             TokenKind::OAuthGrant => self.emit(Output::Emit(Change::GrantRevoked(reason))),
@@ -412,7 +418,12 @@ impl TokenMachine {
         match self.kind {
             TokenKind::UserSession => {
                 self.commit_tokens(None);
-                self.emit_cleared(RevokedReason::Explicit);
+                self.emit(Output::RemoveCodeVerifier);
+                self.emit(Output::Emit(Change::Session(Box::new(AuthStateChange {
+                    event: AuthChangeEvent::SignedOut,
+                    session: None,
+                    sign_out_reason: Some(crate::types::SignOutReason::SessionExpired),
+                }))));
                 err
             }
             TokenKind::OAuthGrant => {

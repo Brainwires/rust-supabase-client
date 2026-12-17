@@ -377,6 +377,7 @@ mod tests {
                 status,
                 message,
                 code,
+                ..
             } => {
                 assert_eq!(*status, 400);
                 assert_eq!(message, "Constraint violation");

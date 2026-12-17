@@ -60,6 +60,8 @@ pub mod platform;
 /// The [`SupabaseResponse`] wrapper returned by queries.
 pub mod response;
 pub mod retry;
+/// W3C Trace Context propagation, origination, URL redaction, and optional OpenTelemetry.
+pub mod trace;
 /// Dynamic row values and conversions from database/JSON data.
 pub mod value;
 
@@ -74,6 +76,7 @@ pub use extensions::{Extension, Extensions};
 pub use http::HttpClient;
 pub use response::SupabaseResponse;
 pub use retry::RetryConfig;
+pub use trace::{with_trace_context, TraceContext, TracePropagationConfig};
 pub use value::Row;
 
 #[doc(hidden)]

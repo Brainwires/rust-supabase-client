@@ -127,6 +127,10 @@ impl AuthClientInner {
         format!("{}-code-verifier", self.storage_key)
     }
 
+    fn code_verifier_flows_key(&self) -> String {
+        format!("{}-code-verifier-flows", self.storage_key)
+    }
+
     /// Remove the stored PKCE verifier (best effort).
     async fn discard_code_verifier(&self) {
         if let Err(err) = self.storage.remove_item(&self.code_verifier_key()).await {
@@ -180,10 +184,12 @@ impl TokenIo for AuthClientInner {
     fn remove_code_verifier(&self) -> IoFuture<()> {
         let storage = self.storage.clone();
         let key = self.code_verifier_key();
+        let flows_key = self.code_verifier_flows_key();
         Box::pin(async move {
             if let Err(err) = storage.remove_item(&key).await {
                 tracing::warn!(error = %err, "failed to remove PKCE code verifier from storage");
             }
+            let _ = storage.remove_item(&flows_key).await;
         })
     }
 
@@ -1129,7 +1135,7 @@ impl AuthClient {
         add_captcha(&mut body, params.captcha_token.as_deref());
 
         let mut url = self.fixed_url(&["signup"]);
-        let mut pkce = false;
+        let mut pkce = None;
         if params.email.is_some() {
             if let Some(redirect) = &params.email_redirect_to {
                 url.query_pairs_mut().append_pair("redirect_to", redirect);
@@ -1277,7 +1283,7 @@ impl AuthClient {
         add_captcha(&mut body, params.captcha_token.as_deref());
 
         let mut url = self.fixed_url(&["otp"]);
-        let mut pkce = false;
+        let mut pkce = None;
         if params.email.is_some() {
             if let Some(redirect) = &params.email_redirect_to {
                 url.query_pairs_mut().append_pair("redirect_to", redirect);
@@ -1390,9 +1396,10 @@ impl AuthClient {
     ///
     /// Returns the URL to redirect the user to. This does not make a network
     /// request. In the PKCE flow it generates a code challenge, stores the
-    /// verifier in the [`SessionStore`] and adds `code_challenge` /
-    /// `code_challenge_method` to the URL; the redirect then carries a `code`
-    /// for [`exchange_code_for_session`](Self::exchange_code_for_session).
+    /// verifier in a bounded concurrent flow slot in the [`SessionStore`] and
+    /// adds `code_challenge` / `code_challenge_method` to the URL; the redirect
+    /// then carries a `code` for
+    /// [`exchange_code_for_session`](Self::exchange_code_for_session).
     ///
     /// Mirrors `supabase.auth.signInWithOAuth({ provider, options })`.
     pub async fn get_oauth_sign_in_url(
@@ -1401,6 +1408,21 @@ impl AuthClient {
         redirect_to: Option<&str>,
         scopes: Option<&str>,
     ) -> Result<String, AuthError> {
+        self.get_oauth_sign_in_url_with_flow(provider, redirect_to, scopes)
+            .await
+            .map(|r| r.url)
+    }
+
+    /// Like [`get_oauth_sign_in_url`](Self::get_oauth_sign_in_url), also
+    /// returning the generated PKCE `flow_id` (`auth.sign_in.concurrent_pkce_flows`)
+    /// so multiple concurrent OAuth flows can be exchanged independently via
+    /// [`exchange_code_for_session_with_flow`](Self::exchange_code_for_session_with_flow).
+    pub async fn get_oauth_sign_in_url_with_flow(
+        &self,
+        provider: OAuthProvider,
+        redirect_to: Option<&str>,
+        scopes: Option<&str>,
+    ) -> Result<OAuthFlowUrl, AuthError> {
         let mut url = self.fixed_url(&["authorize"]);
         url.query_pairs_mut()
             .append_pair("provider", &provider.to_string());
@@ -1411,17 +1433,19 @@ impl AuthClient {
         if let Some(scopes) = scopes {
             url.query_pairs_mut().append_pair("scopes", scopes);
         }
-        self.add_pkce_to_url(&mut url, false).await?;
+        let flow_id = self.add_pkce_to_url_with_flow(&mut url, false).await?;
 
-        Ok(url.to_string())
+        Ok(OAuthFlowUrl {
+            url: url.to_string(),
+            flow_id,
+        })
     }
 
     /// Exchange an auth code (from the PKCE flow) for a session.
     ///
     /// Mirrors `supabase.auth.exchangeCodeForSession(authCode)`. When
-    /// `code_verifier` is `None` the verifier stored by the method that
-    /// started the flow is used and removed from the [`SessionStore`]
-    /// afterwards; in the PKCE flow it is an error
+    /// `code_verifier` is `None` the most recently started flow's verifier is
+    /// popped from the [`SessionStore`]; in the PKCE flow it is an error
     /// ([`AuthError::PkceVerifierMissing`]) for none to be there.
     /// Stores the session and emits `SignedIn`, or `PasswordRecovery` when
     /// the flow was started by [`reset_password_for_email`](Self::reset_password_for_email).
@@ -1431,26 +1455,72 @@ impl AuthClient {
         code: &str,
         code_verifier: Option<&str>,
     ) -> Result<Session, AuthError> {
+        self.exchange_code_for_session_with_flow(code, code_verifier, None)
+            .await
+    }
+
+    /// Like [`exchange_code_for_session`](Self::exchange_code_for_session),
+    /// accepting an optional `flow_id` returned by
+    /// [`get_oauth_sign_in_url_with_flow`](Self::get_oauth_sign_in_url_with_flow)
+    /// to consume that exact concurrent PKCE flow without disturbing sibling
+    /// flows in storage.
+    #[tracing::instrument(name = "auth.exchange_code_for_session_with_flow", skip_all)]
+    pub async fn exchange_code_for_session_with_flow(
+        &self,
+        code: &str,
+        code_verifier: Option<&str>,
+        flow_id: Option<&str>,
+    ) -> Result<Session, AuthError> {
         let mut recovery = false;
-        let mut from_store = false;
         let verifier = match code_verifier {
             Some(v) => Some(v.to_string()),
-            None => {
-                let stored = self
-                    .inner
-                    .storage
-                    .get_item(&self.inner.code_verifier_key())
-                    .await?;
-                stored.and_then(|stored| {
-                    from_store = true;
-                    let (verifier, suffix) = match stored.split_once('/') {
-                        Some((v, s)) => (v, Some(s)),
-                        None => (stored.as_str(), None),
-                    };
-                    recovery = suffix == Some(PKCE_RECOVERY_SUFFIX);
-                    Some(verifier.to_string()).filter(|v| !v.is_empty())
-                })
-            }
+            None => match flow_id {
+                Some(id) => {
+                    let flows_key = self.inner.code_verifier_flows_key();
+                    let stored = self.inner.storage.get_item(&flows_key).await?;
+                    match stored {
+                        Some(raw) => {
+                            let mut slots = crate::pkce::PkceSlotStore::parse(&raw);
+                            if let Some(entry) = slots.take(Some(id)) {
+                                match slots.encode() {
+                                    Some(encoded) => {
+                                        let _ =
+                                            self.inner.storage.set_item(&flows_key, &encoded).await;
+                                    }
+                                    None => {
+                                        let _ = self.inner.storage.remove_item(&flows_key).await;
+                                    }
+                                }
+                                recovery = entry.recovery;
+                                Some(entry.verifier).filter(|v| !v.is_empty())
+                            } else {
+                                None
+                            }
+                        }
+                        None => None,
+                    }
+                }
+                None => {
+                    let stored = self
+                        .inner
+                        .storage
+                        .get_item(&self.inner.code_verifier_key())
+                        .await?;
+                    let extracted = stored.and_then(|stored| {
+                        let (verifier, suffix) = match stored.split_once('/') {
+                            Some((v, s)) => (v, Some(s)),
+                            None => (stored.as_str(), None),
+                        };
+                        recovery = suffix == Some(PKCE_RECOVERY_SUFFIX);
+                        Some(verifier.to_string()).filter(|v| !v.is_empty())
+                    });
+                    if extracted.is_some() {
+                        // Single-use verifier whatever the outcome.
+                        self.inner.discard_code_verifier().await;
+                    }
+                    extracted
+                }
+            },
         };
         if verifier.is_none() && self.inner.flow_type == FlowType::Pkce {
             return Err(AuthError::PkceVerifierMissing);
@@ -1462,16 +1532,8 @@ impl AuthClient {
         }
 
         let url = self.fixed_url_with_query(&["token"], &[("grant_type", "pkce")]);
-        let result = async {
-            let resp = self.inner.http.post(url).json(&body).send().await?;
-            self.handle_session_response(resp).await
-        }
-        .await;
-        // Like supabase-js: the verifier is single-use whatever the outcome.
-        if from_store {
-            self.inner.discard_code_verifier().await;
-        }
-        let session = result?;
+        let resp = self.inner.http.post(url).json(&body).send().await?;
+        let session = self.handle_session_response(resp).await?;
         let event = if recovery {
             AuthChangeEvent::PasswordRecovery
         } else {
@@ -1581,7 +1643,7 @@ impl AuthClient {
         let pkce = if params.email.is_some() {
             self.add_pkce_to_body(&mut body, false).await?
         } else {
-            false
+            None
         };
         let result = async {
             let resp = self
@@ -1923,7 +1985,7 @@ impl AuthClient {
         let caller_challenge = params.code_challenge.is_some();
         let mut body = serde_json::to_value(&params)?;
         let pkce = if caller_challenge {
-            false
+            None
         } else {
             self.add_pkce_to_body(&mut body, false).await?
         };
@@ -2803,66 +2865,111 @@ impl AuthClient {
 
     // ─── Internal Helpers ──────────────────────────────────────
 
-    /// In the PKCE flow: generate a pair, store the verifier (suffixed with
-    /// `/recovery` for password recovery) and return the challenge.
-    async fn new_pkce_challenge(&self, recovery: bool) -> Result<Option<String>, AuthError> {
+    /// In the PKCE flow: generate a pair, store the plain-string verifier under
+    /// `<storage_key>-code-verifier` (for `@supabase/ssr` / `supabase-js`
+    /// compatibility) AND insert a keyed entry into the bounded concurrent
+    /// PKCE slot store under `<storage_key>-code-verifier-flows`.
+    async fn new_pkce_challenge(
+        &self,
+        recovery: bool,
+    ) -> Result<Option<(String, String)>, AuthError> {
         if self.inner.flow_type != FlowType::Pkce {
             return Ok(None);
         }
         let pair = Self::generate_pkce_pair();
-        let stored = if recovery {
+        let stored_single = if recovery {
             format!("{}/{}", pair.verifier.as_str(), PKCE_RECOVERY_SUFFIX)
         } else {
             pair.verifier.0.clone()
         };
         self.inner
             .storage
-            .set_item(&self.inner.code_verifier_key(), &stored)
+            .set_item(&self.inner.code_verifier_key(), &stored_single)
             .await?;
-        Ok(Some(pair.challenge.0))
+
+        let flow_id = crate::pkce::generate_flow_id();
+        let flows_key = self.inner.code_verifier_flows_key();
+        let mut slots = self
+            .inner
+            .storage
+            .get_item(&flows_key)
+            .await?
+            .map(|raw| crate::pkce::PkceSlotStore::parse(&raw))
+            .unwrap_or_default();
+        slots.insert(flow_id.clone(), pair.verifier.0.clone(), recovery);
+        if let Some(encoded) = slots.encode() {
+            self.inner.storage.set_item(&flows_key, &encoded).await?;
+        }
+        Ok(Some((flow_id, pair.challenge.0)))
     }
 
     /// Add `code_challenge` / `code_challenge_method` to a JSON body in the
-    /// PKCE flow. Returns whether a verifier was stored.
+    /// PKCE flow. Returns the created `flow_id` if a verifier was stored.
     async fn add_pkce_to_body(
         &self,
         body: &mut JsonValue,
         recovery: bool,
-    ) -> Result<bool, AuthError> {
+    ) -> Result<Option<String>, AuthError> {
         match self.new_pkce_challenge(recovery).await? {
-            Some(challenge) => {
+            Some((flow_id, challenge)) => {
                 body["code_challenge"] = json!(challenge);
                 body["code_challenge_method"] = json!(PKCE_CHALLENGE_METHOD);
-                Ok(true)
+                Ok(Some(flow_id))
             }
-            None => Ok(false),
+            None => Ok(None),
         }
     }
 
     /// Add `code_challenge` / `code_challenge_method` to a URL's query in the
-    /// PKCE flow. Returns whether a verifier was stored.
-    async fn add_pkce_to_url(&self, url: &mut Url, recovery: bool) -> Result<bool, AuthError> {
+    /// PKCE flow. Returns the created `flow_id` if a verifier was stored.
+    async fn add_pkce_to_url_with_flow(
+        &self,
+        url: &mut Url,
+        recovery: bool,
+    ) -> Result<Option<String>, AuthError> {
         match self.new_pkce_challenge(recovery).await? {
-            Some(challenge) => {
+            Some((flow_id, challenge)) => {
                 url.query_pairs_mut()
                     .append_pair("code_challenge", &challenge)
                     .append_pair("code_challenge_method", PKCE_CHALLENGE_METHOD);
-                Ok(true)
+                Ok(Some(flow_id))
             }
-            None => Ok(false),
+            None => Ok(None),
         }
     }
 
-    /// Drop the stored verifier again if the request that started the PKCE
-    /// flow failed (like supabase-js), so a stale verifier cannot shadow the
-    /// next flow's.
+    /// Add `code_challenge` / `code_challenge_method` to a URL's query in the
+    /// PKCE flow. Returns the created `flow_id` if a verifier was stored.
+    async fn add_pkce_to_url(
+        &self,
+        url: &mut Url,
+        recovery: bool,
+    ) -> Result<Option<String>, AuthError> {
+        self.add_pkce_to_url_with_flow(url, recovery).await
+    }
+
+    /// Drop the stored verifier if the request that started that PKCE flow
+    /// failed, preserving any other concurrent flows in the companion slot map.
     async fn finish_pkce_request<T>(
         &self,
-        pkce_started: bool,
+        pkce_flow_id: Option<String>,
         result: Result<T, AuthError>,
     ) -> Result<T, AuthError> {
-        if pkce_started && result.is_err() {
+        if let (Some(flow_id), true) = (pkce_flow_id, result.is_err()) {
             self.inner.discard_code_verifier().await;
+            let flows_key = self.inner.code_verifier_flows_key();
+            if let Ok(Some(raw)) = self.inner.storage.get_item(&flows_key).await {
+                let mut slots = crate::pkce::PkceSlotStore::parse(&raw);
+                slots.remove_flow(&flow_id);
+                match slots.encode() {
+                    Some(encoded) => {
+                        let _ = self.inner.storage.set_item(&flows_key, &encoded).await;
+                    }
+                    None => {
+                        let _ = self.inner.storage.remove_item(&flows_key).await;
+                    }
+                }
+            }
         }
         result
     }
@@ -2961,6 +3068,28 @@ impl AuthClient {
             fill_expires_at(session);
         }
         Ok(body)
+    }
+
+    pub(crate) async fn store_session_pub(&self, session: &Session, event: AuthChangeEvent) {
+        self.store_session(session, event).await;
+    }
+
+    pub(crate) async fn handle_session_response_pub(
+        &self,
+        resp: reqwest::Response,
+    ) -> Result<Session, AuthError> {
+        self.handle_session_response(resp).await
+    }
+
+    pub(crate) async fn handle_json_response<T: serde::de::DeserializeOwned>(
+        &self,
+        resp: reqwest::Response,
+    ) -> Result<T, AuthError> {
+        let status = resp.status().as_u16();
+        if status >= 400 {
+            return Err(self.parse_error(status, resp).await);
+        }
+        Ok(resp.json().await?)
     }
 
     async fn handle_session_response(&self, resp: reqwest::Response) -> Result<Session, AuthError> {

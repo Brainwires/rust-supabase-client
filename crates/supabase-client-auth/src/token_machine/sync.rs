@@ -178,9 +178,15 @@ impl TokenMachine {
         }
         if !same || always_emit {
             let session = self.tokens.as_ref().and_then(TokenSet::to_session);
+            let sign_out_reason = if event == AuthChangeEvent::SignedOut {
+                Some(crate::types::SignOutReason::RemoteSync)
+            } else {
+                None
+            };
             self.emit(Output::Emit(Change::Adopted(Box::new(AuthStateChange {
                 event,
                 session,
+                sign_out_reason,
             }))));
         }
         !same

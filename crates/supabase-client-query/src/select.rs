@@ -451,6 +451,7 @@ mod tests {
                 status,
                 message,
                 code,
+                ..
             } => {
                 assert_eq!(*status, 404);
                 assert_eq!(message, "Relation not found");

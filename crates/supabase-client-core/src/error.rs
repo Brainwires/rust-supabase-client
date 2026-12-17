@@ -28,6 +28,8 @@ pub enum SupabaseError {
         message: String,
         /// PostgREST / PostgreSQL error code (e.g. `PGRST116`, `23505`).
         code: Option<String>,
+        /// W3C 32-hex `trace_id` attached to the failed request, if any.
+        trace_id: Option<String>,
     },
 
     /// The HTTP request failed in transport, or the client could not be
@@ -41,6 +43,8 @@ pub enum SupabaseError {
         /// The underlying `reqwest::Error`, when there is one.
         #[source]
         source: Option<BoxError>,
+        /// W3C 32-hex `trace_id` attached to the failed request, if any.
+        trace_id: Option<String>,
     },
 
     /// The query builder was used incorrectly (invalid or missing parts).
@@ -86,6 +90,7 @@ impl SupabaseError {
             status,
             message: message.into(),
             code,
+            trace_id: None,
         }
     }
 
@@ -95,6 +100,26 @@ impl SupabaseError {
             status: None,
             message: msg.into(),
             source: None,
+            trace_id: None,
+        }
+    }
+
+    /// Attach a W3C `trace_id` to a [`PostgRest`](Self::PostgRest) or
+    /// [`Http`](Self::Http) error.
+    pub fn with_trace_id(mut self, id: impl Into<String>) -> Self {
+        let id = Some(id.into());
+        match &mut self {
+            Self::PostgRest { trace_id, .. } | Self::Http { trace_id, .. } => *trace_id = id,
+            _ => {}
+        }
+        self
+    }
+
+    /// The W3C 32-hex `trace_id` associated with the failed request, if any.
+    pub fn trace_id(&self) -> Option<&str> {
+        match self {
+            Self::PostgRest { trace_id, .. } | Self::Http { trace_id, .. } => trace_id.as_deref(),
+            _ => None,
         }
     }
 
@@ -167,6 +192,7 @@ impl From<reqwest::Error> for SupabaseError {
             status: e.status().map(|s| s.as_u16()),
             message: e.to_string(),
             source: Some(Box::new(e)),
+            trace_id: None,
         }
     }
 }
@@ -267,6 +293,7 @@ mod tests {
                 status,
                 message,
                 code,
+                ..
             } => {
                 assert_eq!(status, 404);
                 assert_eq!(message, "not found");
@@ -285,6 +312,7 @@ mod tests {
                 status,
                 message,
                 code,
+                ..
             } => {
                 assert_eq!(status, 500);
                 assert_eq!(message, "server error");
@@ -339,6 +367,7 @@ mod tests {
                     status: Some(502),
                     message: "bad gateway".into(),
                     source: None,
+                    trace_id: None,
                 },
                 Some(502),
                 None,
@@ -386,6 +415,7 @@ mod tests {
                 status,
                 message,
                 source,
+                ..
             } => {
                 assert!(!message.is_empty(), "Error message should not be empty");
                 assert_eq!(*status, None);
@@ -467,6 +497,7 @@ mod tests {
             status: Some(502),
             message: "bad gateway".to_string(),
             source: None,
+            trace_id: None,
         };
         assert_eq!(err.to_string(), "HTTP error (502): bad gateway");
         assert_eq!(err.status(), Some(502));
@@ -496,8 +527,10 @@ mod tests {
             status: 400,
             message: "bad request".to_string(),
             code: Some("PGRST100".to_string()),
+            trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".to_string()),
         };
         assert_eq!(err.to_string(), "PostgREST error (400): bad request");
+        assert_eq!(err.trace_id(), Some("4bf92f3577b34da6a3ce929d0e0e4736"));
     }
 
     // --- StatusCode equality and copy ---

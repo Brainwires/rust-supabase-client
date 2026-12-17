@@ -70,3 +70,13 @@ appears and only standard Lean 4 core axioms (`propext`, `Quot.sound`,
 #print axioms SupabaseFormal.CodegenIdent.sanitizeSnake_non_empty
 #print axioms SupabaseFormal.CodegenIdent.sanitizePascal_non_empty
 #print axioms SupabaseFormal.CodegenIdent.sanitizePascal_never_self
+
+-- Concurrent PKCE Flow Slots & W3C Trace Context (8 theorems)
+#print axioms SupabaseFormal.TraceAndPkce.pkce_insert_bounded
+#print axioms SupabaseFormal.TraceAndPkce.pkce_insert_last_is_new
+#print axioms SupabaseFormal.TraceAndPkce.pkce_consume_removes_target
+#print axioms SupabaseFormal.TraceAndPkce.pkce_consume_preserves_other
+#print axioms SupabaseFormal.TraceAndPkce.traceparent_exact_length
+#print axioms SupabaseFormal.TraceAndPkce.traceparent_prefix_v00
+#print axioms SupabaseFormal.TraceAndPkce.zero_trace_id_rejected
+#print axioms SupabaseFormal.TraceAndPkce.zero_span_id_rejected

@@ -337,6 +337,7 @@ mod tests {
                 status,
                 message,
                 code,
+                ..
             } => {
                 assert_eq!(*status, 403);
                 assert_eq!(message, "Permission denied");

@@ -63,6 +63,14 @@ impl<'a> AdminClient<'a> {
         self.service_role_key.unwrap_or(self.auth.api_key())
     }
 
+    pub(crate) fn auth_client(&self) -> &AuthClient {
+        self.auth
+    }
+
+    pub(crate) fn admin_bearer_token(&self) -> &str {
+        self.bearer_token()
+    }
+
     /// List all users (paginated).
     ///
     /// Mirrors `supabase.auth.admin.listUsers({ page, perPage })`.
