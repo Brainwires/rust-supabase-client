@@ -1,0 +1,24 @@
+error[E0277]: the trait bound `Column<Country, i32>: FilterColumn<City, _>` is not satisfied
+  --> tests/ui/fail/wrong_table_column.rs:39:53
+   |
+39 |     let _ = client.from_typed::<City>().select().eq(COUNTRY_ID, 1);
+   |                                                  -- ^^^^^^^^^^ the trait `FilterColumn<City, _>` is not implemented for `Column<Country, i32>`
+   |                                                  |
+   |                                                  required by a bound introduced by this call
+   |
+help: the trait `FilterColumn<City, _>` is not implemented for `Column<Country, i32>`
+      but trait `FilterColumn<Country, _>` is implemented for it
+  --> src/typed_column.rs
+   |
+   | / impl<T, ColTy, Val> FilterColumn<T, Val> for Column<T, ColTy>
+   | | where
+   | |     Val: ColumnValue<ColTy>,
+   | |____________________________^
+   = help: for that trait implementation, expected `Country`, found `City`
+note: required by a bound in `supabase_client_query::Filterable::eq`
+  --> src/filter.rs
+   |
+   | pub trait Filterable: Sized {
+...
+   |     fn eq<V: IntoSqlParam>(mut self, column: impl FilterColumn<Self::Row, V>, value: V) -> Self {
+   |                                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Filterable::eq`

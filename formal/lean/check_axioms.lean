@@ -24,6 +24,9 @@ appears and only standard Lean 4 core axioms (`propext`, `Quot.sound`,
 #print axioms SupabaseFormal.RealtimeMachine.deferred_disconnect_enters_disconnected
 #print axioms SupabaseFormal.RealtimeMachine.set_auth_overrides_session
 #print axioms SupabaseFormal.RealtimeMachine.signed_out_falls_back_to_api_key
+#print axioms SupabaseFormal.RealtimeMachine.effective_join_timeout_ge_base
+#print axioms SupabaseFormal.RealtimeMachine.effective_join_timeout_wait_adds_budget
+#print axioms SupabaseFormal.RealtimeMachine.effective_join_timeout_disabled_identity
 
 -- Auth Redirect URL Precedence & Commit Guard (7 theorems)
 #print axioms SupabaseFormal.AuthRedirect.implicit_blocked_by_default
@@ -80,3 +83,4 @@ appears and only standard Lean 4 core axioms (`propext`, `Quot.sound`,
 #print axioms SupabaseFormal.TraceAndPkce.traceparent_prefix_v00
 #print axioms SupabaseFormal.TraceAndPkce.zero_trace_id_rejected
 #print axioms SupabaseFormal.TraceAndPkce.zero_span_id_rejected
+#print axioms SupabaseFormal.TraceAndPkce.sign_out_reason_iff_signed_out

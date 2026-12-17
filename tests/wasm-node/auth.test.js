@@ -740,4 +740,43 @@ describe('Auth parity methods (updateUser, verifyOtp, exchangeCodeForSession, op
     client.free();
     await m.close();
   });
+
+  it('refreshSession and handleRedirectUrl cover refresh and redirect outcomes', async () => {
+    const m = await createMockServer(API_KEY);
+    const refreshedSession = {
+      ...MOCK_SESSION,
+      access_token: 'refreshed-access-token',
+      refresh_token: 'refreshed-refresh-token',
+    };
+    m.setResponse('POST', '/auth/v1/token', (req, res) => {
+      const body = req.url.includes('grant_type=refresh_token') ? refreshedSession : MOCK_SESSION;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(body));
+    });
+
+    const client = WasmSupabaseClient.withOptions(m.url, API_KEY, {
+      auth: { flowType: 'pkce' },
+    });
+    const auth = client.auth();
+    try {
+      await auth.signInWithPassword('test@example.com', 'password123');
+      const refreshed = await auth.refreshSession();
+      assert.equal(refreshed.access_token, 'refreshed-access-token');
+      assert.equal(client.getAccessToken(), 'refreshed-access-token');
+
+      // Non-auth URL -> not_auth_redirect
+      const ignored = await auth.handleRedirectUrl('https://app.example.com/about');
+      assert.equal(ignored.outcome, 'not_auth_redirect');
+
+      // PKCE redirect URL -> exchanges code for session
+      await auth.getOAuthUrl('github');
+      const pkce = await auth.handleRedirectUrl('https://app.example.com/cb?code=cb-code-1');
+      assert.equal(pkce.outcome, 'session');
+      assert.equal(pkce.session.access_token, MOCK_SESSION.access_token);
+    } finally {
+      auth.free();
+      client.free();
+      await m.close();
+    }
+  });
 });

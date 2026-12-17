@@ -95,5 +95,7 @@ mod tests {
             OrderByDirection::DescNullsLast.as_graphql_literal(),
             "DescNullsLast"
         );
+        let e = OrderByEntry::new("id", OrderByDirection::DescNullsLast);
+        assert_eq!(e.to_value(), json!({"id": "DescNullsLast"}));
     }
 }

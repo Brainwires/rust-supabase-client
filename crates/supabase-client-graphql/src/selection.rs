@@ -86,3 +86,23 @@ impl From<String> for Field {
         Field::new(name)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_constructors_conversions_and_name() {
+        let scalar: Field = "id".into();
+        assert_eq!(scalar.name(), "id");
+        assert_eq!(scalar, Field::from(String::from("id")));
+
+        let obj = Field::object("author", vec![Field::new("id"), Field::new("name")]);
+        assert_eq!(obj.name(), "author");
+        assert!(matches!(obj.kind, FieldKind::Object(ref v) if v.len() == 2));
+
+        let conn = Field::collection("comments", vec![Field::new("body")]);
+        assert_eq!(conn.name(), "comments");
+        assert!(matches!(conn.kind, FieldKind::Connection(ref v) if v.len() == 1));
+    }
+}

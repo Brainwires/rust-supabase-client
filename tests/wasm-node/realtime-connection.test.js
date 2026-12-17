@@ -250,4 +250,44 @@ describe('Realtime client against a Phoenix server', () => {
       await httpMock.close();
     }
   });
+
+  it('postgresChangesOptions, onSystem, notifyForeground, and notifyNetworkAvailable work end-to-end', async () => {
+    const sysPayloads = [];
+    const ch = await realtime
+      .channel('room-pg-wait', {
+        config: {
+          postgresChangesOptions: { wait: true, timeout: 7500 },
+        },
+      })
+      .onPostgresChanges({ event: 'INSERT', schema: 'public', table: 'todos' }, () => {})
+      .onSystem((payload) => sysPayloads.push(payload))
+      .subscribe();
+
+    const conn = await mock.nextConnection(0);
+    const joinFrame = await mock.nextFrame(
+      (m) => m.event === 'phx_join' && m.topic === 'realtime:room-pg-wait',
+    );
+    assert.deepEqual(joinFrame.msg.payload.config.postgres_changes_options, {
+      wait: true,
+      timeout: 7500,
+    });
+
+    // Push a system frame and verify onSystem callback fires.
+    mock.push(conn, {
+      topic: 'realtime:room-pg-wait',
+      event: 'system',
+      payload: { status: 'ok', message: 'Subscribed to PostgreSQL' },
+      ref: null,
+      join_ref: joinFrame.msg.join_ref ?? joinFrame.msg.ref,
+    });
+    await until('onSystem callback fired', () => sysPayloads.length === 1);
+    assert.equal(sysPayloads[0].status, 'ok');
+
+    // Lifecycle wake hints do not throw and are callable on a live client.
+    await realtime.notifyForeground();
+    await realtime.notifyNetworkAvailable();
+
+    await ch.unsubscribe();
+    ch.free();
+  });
 });

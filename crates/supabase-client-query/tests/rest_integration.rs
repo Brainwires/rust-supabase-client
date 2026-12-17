@@ -774,3 +774,68 @@ async fn rest_invalid_global_authorization_is_rejected() {
         "rpc with an invalid global Authorization must fail"
     );
 }
+
+#[tokio::test]
+#[serial]
+async fn rest_openapi_spec_strip_nulls_max_affected_and_server_time() {
+    let client = create_client();
+    reset_data(&client).await;
+
+    // 1. Live PostgREST OpenAPI spec
+    let spec = client
+        .openapi_spec()
+        .schema("public")
+        .execute()
+        .await
+        .expect("openapi_spec failed");
+    assert!(
+        spec.get("definitions").is_some() || spec.get("components").is_some(),
+        "expected OpenAPI definitions/components, got {spec}"
+    );
+
+    // 2. strip_nulls() omits null columns from returned JSON rows
+    let stripped = client
+        .from("cities")
+        .select("id,name,metadata")
+        .strip_nulls()
+        .execute()
+        .await
+        .into_result()
+        .expect("strip_nulls select failed");
+    assert!(!stripped.is_empty());
+    for row in &stripped {
+        if let Some(v) = row.get("metadata") {
+            assert!(!v.is_null(), "strip_nulls must omit null values");
+        }
+    }
+
+    // 3. max_affected() rejects a mutation exceeding the limit (with rollback to keep clean)
+    let too_many = client
+        .from("cities")
+        .update(supabase_client_core::row![("is_capital", false)])
+        .gt("id", 0)
+        .max_affected(1)
+        .rollback()
+        .execute()
+        .await;
+    assert!(
+        !too_many.is_ok(),
+        "max_affected(1) on 5 rows must be rejected by PostgREST"
+    );
+
+    // 4. ServerTime::Now serializes as Postgres special literal "now"
+    let now_val =
+        serde_json::to_value(supabase_client_query::ServerTime::<time::OffsetDateTime>::Now)
+            .unwrap();
+    let updated = client
+        .from("cities")
+        .update(supabase_client_core::row![("created_at", now_val)])
+        .eq("name", "Auckland")
+        .select()
+        .single()
+        .execute()
+        .await
+        .into_single()
+        .expect("ServerTime::Now update failed");
+    assert!(updated.get("created_at").is_some_and(|v| !v.is_null()));
+}

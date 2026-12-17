@@ -258,4 +258,76 @@ describe('Fluent PostgREST query builder (from + rpc)', () => {
 
     client.free();
   });
+
+  it('covers remaining PostgREST filters, modifiers, and openapiSpec()', async () => {
+    const m = await createMockServer(API_KEY);
+    m.setResponse('GET', '/rest/v1/', (req, res) => {
+      if (req.url === '/rest/v1/' && req.headers['accept'] === 'application/openapi+json') {
+        res.writeHead(200, { 'Content-Type': 'application/openapi+json' });
+        res.end(JSON.stringify({ swagger: '2.0', definitions: { items: {} } }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(MOCK_ROWS));
+    });
+    m.setResponse('PATCH', '/rest/v1/', { status: 200, body: MOCK_ROWS });
+
+    const client = new WasmSupabaseClient(m.url, API_KEY);
+    try {
+      // openapiSpec() with explicit schema
+      const spec = await client.openapiSpec('public');
+      assert.equal(spec.swagger, '2.0');
+      const specReq = m.requestLog.find((r) => r.path === '/rest/v1/');
+      assert.equal(specReq.headers['accept'], 'application/openapi+json');
+      assert.equal(specReq.headers['accept-profile'], 'public');
+
+      // Remaining filter operators & modifiers on select()
+      m.requestLog.length = 0;
+      await client
+        .from('articles')
+        .select('*')
+        .contains('tags', ['rust', 'wasm'])
+        .containedBy('tags', ['rust', 'wasm', 'db'])
+        .overlaps('tags', ['rust'])
+        .ilike('title', '%supa%')
+        .regex('slug', '^[a-z]+$')
+        .regexIcase('code', '^ab')
+        .notIn('status', ['deleted', 'spam'])
+        .textSearch('body', 'postgres', { type: 'websearch', config: 'english' })
+        .range(10, 19)
+        .stripNulls()
+        .noRetry()
+        .execute();
+
+      const qReq = m.requestLog.find((r) => r.path === '/rest/v1/articles');
+      assert.ok(qReq);
+      assert.match(qReq.query, /tags=cs\./);
+      assert.match(qReq.query, /tags=cd\./);
+      assert.match(qReq.query, /tags=ov\./);
+      assert.match(qReq.query, /title=ilike\./);
+      assert.match(qReq.query, /slug=match\./);
+      assert.match(qReq.query, /code=imatch\./);
+      assert.match(qReq.query, /status=not\.in\./);
+      assert.match(qReq.query, /body=wfts\(english\)\./);
+      assert.equal(qReq.headers['range'], '10-19');
+      assert.match(qReq.headers['accept'], /nulls=stripped/);
+
+      // rollback() and maxAffected() on update()
+      m.requestLog.length = 0;
+      await client
+        .from('articles')
+        .update({ published: true })
+        .eq('id', 1)
+        .rollback()
+        .maxAffected(3)
+        .execute();
+      const uReq = m.requestLog.find((r) => r.method === 'PATCH' && r.path === '/rest/v1/articles');
+      assert.ok(uReq);
+      assert.match(uReq.headers['prefer'], /tx=rollback/);
+      assert.match(uReq.headers['prefer'], /max-affected=3/);
+    } finally {
+      client.free();
+      await m.close();
+    }
+  });
 });

@@ -1,3 +1,5 @@
+[workspace]
+
 [package]
 name = "dioxus-fullstack-example"
 version = "0.1.0"
@@ -10,6 +12,7 @@ web = ["dioxus/web", "supabase-client-ssr/dioxus"]
 
 [dependencies]
 dioxus = { version = "0.7", features = ["fullstack"] }
+http = "1"
 serde = { version = "1", features = ["derive"] }
-supabase-client-sdk = { version = "0.8", features = ["query", "auth"] }
-supabase-client-ssr = { version = "0.8", features = ["dioxus"] }
+supabase-client-sdk = { version = "1", features = ["query", "auth"] }
+supabase-client-ssr = { version = "1", features = ["dioxus"] }

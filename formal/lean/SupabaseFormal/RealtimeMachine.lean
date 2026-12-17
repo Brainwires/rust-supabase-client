@@ -313,4 +313,31 @@ theorem signed_out_falls_back_to_api_key (apiKey : String) :
     managedToken none .signedOut apiKey = some apiKey := by
   rfl
 
+/-! ## 6. Postgres Changes Wait Join-Timeout Extension (`#39`, `machine/channel.rs`) -/
+
+/-- Exact mirror of `postgres_changes_wait` join-timeout extension in `machine/channel.rs`:
+    when `pgWait = true`, the join timeout grows by the server wait budget `waitMs`. -/
+def effectiveJoinTimeout (baseMs : Nat) (pgWait : Bool) (waitMs : Nat) : Nat :=
+  if pgWait then baseMs + waitMs else baseMs
+
+/-- **Theorem 14**: Enabling or disabling `postgres_changes_wait` NEVER shortens
+    the channel's join timeout below `baseMs`. -/
+theorem effective_join_timeout_ge_base (baseMs : Nat) (pgWait : Bool) (waitMs : Nat) :
+    baseMs ≤ effectiveJoinTimeout baseMs pgWait waitMs := by
+  cases pgWait with
+  | false => exact Nat.le_refl baseMs
+  | true => exact Nat.le_add_right baseMs waitMs
+
+/-- **Theorem 15**: With `postgres_changes_wait = true`, the effective join
+    timeout equals `baseMs + waitMs`. -/
+theorem effective_join_timeout_wait_adds_budget (baseMs waitMs : Nat) :
+    effectiveJoinTimeout baseMs true waitMs = baseMs + waitMs := by
+  rfl
+
+/-- **Theorem 16**: With `postgres_changes_wait = false`, the join timeout is
+    strictly `baseMs` regardless of `waitMs`. -/
+theorem effective_join_timeout_disabled_identity (baseMs waitMs : Nat) :
+    effectiveJoinTimeout baseMs false waitMs = baseMs := by
+  rfl
+
 end SupabaseFormal.RealtimeMachine

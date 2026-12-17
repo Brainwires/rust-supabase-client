@@ -427,4 +427,21 @@ describe('Storage files', () => {
     const gzReq = find('POST', '/storage/v1/object/avatars/data.json.gz');
     assert.equal(gzReq.headers['content-encoding'], 'gzip');
   });
+
+  it('purgeProjectCache() and removeVersion() send the expected requests', async () => {
+    const storage = client.storage();
+    mock.setResponse('DELETE', '/storage/v1/cdn', { status: 200, body: { message: 'purged' } });
+    await storage.purgeProjectCache({ transformations: true });
+    const purgeReq = find('DELETE', '/storage/v1/cdn');
+    assert.ok(purgeReq, 'DELETE /storage/v1/cdn sent');
+    assert.match(purgeReq.query, /transformations=true/);
+    storage.free();
+
+    mock.setResponse('DELETE', '/storage/v1/object/avatars', { status: 200, body: MOCK_FILES });
+    const removed = await bucket.removeVersion('a.txt', 'ver-42');
+    assert.deepEqual(removed, MOCK_FILES);
+    const rmReq = find('DELETE', '/storage/v1/object/avatars');
+    assert.ok(rmReq);
+    assert.equal(rmReq.body.includes('ver-42'), true);
+  });
 });

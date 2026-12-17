@@ -1,11 +1,11 @@
 .PHONY: test coverage coverage-html coverage-lcov coverage-summary clean-coverage \
-       wasm wasm-web wasm-node clean-wasm wasm-test wasm-test-deps wasm-test-only wasm-test-machine \
+       wasm wasm-web wasm-node clean-wasm wasm-test wasm-test-deps wasm-test-only wasm-test-core wasm-test-machine \
        wasm-test-realtime-transport \
        wasm-test-auth-machine wasm-test-browser test-machine-proptest test-auth-machine-proptest \
        ci-offline fmt-check clippy clippy-wasm test-offline test-offline-integration docs \
        lean coverage-ci deny audit \
        live live-build live-test live-auth live-functions live-realtime live-storage \
-       live-query live-sdk
+       live-query live-sdk live-codegen live-ssr live-graphql
 
 # Common coverage flags: exclude WASM + derive crates, ignore platform.rs WASM branches
 COV_FLAGS = --workspace \
@@ -20,7 +20,7 @@ test:
 # lcov for CI: offline tests only (unit + wiremock; no Supabase stack).
 # derive_table and derive_ui are not listed: the derive crate is excluded
 # from coverage. Fails when line coverage drops below COV_FAIL_UNDER_LINES.
-COV_FAIL_UNDER_LINES = 90
+COV_FAIL_UNDER_LINES = 93
 coverage-ci:
 	@mkdir -p coverage
 	cargo llvm-cov $(COV_FLAGS) --all-features --locked \
@@ -89,6 +89,11 @@ wasm-test-only: wasm-test-deps
 # WASM_BINDGEN_TEST_RUNNER at one. Plain `cargo test` (not wasm-pack), so the
 # native-only integration suites are not built for wasm32.
 WASM_BINDGEN_TEST_RUNNER ?= wasm-bindgen-test-runner
+wasm-test-core:
+	CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$(WASM_BINDGEN_TEST_RUNNER) \
+		cargo test --locked --target wasm32-unknown-unknown \
+		-p supabase-client-core --lib trace
+
 wasm-test-machine:
 	CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$(WASM_BINDGEN_TEST_RUNNER) \
 		cargo test --locked --target wasm32-unknown-unknown \
@@ -144,7 +149,7 @@ clean-wasm:
 # Offline integration tests: wiremock / in-process servers, no Supabase stack.
 OFFLINE_TESTS = --test session_token --test security_regressions \
 	--test wiremock_tests --test protocol_regressions --test derive_table \
-	--test offline --test derive_ui --test hardening --test oauth_grant
+	--test offline --test derive_ui --test typed_column_ui --test hardening --test oauth_grant
 
 # Everything the offline CI jobs check (fmt, clippy, clippy wasm32, tests, docs).
 ci-offline: fmt-check clippy clippy-wasm test-offline docs
@@ -219,12 +224,14 @@ live:
 
 live-build:
 	cargo test --locked --no-run -p supabase-client-auth -p supabase-client-functions \
-		-p supabase-client-realtime -p supabase-client-storage --test integration
+		-p supabase-client-realtime -p supabase-client-storage -p supabase-client-ssr \
+		-p supabase-client-graphql --test integration
+	cargo test --locked --no-run -p supabase-client-codegen --features postgres --test integration
 	cargo test --locked --no-run -p supabase-client-query --test rest_integration
 	cargo test --locked --no-run -p supabase-client-sdk --features direct-sql --test integration
 
 # Assumes the stack is already running.
-live-test: live-auth live-functions live-realtime live-storage live-query live-sdk
+live-test: live-auth live-functions live-realtime live-storage live-query live-sdk live-codegen live-ssr live-graphql
 
 live-auth:
 	cargo test --locked -p supabase-client-auth --test integration -- --test-threads=1
@@ -238,3 +245,9 @@ live-query:
 	cargo test --locked -p supabase-client-query --test rest_integration -- --test-threads=1
 live-sdk:
 	cargo test --locked -p supabase-client-sdk --features direct-sql --test integration -- --test-threads=1
+live-codegen:
+	cargo test --locked -p supabase-client-codegen --features postgres --test integration -- --test-threads=1
+live-ssr:
+	cargo test --locked -p supabase-client-ssr --test integration -- --test-threads=1
+live-graphql:
+	cargo test --locked -p supabase-client-graphql --test integration -- --test-threads=1

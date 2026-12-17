@@ -68,6 +68,11 @@ private def handleCommand (tokens : List String) : String :=
           let res := foregroundSignalOpen { timerArmed := t, unacked := u, probeArmed := p }
           s!"{boolBit res.hb.timerArmed} {boolBit res.hb.unacked} {boolBit res.hb.probeArmed} {boolBit res.sentFrame}"
       | _, _, _ => "ERROR bad args"
+  | ["rt-join-timeout", baseS, waitBit, waitS] =>
+      match baseS.toNat?, parseBoolBit waitBit, waitS.toNat? with
+      | some baseMs, some pgWait, some waitMs =>
+          toString (effectiveJoinTimeout baseMs pgWait waitMs)
+      | _, _, _ => "ERROR bad args"
   | ["auth-redirect", feS, fatS, fmS, qeS, qcS, qmS, allowS] =>
       match parseBoolBit feS, parseBoolBit fatS, parseBoolBit fmS,
             parseBoolBit qeS, parseBoolBit qcS, parseBoolBit qmS,

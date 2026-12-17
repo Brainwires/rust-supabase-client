@@ -9,10 +9,10 @@
 | **1. Formal Verification (Lean 4)** | Machine-checked proofs (0 `sorry`, 0 custom axioms) + executable differential oracle (`supabase-oracle`) | `make lean` / [`.github/workflows/formal-lean.yml`](../.github/workflows/formal-lean.yml) | Mathematical soundness of Realtime Sans-IO state transitions, heartbeat/liveness-probe exclusivity, network-wake cooldown non-lengthening, Auth 6-row redirect URL precedence & CSRF gate, refresh commit-guard monotonicity, Storage read-only retry safety, and PostgREST filter quoting — cross-checked directly against the production Rust code. |
 | **2. High-Volume Property Testing & Fuzzing** | `proptest` state-machine oracles (20,000 randomized traces per suite nightly) + arbitrary-JSON frame fuzzers | `make test-machine-proptest`, `make test-auth-machine-proptest` / [`.github/workflows/proptest-nightly.yml`](../.github/workflows/proptest-nightly.yml) | No sequence of commands, drops, timeouts, token rotations, or malformed server frames can violate structural invariants or panic the Realtime or Auth Sans-IO machines. |
 | **3. Mutation Testing** | `cargo-mutants` injects deliberate logic bugs into production code and asserts tests fail | [`.github/workflows/mutants.yml`](../.github/workflows/mutants.yml) | Proves tests actually assert behavior rather than merely executing lines. |
-| **4. Enforced Code Coverage (≥ 90%)** | `cargo-llvm-cov` line coverage gate (`COV_FAIL_UNDER_LINES = 90`) | `make coverage-ci` / [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | Prevents untested code paths from landing silently. |
-| **5. Offline Contract & Security Regressions** | Wiremock HTTP/WS contract tests, `trybuild` compile-fail macro UI tests, doc-tests, and zero-`unsafe` policy | `make ci-offline` | Verifies exact wire headers/queries/bodies, path-traversal & filter-injection rejection, fail-closed auth behavior, secret redaction in `Debug`, and compiling examples. |
-| **6. WASM + Real Headless Browser Suite** | Node.js WASM integration (124+ tests), `wasm32` Sans-IO machine tests, live `web_sys::WebSocket` mock Phoenix tests, and real headless browser tests (`LocalStorageStore`, `BroadcastChannel`, `visibilitychange`) | `make wasm-test`, `make wasm-test-machine`, `make wasm-test-realtime-transport`, `make wasm-test-browser` | Proves identical behavior across native Tokio and `wasm32-unknown-unknown` browser/Node runtimes. |
-| **7. Live Supabase Stack Integration** | End-to-end integration suites against a real local Supabase stack (`supabase start`: PostgreSQL, PostgREST, GoTrue, Realtime, Storage, Edge Functions) | `make live` | Verifies real server interoperability across Auth, Query, Storage, Realtime, Functions, and `direct-sql`. |
+| **4. Enforced Code Coverage (≥ 93%)** | `cargo-llvm-cov` line coverage gate (`COV_FAIL_UNDER_LINES = 93`) + per-crate CI summary table | `make coverage-ci` / [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | Prevents untested code paths from landing silently. |
+| **5. Offline Contract & Security Regressions** | Wiremock HTTP/WS contract tests, OpenTelemetry in-memory span/metric assertions, `trybuild` compile-fail macro & `Column<T, V>` UI tests, starter example compile checks, doc-tests, and zero-`unsafe` policy | `make ci-offline`, `./scripts/check-examples.sh` | Verifies exact wire headers/queries/bodies, path-traversal & filter-injection rejection, fail-closed auth behavior, secret redaction in `Debug` & OTel spans, compile-time column type safety, and compiling examples. |
+| **6. WASM + Real Headless Browser Suite** | Node.js WASM integration (133+ tests covering 100% of JS bindings), `wasm32` core trace & Sans-IO machine tests, live `web_sys::WebSocket` mock Phoenix tests, and real headless Chrome + Firefox browser tests (`LocalStorageStore`, `BroadcastChannel`, `visibilitychange`, `BrowserPasskeyAuthenticator`) | `make wasm-test`, `make wasm-test-core`, `make wasm-test-machine`, `make wasm-test-realtime-transport`, `make wasm-test-browser` | Proves identical behavior across native Tokio and `wasm32-unknown-unknown` browser/Node runtimes. |
+| **7. Live Supabase Stack Integration** | End-to-end integration suites against a real local Supabase stack (`supabase start`: PostgreSQL, PostgREST, GoTrue, Realtime, Storage, Edge Functions, `pg_graphql`) | `make live` | Verifies real server interoperability across Auth, Query, Storage, Realtime, Functions, `direct-sql`, Codegen (PostgreSQL + OpenAPI), SSR, and GraphQL. |
 | **8. Supply Chain, SemVer & Performance** | `cargo-deny` (advisories, licenses, bans), `cargo-semver-checks` (via `release-plz`), and head-to-head Rust vs `@supabase/supabase-js` benchmarks | `make deny`, `./benchmarks/run.sh`, [`.github/workflows/audit.yml`](../.github/workflows/audit.yml) | Prevents vulnerable dependencies, accidental breaking changes, and performance regressions. |
 
 ## Concrete Example: Formal Verification Catching Real Bugs
@@ -25,10 +25,10 @@ On the very first run of the Lean 4 differential oracle (`crates/supabase-client
 # 1. Formatting, native & wasm32 clippy (-D warnings), all offline unit/integration/doc tests, rustdoc (-D warnings)
 make ci-offline
 
-# 2. Machine-checked Lean 4 proofs (34 theorems, 0 sorry) + Rust differential oracle
+# 2. Machine-checked Lean 4 proofs (62 theorems, 0 sorry) + Rust differential oracle
 make lean
 
-# 3. Node.js WASM integration suite (124+ tests)
+# 3. Node.js WASM integration suite (133+ tests)
 make wasm-test && make clean-wasm
 
 # 4. Dependency advisories & license policy

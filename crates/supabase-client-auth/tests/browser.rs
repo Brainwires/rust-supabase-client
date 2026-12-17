@@ -704,3 +704,80 @@ async fn a_dropped_client_receives_nothing_and_nothing_throws() {
     assert_no_page_errors();
     restore_fetch();
 }
+
+// ─── f) BrowserPasskeyAuthenticator (WebAuthn) ───────────────
+
+#[wasm_bindgen(inline_js = r#"
+let origCredsDesc = null;
+let hadOwnCreds = false;
+
+export function mock_webauthn_credentials(createResultJson, getResultJson, rejectGet) {
+  hadOwnCreds = Object.prototype.hasOwnProperty.call(navigator, "credentials");
+  origCredsDesc = Object.getOwnPropertyDescriptor(navigator, "credentials");
+  Object.defineProperty(navigator, "credentials", {
+    configurable: true,
+    value: {
+      create: async (opts) => {
+        if (!opts || !opts.publicKey) throw new Error("missing publicKey");
+        return JSON.parse(createResultJson);
+      },
+      get: async (opts) => {
+        if (!opts || !opts.publicKey) throw new Error("missing publicKey");
+        if (rejectGet) throw new Error("user cancelled");
+        return JSON.parse(getResultJson);
+      },
+    },
+  });
+}
+
+export function restore_webauthn_credentials() {
+  if (hadOwnCreds && origCredsDesc) {
+    Object.defineProperty(navigator, "credentials", origCredsDesc);
+  } else {
+    delete navigator.credentials;
+  }
+}
+"#)]
+extern "C" {
+    fn mock_webauthn_credentials(create_json: &str, get_json: &str, reject_get: bool);
+    fn restore_webauthn_credentials();
+}
+
+#[wasm_bindgen_test]
+async fn browser_passkey_authenticator_create_get_and_rejection() {
+    watch_errors();
+    mock_webauthn_credentials(
+        r#"{"id":"cred-1","type":"public-key","response":{"attestationObject":"att"}}"#,
+        r#"{"id":"cred-1","type":"public-key","response":{"signature":"sig"}}"#,
+        false,
+    );
+
+    let authn = BrowserPasskeyAuthenticator;
+    let created = authn
+        .create_credential(&json!({"challenge": "abc"}))
+        .await
+        .expect("create_credential should succeed");
+    assert_eq!(created["id"], "cred-1");
+    assert_eq!(created["response"]["attestationObject"], "att");
+
+    let assertion = authn
+        .get_assertion(&json!({"challenge": "xyz"}))
+        .await
+        .expect("get_assertion should succeed");
+    assert_eq!(assertion["id"], "cred-1");
+    assert_eq!(assertion["response"]["signature"], "sig");
+
+    // Rejection maps cleanly to AuthError::InvalidConfig without uncaught page errors.
+    mock_webauthn_credentials(r#"{}"#, r#"{}"#, true);
+    let err = authn
+        .get_assertion(&json!({"challenge": "xyz"}))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("rejected"),
+        "expected WebAuthn rejection message, got: {err}"
+    );
+
+    restore_webauthn_credentials();
+    assert_no_page_errors();
+}

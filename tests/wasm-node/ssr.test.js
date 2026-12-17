@@ -120,4 +120,55 @@ describe('SSR cookie helpers & WasmSsrClient', () => {
       ssr.free();
     }
   });
+
+  it('WasmSsrClient verifiedClaims() and handlePkceCallback() work end-to-end', async () => {
+    // 1. verifiedClaims() with HS256-shaped JWT (falls back to GET /auth/v1/user)
+    const b64url = (obj) =>
+      Buffer.from(JSON.stringify(obj))
+        .toString('base64')
+        .replace(/\+/g, '-')
+        .replace(/\//g, '_')
+        .replace(/=+$/, '');
+    const exp = Math.floor(Date.now() / 1000) + 3600;
+    const jwt = `${b64url({ alg: 'HS256', typ: 'JWT' })}.${b64url({
+      sub: MOCK_USER.id,
+      email: MOCK_USER.email,
+      exp,
+    })}.c2ln`;
+    const rawSession = JSON.stringify({ ...MOCK_SESSION, access_token: jwt, expires_at: exp });
+    const cookieHeader = `sb-claims-test=${encodeCookiePayload(rawSession)}`;
+
+    const ssr = new WasmSsrClient(mock.url, API_KEY, cookieHeader, {
+      devLocalhost: true,
+      storageKey: 'sb-claims-test',
+    });
+    try {
+      await ssr.initializeSession();
+      const verified = await ssr.verifiedClaims();
+      assert.equal(verified.claims.email, MOCK_USER.email);
+      assert.equal(verified.header.alg, 'HS256');
+    } finally {
+      ssr.free();
+    }
+
+    // 2. handlePkceCallback() exchanges code using PKCE verifier cookie and sanitizes next
+    const verifierCookie = `sb-cb-test-code-verifier=${encodeCookiePayload(
+      'verifier_secret_123456789012345678901234567890',
+    )}`;
+    const cbSsr = new WasmSsrClient(mock.url, API_KEY, verifierCookie, {
+      devLocalhost: true,
+      storageKey: 'sb-cb-test',
+    });
+    try {
+      const outcome = await cbSsr.handlePkceCallback(
+        { code: 'pkce-code-123', next: 'https://evil.example/steal' },
+        '/dashboard',
+      );
+      assert.equal(outcome.redirectTo, '/dashboard');
+      assert.equal(outcome.session.access_token, MOCK_SESSION.access_token);
+      assert.ok(cbSsr.setCookieHeaders().length >= 1);
+    } finally {
+      cbSsr.free();
+    }
+  });
 });

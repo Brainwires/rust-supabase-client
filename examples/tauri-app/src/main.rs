@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use supabase_client_sdk::auth::OAuthProvider;
 use supabase_client_sdk::prelude::*;
 use tauri::{Manager, State};
 
@@ -15,9 +16,13 @@ struct AppState {
 async fn start_oauth_login(state: State<'_, AppState>, provider: String) -> Result<String, String> {
     let auth = state.supabase.auth().map_err(|e| e.to_string())?;
     // Stores the PKCE verifier inside the OS Keychain via KeyringStore.
-    auth.get_oauth_url(&provider, Some("myapp://auth/callback"))
-        .await
-        .map_err(|e| e.to_string())
+    auth.get_oauth_sign_in_url(
+        OAuthProvider::Custom(provider),
+        Some("myapp://auth/callback"),
+        None,
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -49,7 +54,7 @@ async fn get_signed_in_email(state: State<'_, AppState>) -> Result<Option<String
 #[tauri::command]
 async fn sign_out(state: State<'_, AppState>) -> Result<(), String> {
     let auth = state.supabase.auth().map_err(|e| e.to_string())?;
-    auth.sign_out().await.map_err(|e| e.to_string())
+    auth.sign_out_current().await.map_err(|e| e.to_string())
 }
 
 pub fn run() {
