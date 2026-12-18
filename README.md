@@ -44,7 +44,7 @@ A Rust client for [Supabase](https://supabase.com/) with a fluent, Supabase JS-l
 - OAuth Server: consent management, grant listing/revocation, admin client CRUD
 - OAuth Client-Side Flow: PKCE, token exchange/refresh/revoke, OIDC discovery, JWKS
 
-**Realtime (WebSocket)** - Phoenix Channels v1.0.0 protocol
+**Realtime (WebSocket)** - Realtime protocol 2.0.0
 - Postgres Changes: listen for INSERT, UPDATE, DELETE events with filters
 - Broadcast: send/receive ephemeral messages between clients
 - Presence: track and sync online user state

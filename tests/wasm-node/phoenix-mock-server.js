@@ -1,5 +1,7 @@
-// A mock Supabase Realtime (Phoenix channels, JSON serializer vsn 1.0.0)
-// WebSocket server for the wasm Node tests, built on `ws`.
+// A mock Supabase Realtime (protocol 2.0.0: Phoenix V2 JSON arrays and the
+// binary user broadcast frame) WebSocket server for the wasm Node tests,
+// built on `ws`. Frames are arrays on the wire and objects
+// ({join_ref, ref, topic, event, payload}) everywhere else in this file.
 //
 // Speaks the frames the Rust client sends and expects (see
 // crates/supabase-client-realtime/src/protocol.rs and machine/):
@@ -20,6 +22,9 @@
 // Magic broadcast events, so a client test that cannot reach the server
 // (a wasm32 test) can still make it push or close:
 //   mock:echo     -> pushes a broadcast `mock:echoed` with the same payload
+//   mock:binary   -> pushes a binary user broadcast `mock:echoed` with the
+//                    same payload and the metadata {id: "mock"}, as the
+//                    server sends a database or HTTP broadcast
 //   mock:frames   -> pushes a broadcast `mock:frames` whose payload is
 //                    {events: [{topic, event}, ...]}: every frame this
 //                    connection received before this one (heartbeats left
@@ -101,7 +106,14 @@ async function createPhoenixMockServer({ log } = {}) {
   }
 
   function send(conn, msg) {
-    conn.socket.send(JSON.stringify(msg));
+    conn.socket.send(JSON.stringify([msg.join_ref ?? null, msg.ref ?? null, msg.topic, msg.event, msg.payload]));
+  }
+
+  /** Send a binary user broadcast frame (kind 4, JSON payload). */
+  function sendUserBroadcast(conn, topic, event, payload, meta) {
+    const parts = [topic, event, meta ? JSON.stringify(meta) : '', JSON.stringify(payload)].map((p) => Buffer.from(p));
+    const header = Buffer.from([4, parts[0].length, parts[1].length, parts[2].length, 1]);
+    conn.socket.send(Buffer.concat([header, ...parts]), { binary: true });
   }
 
   function reply(conn, msg, status, response = {}) {
@@ -163,6 +175,8 @@ async function createPhoenixMockServer({ log } = {}) {
         };
         if (inner.event === 'mock:echo') {
           pushBroadcast('mock:echoed', inner.payload ?? {});
+        } else if (inner.event === 'mock:binary') {
+          sendUserBroadcast(conn, msg.topic, 'mock:echoed', inner.payload ?? {}, { id: 'mock' });
         } else if (inner.event === 'mock:frames') {
           pushBroadcast('mock:frames', framesReport());
         } else if (inner.event === 'mock:heartbeats') {
@@ -246,7 +260,8 @@ async function createPhoenixMockServer({ log } = {}) {
         if (isBinary) return;
         let msg;
         try {
-          msg = JSON.parse(data.toString());
+          const [join_ref, ref, topic, event, payload] = JSON.parse(data.toString());
+          msg = { join_ref, ref, topic, event, payload };
         } catch {
           return;
         }

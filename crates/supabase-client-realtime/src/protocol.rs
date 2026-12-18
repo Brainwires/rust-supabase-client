@@ -302,6 +302,104 @@ pub(crate) fn system_error_message(payload: &Value) -> Option<String> {
     )
 }
 
+// ── Wire format (protocol 2.0.0) ─────────────────────────────────────────────
+
+/// The kind byte of a server user broadcast frame.
+const USER_BROADCAST: u8 = 4;
+/// The payload encoding byte of a binary payload.
+const ENCODING_BINARY: u8 = 0;
+/// The payload encoding byte of a JSON payload.
+const ENCODING_JSON: u8 = 1;
+
+/// Encode a message as a text frame: the JSON array
+/// `[join_ref, ref, topic, event, payload]`.
+pub(crate) fn encode_text(msg: &PhoenixMessage) -> String {
+    json!([msg.join_ref, msg.msg_ref, msg.topic, msg.event, msg.payload]).to_string()
+}
+
+/// Decode a text frame: the JSON array `[join_ref, ref, topic, event,
+/// payload]`. A ref that is not a string reads as `None`.
+pub(crate) fn decode_text(text: &str) -> Result<PhoenixMessage, String> {
+    let value: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let Value::Array(items) = value else {
+        return Err("expected a JSON array".to_string());
+    };
+    let Ok([join_ref, msg_ref, topic, event, payload]) = <[Value; 5]>::try_from(items) else {
+        return Err("expected a JSON array of 5 elements".to_string());
+    };
+    let string = |value: Value, field: &str| match value {
+        Value::String(text) => Ok(text),
+        _ => Err(format!("expected a string for {field}")),
+    };
+    let reference = |value: Value| match value {
+        Value::String(text) => Some(text),
+        _ => None,
+    };
+    Ok(PhoenixMessage {
+        join_ref: reference(join_ref),
+        msg_ref: reference(msg_ref),
+        topic: string(topic, "topic")?,
+        event: string(event, "event")?,
+        payload,
+    })
+}
+
+/// Decode a binary frame. The server sends one kind to clients: a user
+/// broadcast (kind 4), such as a broadcast sent over HTTP or from the
+/// database, which reads as the `broadcast` message a text frame would
+/// carry, as supabase-js reads it: `{type, event, payload}`, with `meta`
+/// when the frame has metadata.
+///
+/// A payload in the binary encoding is an error: the broadcast callbacks
+/// take JSON.
+pub(crate) fn decode_binary(frame: &[u8]) -> Result<PhoenixMessage, String> {
+    let [kind, topic_len, event_len, meta_len, encoding, ref rest @ ..] = *frame else {
+        return Err(format!("binary frame too short: {} bytes", frame.len()));
+    };
+    if kind != USER_BROADCAST {
+        return Err(format!("unexpected binary frame kind {kind}"));
+    }
+    let (topic_len, event_len, meta_len) = (
+        usize::from(topic_len),
+        usize::from(event_len),
+        usize::from(meta_len),
+    );
+    if rest.len() < topic_len + event_len + meta_len {
+        return Err("binary frame too short for its field lengths".to_string());
+    }
+    let (topic, rest) = rest.split_at(topic_len);
+    let (event, rest) = rest.split_at(event_len);
+    let (meta, payload) = rest.split_at(meta_len);
+    let text = |bytes: &[u8], field: &str| {
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| format!("{field} is not UTF-8"))
+    };
+    let json = |bytes: &[u8], field: &str| {
+        serde_json::from_slice::<Value>(bytes).map_err(|e| format!("invalid JSON in {field}: {e}"))
+    };
+    let payload = match encoding {
+        ENCODING_JSON => json(payload, "payload")?,
+        ENCODING_BINARY => return Err("binary broadcast payloads are not supported".to_string()),
+        other => return Err(format!("unknown payload encoding {other}")),
+    };
+    let mut data = json!({
+        "type": "broadcast",
+        "event": text(event, "event")?,
+        "payload": payload,
+    });
+    if !meta.is_empty() {
+        data["meta"] = json(meta, "metadata")?;
+    }
+    Ok(PhoenixMessage {
+        event: "broadcast".to_string(),
+        topic: text(topic, "topic")?,
+        payload: data,
+        msg_ref: None,
+        join_ref: None,
+    })
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod tests {
     use super::*;
@@ -349,12 +447,12 @@ pub(crate) mod tests {
 
     proptest! {
         /// decode(encode(x)) == x for the frames the client writes and reads
-        /// (`send_message` encodes with `to_string`, the reader decodes with
-        /// `from_str`).
+        /// (the driver encodes with `encode_text`, the reader decodes with
+        /// `decode_text`).
         #[test]
         fn phoenix_frame_round_trips(msg in arb_message()) {
-            let text = serde_json::to_string(&msg).unwrap();
-            let back: PhoenixMessage = serde_json::from_str(&text).unwrap();
+            let text = encode_text(&msg);
+            let back = decode_text(&text).unwrap();
             prop_assert_eq!(&back.event, &msg.event);
             prop_assert_eq!(&back.topic, &msg.topic);
             prop_assert_eq!(&back.payload, &msg.payload);
@@ -365,14 +463,181 @@ pub(crate) mod tests {
         /// The frame decoder returns an error on garbage, it never panics.
         #[test]
         fn phoenix_frame_decoder_never_panics(text in any::<String>()) {
-            let _ = serde_json::from_str::<PhoenixMessage>(&text);
+            let _ = decode_text(&text);
         }
 
         /// Same for JSON that is well-formed but not necessarily a frame.
         #[test]
         fn phoenix_frame_decoder_never_panics_on_json(value in arb_json()) {
-            let _ = serde_json::from_str::<PhoenixMessage>(&value.to_string());
+            let _ = decode_text(&value.to_string());
         }
+
+        /// The binary decoder returns an error on garbage, it never panics.
+        #[test]
+        fn binary_frame_decoder_never_panics(frame in prop::collection::vec(any::<u8>(), 0..64)) {
+            let _ = decode_binary(&frame);
+        }
+
+        /// Same for frames with a user broadcast header.
+        #[test]
+        fn binary_frame_decoder_never_panics_on_user_broadcasts(
+            header in prop::array::uniform4(any::<u8>()),
+            body in prop::collection::vec(any::<u8>(), 0..64),
+        ) {
+            let mut frame = vec![USER_BROADCAST];
+            frame.extend(header);
+            frame.extend(body);
+            let _ = decode_binary(&frame);
+        }
+    }
+
+    /// A user broadcast frame as the server writes it.
+    fn user_broadcast(
+        topic: &str,
+        event: &str,
+        meta: &[u8],
+        encoding: u8,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut frame = vec![
+            USER_BROADCAST,
+            topic.len() as u8,
+            event.len() as u8,
+            meta.len() as u8,
+            encoding,
+        ];
+        frame.extend(topic.as_bytes());
+        frame.extend(event.as_bytes());
+        frame.extend(meta);
+        frame.extend(payload);
+        frame
+    }
+
+    #[test]
+    fn text_frames_are_written_as_an_array() {
+        let mut refs = 1u64;
+        let hb = build_heartbeat(&mut refs);
+        assert_eq!(encode_text(&hb), r#"[null,"1","phoenix","heartbeat",{}]"#);
+    }
+
+    #[test]
+    fn reads_a_text_frame_array() {
+        let msg = decode_text(r#"["1","2","realtime:room","phx_reply",{"status":"ok"}]"#).unwrap();
+        assert_eq!(msg.join_ref.as_deref(), Some("1"));
+        assert_eq!(msg.msg_ref.as_deref(), Some("2"));
+        assert_eq!(msg.topic, "realtime:room");
+        assert_eq!(msg.event, "phx_reply");
+        assert_eq!(msg.payload, json!({"status": "ok"}));
+    }
+
+    #[test]
+    fn reads_null_refs_as_none() {
+        let msg = decode_text(r#"[null,null,"realtime:room","broadcast",{}]"#).unwrap();
+        assert_eq!((msg.join_ref, msg.msg_ref), (None, None));
+    }
+
+    #[test]
+    fn rejects_text_frames_that_are_not_a_five_element_array() {
+        for text in [
+            r#"{"event":"broadcast","topic":"realtime:room","payload":{},"ref":null}"#,
+            "[]",
+            r#"[null,null,"realtime:room","broadcast"]"#,
+            r#"[null,null,"realtime:room","broadcast",{},{}]"#,
+            "not json",
+        ] {
+            assert!(decode_text(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn rejects_a_topic_or_an_event_that_is_not_a_string() {
+        assert!(decode_text(r#"[null,null,1,"broadcast",{}]"#).is_err());
+        assert!(decode_text(r#"[null,null,"realtime:room",2,{}]"#).is_err());
+    }
+
+    #[test]
+    fn reads_a_user_broadcast_as_a_broadcast_message() {
+        let frame = user_broadcast(
+            "realtime:room",
+            "chat",
+            b"",
+            ENCODING_JSON,
+            br#"{"msg":"hi"}"#,
+        );
+        let msg = decode_binary(&frame).unwrap();
+        assert_eq!(msg.event, "broadcast");
+        assert_eq!(msg.topic, "realtime:room");
+        assert_eq!((msg.join_ref, msg.msg_ref), (None, None));
+        assert_eq!(
+            msg.payload,
+            json!({"type": "broadcast", "event": "chat", "payload": {"msg": "hi"}})
+        );
+    }
+
+    #[test]
+    fn reads_the_metadata_of_a_user_broadcast() {
+        let frame = user_broadcast(
+            "realtime:room",
+            "chat",
+            br#"{"id":"7"}"#,
+            ENCODING_JSON,
+            b"{}",
+        );
+        let msg = decode_binary(&frame).unwrap();
+        assert_eq!(msg.payload["meta"], json!({"id": "7"}));
+    }
+
+    #[test]
+    fn reads_a_user_broadcast_payload_that_is_not_an_object() {
+        let frame = user_broadcast("realtime:room", "chat", b"", ENCODING_JSON, b"[1,2]");
+        let msg = decode_binary(&frame).unwrap();
+        assert_eq!(msg.payload["payload"], json!([1, 2]));
+    }
+
+    #[test]
+    fn rejects_a_user_broadcast_with_a_binary_payload() {
+        let frame = user_broadcast("realtime:room", "chat", b"", ENCODING_BINARY, &[0, 159]);
+        assert!(decode_binary(&frame).is_err());
+    }
+
+    #[test]
+    fn rejects_an_unknown_payload_encoding() {
+        let frame = user_broadcast("realtime:room", "chat", b"", 9, b"{}");
+        assert!(decode_binary(&frame).is_err());
+    }
+
+    #[test]
+    fn rejects_a_binary_frame_of_another_kind() {
+        let mut frame = user_broadcast("realtime:room", "chat", b"", ENCODING_JSON, b"{}");
+        frame[0] = 2;
+        assert!(decode_binary(&frame).is_err());
+    }
+
+    #[test]
+    fn rejects_a_binary_frame_shorter_than_its_header() {
+        assert!(decode_binary(&[USER_BROADCAST, 1, 1, 0]).is_err());
+    }
+
+    #[test]
+    fn rejects_a_binary_frame_shorter_than_its_field_lengths() {
+        let mut frame = user_broadcast("realtime:room", "chat", b"", ENCODING_JSON, b"");
+        frame[1] = 200;
+        assert!(decode_binary(&frame).is_err());
+    }
+
+    #[test]
+    fn rejects_a_topic_that_is_not_utf8() {
+        let mut frame = user_broadcast("ab", "chat", b"", ENCODING_JSON, b"{}");
+        frame[5] = 0xff;
+        assert!(decode_binary(&frame).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_json_in_a_payload_or_metadata() {
+        let payload = user_broadcast("realtime:room", "chat", b"", ENCODING_JSON, b"{");
+        let meta = user_broadcast("realtime:room", "chat", b"{", ENCODING_JSON, b"{}");
+        assert!(decode_binary(&payload).is_err());
+        assert!(decode_binary(&meta).is_err());
     }
 
     #[test]
