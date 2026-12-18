@@ -536,12 +536,12 @@ mod tests {
         async fn timeout_is_not_retried() {
             let server = MockServer::start().await;
             Mock::given(any())
-                .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(500)))
+                .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(2000)))
                 .mount(&server)
                 .await;
             let http = HttpClient::new(
                 reqwest::Client::builder()
-                    .timeout(Duration::from_millis(50))
+                    .timeout(Duration::from_millis(200))
                     .build()
                     .unwrap(),
             );
