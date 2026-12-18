@@ -45,6 +45,7 @@ use crate::channel::{ChannelShared, RealtimeChannel};
 use crate::client::{build_ws_url, redact_url_query, Shared};
 use crate::error::RealtimeError;
 use crate::machine::{ChannelId, Command, LostReason, Machine, OpId, OpOk, Output, SnapshotDelta};
+use crate::protocol;
 use crate::transport::{self, WsMessage, WsRead, WsSink};
 use crate::types::{PhoenixMessage, RealtimeConfig};
 
@@ -100,10 +101,22 @@ pub(crate) fn guarded<F: FnOnce()>(topic: &str, callback: &str, f: F) {
 /// Decode one text frame. Malformed frames are dropped with a warning, as
 /// the old reader did.
 pub(crate) fn decode(text: &str) -> Option<PhoenixMessage> {
-    match serde_json::from_str::<PhoenixMessage>(text) {
+    match protocol::decode_text(text) {
         Ok(msg) => Some(msg),
         Err(e) => {
             warn!(error = %e, "Failed to parse Phoenix message");
+            None
+        }
+    }
+}
+
+/// Decode one binary frame. Frames that are malformed, or that carry a
+/// payload the callbacks cannot take, are dropped with a warning.
+pub(crate) fn decode_binary(frame: &[u8]) -> Option<PhoenixMessage> {
+    match protocol::decode_binary(frame) {
+        Ok(msg) => Some(msg),
+        Err(e) => {
+            warn!(error = %e, "Failed to decode a binary frame");
             None
         }
     }
@@ -223,6 +236,11 @@ impl Driver {
                     match frame {
                         Some(Ok(WsMessage::Text(text))) => {
                             if let Some(msg) = decode(&text) {
+                                self.step(|m| m.handle_frame(now, msg)).await;
+                            }
+                        }
+                        Some(Ok(WsMessage::Binary(frame))) => {
+                            if let Some(msg) = decode_binary(&frame) {
                                 self.step(|m| m.handle_frame(now, msg)).await;
                             }
                         }
@@ -433,13 +451,7 @@ impl Driver {
             debug!(topic = %msg.topic, event = %msg.event, "No socket; frame dropped");
             return Err(RealtimeError::ConnectionClosed);
         };
-        let text = match serde_json::to_string(&msg) {
-            Ok(text) => text,
-            Err(e) => {
-                error!(error = %e, "Failed to encode a frame; dropped");
-                return Err(RealtimeError::Serialization(e));
-            }
-        };
+        let text = protocol::encode_text(&msg);
         trace!(topic = %msg.topic, event = %msg.event, "Sending WS message");
         let send_timeout = self.config.send_timeout;
         match platform::timeout(send_timeout, transport::send_text(sink, text)).await {

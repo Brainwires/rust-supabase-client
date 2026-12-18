@@ -7,7 +7,7 @@ Realtime WebSocket client for supabase-client.
 ## Key Features
 
 - **`SupabaseClientRealtimeExt`** extension trait — adds `.realtime()` to `SupabaseClient`
-- **`RealtimeClient`** — Phoenix Channels v1.0.0 protocol over WebSocket
+- **`RealtimeClient`** — Realtime protocol 2.0.0 over WebSocket
 - **Postgres Changes**: listen for INSERT, UPDATE, DELETE events with table/column filters
 - **Broadcast**: send/receive ephemeral messages between clients (`"*"` wildcard bindings, optional server acknowledgement, HTTP fallback while the channel is not joined)
 - **Presence**: track and sync online user state with join/leave callbacks
