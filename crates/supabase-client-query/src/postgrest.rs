@@ -3219,4 +3219,146 @@ mod encoding_proptests {
             "tx=rollback,max-affected=3,handling=strict"
         );
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod lean_oracle_query_tests {
+        use super::super::{quote_list_value, range_header, rest_path_segment};
+        use proptest::prelude::*;
+        use std::io::{BufRead, BufReader, Write};
+        use std::path::PathBuf;
+        use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+        use std::sync::{Mutex, OnceLock};
+
+        struct Oracle(Child, ChildStdin, BufReader<ChildStdout>);
+        impl Drop for Oracle {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        fn query_oracle(cmd: &str) -> Option<String> {
+            static ORACLE: OnceLock<Mutex<Option<Oracle>>> = OnceLock::new();
+            let mutex = ORACLE.get_or_init(|| {
+                let bin = std::env::var_os("SUPABASE_LEAN_ORACLE")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                            .join("../../formal/lean/.lake/build/bin/supabase-oracle")
+                    });
+                if !bin.exists() {
+                    if std::env::var_os("SUPABASE_LEAN_ORACLE").is_some() {
+                        panic!("SUPABASE_LEAN_ORACLE set to {:?}, but file not found", bin);
+                    }
+                    return Mutex::new(None);
+                }
+                let mut child = Command::new(&bin)
+                    .arg("batch")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .expect("spawn supabase-oracle");
+                let stdin = child.stdin.take().unwrap();
+                let stdout = BufReader::new(child.stdout.take().unwrap());
+                Mutex::new(Some(Oracle(child, stdin, stdout)))
+            });
+            let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_mut().map(|o| {
+                writeln!(o.1, "{cmd}").unwrap();
+                o.1.flush().unwrap();
+                let mut line = String::new();
+                o.2.read_line(&mut line).unwrap();
+                line.trim_end_matches(['\r', '\n']).to_string()
+            })
+        }
+
+        fn hex_encode_str(s: &str) -> String {
+            if s.is_empty() {
+                return "-".to_string();
+            }
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut out = String::with_capacity(s.len() * 2);
+            for &b in s.as_bytes() {
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+            out
+        }
+
+        fn hex_decode_str(hex: &str) -> String {
+            if hex == "-" {
+                return String::new();
+            }
+            let bytes: Vec<u8> = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect();
+            String::from_utf8(bytes).unwrap()
+        }
+
+        fn proptest_cfg() -> ProptestConfig {
+            let mut cfg = ProptestConfig::default();
+            if std::env::var_os("PROPTEST_CASES").is_none() {
+                cfg.cases = 256;
+            }
+            cfg
+        }
+
+        proptest! {
+            #![proptest_config(proptest_cfg())]
+
+            /// Fuzz `quote_list_value` over arbitrary UTF-8 against Lean `QueryFilter.quoteListValue`.
+            #[test]
+            fn lean_oracle_proptest_postgrest_quote_list(val in "\\PC{0,48}") {
+                let Some(lean_hex) = query_oracle(&format!(
+                    "q-quote-list-hex {}",
+                    hex_encode_str(&val)
+                )) else {
+                    return Ok(());
+                };
+                prop_assert_eq!(quote_list_value(&val), hex_decode_str(&lean_hex));
+            }
+
+            /// Fuzz `rest_path_segment` traversal validation against Lean `QueryFilter.restPathSegmentValid`.
+            #[test]
+            fn lean_oracle_proptest_postgrest_rest_segment(
+                name in prop_oneof![
+                    Just("".to_string()),
+                    Just(".".to_string()),
+                    Just("..".to_string()),
+                    Just(".\t.".to_string()),
+                    Just("\n..\r".to_string()),
+                    Just("users".to_string()),
+                    "[a-zA-Z0-9_\\.\\t\\n\\r]{0,12}",
+                ]
+            ) {
+                let Some(lean) = query_oracle(&format!(
+                    "q-rest-seg-hex {}",
+                    hex_encode_str(&name)
+                )) else {
+                    return Ok(());
+                };
+                prop_assert_eq!(rest_path_segment("table", &name).is_ok(), lean == "1");
+            }
+
+            /// Fuzz `range_header` over positive, zero, and negative offsets/limits against Lean `QueryFilter.rangeHeader`.
+            #[test]
+            fn lean_oracle_proptest_postgrest_range_header(
+                offset in prop::option::of(-10i64..10_000),
+                limit in prop::option::of(-10i64..10_000),
+            ) {
+                let off_s = offset.map_or("-".to_string(), |v| v.to_string());
+                let lim_s = limit.map_or("-".to_string(), |v| v.to_string());
+                let Some(lean) = query_oracle(&format!("q-range {off_s} {lim_s}")) else {
+                    return Ok(());
+                };
+                let rust = match range_header(offset, limit) {
+                    Err(_) => "err".to_string(),
+                    Ok(None) => "none".to_string(),
+                    Ok(Some(s)) => s,
+                };
+                prop_assert_eq!(rust, lean);
+            }
+        }
+    }
 }

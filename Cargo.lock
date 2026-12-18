@@ -3645,6 +3645,7 @@ version = "1.1.0"
 dependencies = [
  "bytes",
  "futures-util",
+ "proptest",
  "reqwest",
  "serde",
  "serde_json",
@@ -3720,6 +3721,7 @@ dependencies = [
 name = "supabase-client-sdk"
 version = "1.1.0"
 dependencies = [
+ "proptest",
  "reqwest",
  "serde",
  "serde_json",

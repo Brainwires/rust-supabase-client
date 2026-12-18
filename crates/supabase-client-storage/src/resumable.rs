@@ -1394,4 +1394,81 @@ mod tests {
             );
         }
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod lean_oracle_tus_tests {
+        use super::*;
+        use proptest::prelude::*;
+        use std::io::{BufRead, BufReader, Write};
+        use std::path::PathBuf;
+        use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+        use std::sync::{Mutex, OnceLock};
+
+        struct Oracle(Child, ChildStdin, BufReader<ChildStdout>);
+        impl Drop for Oracle {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        fn query_oracle(cmd: &str) -> Option<String> {
+            static ORACLE: OnceLock<Mutex<Option<Oracle>>> = OnceLock::new();
+            let mutex = ORACLE.get_or_init(|| {
+                let bin = std::env::var_os("SUPABASE_LEAN_ORACLE")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                            .join("../../formal/lean/.lake/build/bin/supabase-oracle")
+                    });
+                if !bin.exists() {
+                    if std::env::var_os("SUPABASE_LEAN_ORACLE").is_some() {
+                        panic!("SUPABASE_LEAN_ORACLE set to {:?}, but file not found", bin);
+                    }
+                    return Mutex::new(None);
+                }
+                let mut child = Command::new(&bin)
+                    .arg("batch")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .expect("spawn supabase-oracle");
+                let stdin = child.stdin.take().unwrap();
+                let stdout = BufReader::new(child.stdout.take().unwrap());
+                Mutex::new(Some(Oracle(child, stdin, stdout)))
+            });
+            let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_mut().map(|o| {
+                writeln!(o.1, "{cmd}").unwrap();
+                o.1.flush().unwrap();
+                let mut line = String::new();
+                o.2.read_line(&mut line).unwrap();
+                line.trim_end_matches(['\r', '\n']).to_string()
+            })
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(256))]
+
+            /// Fuzz TUS `is_transient` status classification against Lean `StoragePathAndTus.tusStatusTransient`.
+            #[test]
+            fn lean_oracle_proptest_tus_transient_status(
+                status in prop_oneof![
+                    Just(200u16), Just(400), Just(401), Just(403), Just(404),
+                    Just(409), Just(412), Just(422), Just(423), Just(429),
+                    500u16..605,
+                ],
+                conflict_ok in any::<bool>(),
+            ) {
+                let Some(lean) = query_oracle(&format!(
+                    "tus-transient {status} {}",
+                    u8::from(conflict_ok)
+                )) else {
+                    return Ok(());
+                };
+                let err = StorageError::api(status, "test");
+                prop_assert_eq!(is_transient(&err, conflict_ok), lean == "1");
+            }
+        }
+    }
 }

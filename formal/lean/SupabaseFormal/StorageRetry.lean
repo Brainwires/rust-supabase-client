@@ -55,8 +55,37 @@ inductive RetryDecision where
   | retryAfterMs (delayMs : Nat) (nextRetryCountHeader : Nat)
   deriving DecidableEq, Repr
 
+/-- Full-jitter upper cap in milliseconds for 0-based `attempt`
+    (matches `jittered_delay(attempt + 1)` in `storage/src/retry.rs`:
+    `min(20_000, 500 * 2^attempt)`). -/
+def retryCapMs (attempt : Nat) : Nat :=
+  Nat.min 20000 (500 * (2 ^ (Nat.min attempt 16)))
+
+/-- Outcome of parsing a `Retry-After` header (mirrors `RetryAfter` in `storage/src/retry.rs`). -/
+inductive RetryAfterResult where
+  | waitSec (sec : Nat)
+  | tooLong
+  | unusable
+  deriving DecidableEq, Repr
+
+/-- Exact mirror of delta-seconds parsing in `parse_retry_after` (`storage/src/retry.rs`). -/
+def parseRetryAfterDelta (raw : String) : RetryAfterResult :=
+  let t := raw.trim
+  if t.isEmpty then
+    .unusable
+  else if t.toList.all Char.isDigit then
+    match t.toNat? with
+    | some 0 => .unusable
+    | some sec =>
+        if sec ≤ retryAfterMaxSec then .waitSec sec else .tooLong
+    | none => .tooLong
+  else
+    .unusable
+
 /-- Exact mirror of `storage/src/retry.rs` retry decision for attempt index
-    `attempt` (0 = first request, 1 = first retry, 2 = second/final retry). -/
+    `attempt` (0 = first request, 1 = first retry, 2 = second/final retry).
+    For unconditional statuses, `delayMs` is the full-jitter cap `retryCapMs attempt`
+    (so the actual randomized sleep is guaranteed to lie in `[0, delayMs]`). -/
 def decideRetry
     (enabled : Bool)
     (method : HttpMethod)
@@ -74,8 +103,16 @@ def decideRetry
           .doNotRetry
     | none => .doNotRetry
   else if isUnconditionalRetryStatus status then
-    let backoffMs := if attempt == 0 then 200 else 600
-    .retryAfterMs backoffMs (attempt + 1)
+    match retryAfterSec with
+    | some sec =>
+        if sec == 0 then
+          .retryAfterMs (retryCapMs attempt) (attempt + 1)
+        else if sec ≤ retryAfterMaxSec then
+          .retryAfterMs (sec * 1000) (attempt + 1)
+        else
+          .doNotRetry
+    | none =>
+        .retryAfterMs (retryCapMs attempt) (attempt + 1)
   else
     .doNotRetry
 
@@ -127,8 +164,20 @@ theorem retry_count_header_in_one_or_two (enabled : Bool) (m : HttpMethod)
           · simp [hrange] at h
     · simp only [h429, Bool.false_eq_true, ↓reduceIte] at h
       by_cases hst : isUnconditionalRetryStatus status = true
-      · simp only [hst, ↓reduceIte, RetryDecision.retryAfterMs.injEq] at h
-        rcases hbound with rfl | rfl <;> omega
+      · simp only [hst, ↓reduceIte] at h
+        cases ra with
+        | none =>
+            simp only [RetryDecision.retryAfterMs.injEq] at h
+            rcases hbound with rfl | rfl <;> omega
+        | some sec =>
+            by_cases h0 : (sec == 0) = true
+            · simp only [h0, ↓reduceIte, RetryDecision.retryAfterMs.injEq] at h
+              rcases hbound with rfl | rfl <;> omega
+            · simp only [h0, Bool.false_eq_true, ↓reduceIte] at h
+              by_cases hle : sec ≤ retryAfterMaxSec
+              · simp only [hle, ↓reduceIte, RetryDecision.retryAfterMs.injEq] at h
+                rcases hbound with rfl | rfl <;> omega
+              · simp [hle] at h
       · simp [hst] at h
 
 /-- **Theorem 5**: HTTP `429` without a `Retry-After` header NEVER retries. -/
@@ -183,5 +232,67 @@ theorem client_4xx_never_retries (enabled : Bool) (m : HttpMethod) (attempt : Na
     decideRetry enabled m attempt 422 ra = .doNotRetry := by
   repeat' constructor
   all_goals (unfold decideRetry isUnconditionalRetryStatus; split <;> simp)
+
+/-- **Theorem 9**: Every retry delay (or jitter cap) returned by `decideRetry`
+    is strictly bounded by 20,000 ms (`MAX_DELAY = 20 s`). -/
+theorem retry_delay_bounded_20s (enabled : Bool) (m : HttpMethod)
+    (attempt status delay hdr : Nat) (ra : Option Nat)
+    (h : decideRetry enabled m attempt status ra = .retryAfterMs delay hdr) :
+    delay ≤ 20000 := by
+  unfold decideRetry at h
+  by_cases hguard : (!enabled || !isReadOnly m || decide (attempt + 1 ≥ maxAttempts)) = true
+  · simp [hguard] at h
+  · simp only [hguard, Bool.false_eq_true, ↓reduceIte] at h
+    by_cases h429 : (status == 429) = true
+    · simp only [h429, ↓reduceIte] at h
+      cases ra with
+      | none => simp at h
+      | some sec =>
+          by_cases hrange : (decide (retryAfterMinSec ≤ sec) && decide (sec ≤ retryAfterMaxSec)) = true
+          · simp only [hrange, ↓reduceIte, RetryDecision.retryAfterMs.injEq] at h
+            simp only [Bool.and_eq_true, decide_eq_true_eq, retryAfterMinSec, retryAfterMaxSec] at hrange
+            omega
+          · simp [hrange] at h
+    · simp only [h429, Bool.false_eq_true, ↓reduceIte] at h
+      by_cases hst : isUnconditionalRetryStatus status = true
+      · simp only [hst, ↓reduceIte] at h
+        cases ra with
+        | none =>
+            simp only [RetryDecision.retryAfterMs.injEq] at h
+            rw [← h.1]; unfold retryCapMs; exact Nat.min_le_left _ _
+        | some sec =>
+            by_cases h0 : (sec == 0) = true
+            · simp only [h0, ↓reduceIte, RetryDecision.retryAfterMs.injEq] at h
+              rw [← h.1]; unfold retryCapMs; exact Nat.min_le_left _ _
+            · simp only [h0, Bool.false_eq_true, ↓reduceIte] at h
+              by_cases hle : sec ≤ retryAfterMaxSec
+              · simp only [hle, ↓reduceIte, RetryDecision.retryAfterMs.injEq] at h
+                unfold retryAfterMaxSec at hle
+                omega
+              · simp [hle] at h
+      · simp [hst] at h
+
+/-- **Theorem 10**: Any `waitSec sec` parsed by `parseRetryAfterDelta` is
+    strictly in `[1, 20]`. -/
+theorem parse_retry_after_delta_bounded (raw : String) (sec : Nat)
+    (h : parseRetryAfterDelta raw = .waitSec sec) :
+    1 ≤ sec ∧ sec ≤ 20 := by
+  simp only [parseRetryAfterDelta] at h
+  split at h
+  · cases h
+  · split at h
+    · cases hnat : raw.trim.toNat? with
+      | none => simp [hnat] at h
+      | some n =>
+          simp only [hnat] at h
+          cases n with
+          | zero => cases h
+          | succ k =>
+              by_cases hle : k + 1 ≤ retryAfterMaxSec
+              · simp only [hle, ↓reduceIte, RetryAfterResult.waitSec.injEq] at h
+                unfold retryAfterMaxSec at hle
+                omega
+              · simp [hle] at h
+    · cases h
 
 end SupabaseFormal.StorageRetry

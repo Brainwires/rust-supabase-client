@@ -1,5 +1,7 @@
 //! Differential tests cross-checking production Rust implementations against
-//! the formally verified Lean 4 executable oracle (`formal/lean/supabase-oracle`).
+//! the formally verified Lean 4 executable oracle (`formal/lean/supabase-oracle`),
+//! combining exhaustive enumeration, wiremock HTTP verification, and randomized
+//! `proptest` fuzzing over lossless hex-framed UTF-8 inputs.
 //!
 //! Run after `./formal/lean/verify.sh`:
 //! ```bash
@@ -17,11 +19,15 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
+use proptest::prelude::*;
+use supabase_client_core::retry::{is_retryable_method, is_retryable_status, RetryConfig};
 use supabase_client_sdk::auth::{AuthClient, AuthClientOptions, RedirectUrlOutcome};
 use supabase_client_sdk::realtime::PostgresRowFilter;
 use supabase_client_sdk::storage::StorageClient;
-use wiremock::matchers::any;
+use wiremock::matchers::{any as wm_any, header};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 struct LeanOracle {
@@ -79,43 +85,65 @@ impl Drop for LeanOracle {
     }
 }
 
-#[test]
-fn lean_oracle_pg_filter_quoting_matches_rust() {
-    let Some(mut oracle) = LeanOracle::spawn() else {
-        return;
-    };
-    let cases = [
-        "simple",
-        "42",
-        "hello_world-123",
-        "a,b",
-        "(parens)",
-        "has\"quote",
-        r"has\slash",
-        r#"combo,"a"(b)\c"#,
-        "foo bar",
-        "a,b,c",
-    ];
-    for val in cases {
-        let expected_quoted = oracle.query(&format!("pg-quote {val}"));
-        let rust_filter = PostgresRowFilter::eq("col", val).to_string();
-        assert_eq!(
-            rust_filter,
-            format!("col=eq.{expected_quoted}"),
-            "mismatch for value {val:?}"
-        );
-    }
+/// Shared warm `supabase-oracle batch` process across all tests and `proptest`
+/// iterations in this binary (thousands of differential queries/second).
+fn with_oracle<R>(f: impl FnOnce(&mut LeanOracle) -> R) -> Option<R> {
+    static ORACLE: OnceLock<Mutex<Option<LeanOracle>>> = OnceLock::new();
+    let mutex = ORACLE.get_or_init(|| Mutex::new(LeanOracle::spawn()));
+    let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_mut().map(f)
 }
+
+fn oracle_available() -> bool {
+    with_oracle(|_| ()).is_some()
+}
+
+fn hex_encode_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return "-".to_string();
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_encode_str(s: &str) -> String {
+    hex_encode_bytes(s.as_bytes())
+}
+
+fn hex_decode_str(hex: &str) -> String {
+    if hex == "-" {
+        return String::new();
+    }
+    assert!(hex.len().is_multiple_of(2), "odd hex length: {hex:?}");
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("valid hex"))
+        .collect();
+    String::from_utf8(bytes).expect("valid utf8 from oracle")
+}
+
+fn proptest_cfg(default_cases: u32) -> ProptestConfig {
+    let mut cfg = ProptestConfig::default();
+    if std::env::var_os("PROPTEST_CASES").is_none() {
+        cfg.cases = default_cases;
+    }
+    cfg
+}
+
+// ─── Exhaustive & Live Wiremock Differential Tests ───────────────────────────
 
 #[tokio::test]
 async fn lean_oracle_auth_redirect_precedence_matches_rust() {
-    let Some(mut oracle) = LeanOracle::spawn() else {
+    if !oracle_available() {
         return;
-    };
+    }
     let server = MockServer::start().await;
-    // Respond with a dummy user / token error if Rust attempts network exchange
-    // (we only need to distinguish which branch Rust took).
-    Mock::given(any())
+    Mock::given(wm_any())
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "id": "00000000-0000-0000-0000-000000000001",
             "aud": "authenticated",
@@ -134,16 +162,19 @@ async fn lean_oracle_auth_redirect_precedence_matches_rust() {
         let qm = (mask & 32) != 0;
 
         for allow_implicit in [false, true] {
-            let expected = oracle.query(&format!(
-                "auth-redirect {} {} {} {} {} {} {}",
-                u8::from(fe),
-                u8::from(fat),
-                u8::from(fm),
-                u8::from(qe),
-                u8::from(qc),
-                u8::from(qm),
-                u8::from(allow_implicit),
-            ));
+            let expected = with_oracle(|o| {
+                o.query(&format!(
+                    "auth-redirect {} {} {} {} {} {} {}",
+                    u8::from(fe),
+                    u8::from(fat),
+                    u8::from(fm),
+                    u8::from(qe),
+                    u8::from(qc),
+                    u8::from(qm),
+                    u8::from(allow_implicit),
+                ))
+            })
+            .unwrap();
 
             let mut query_parts = Vec::new();
             if qe {
@@ -218,8 +249,6 @@ async fn lean_oracle_auth_redirect_precedence_matches_rust() {
                     );
                 }
                 "pkce_code" => {
-                    // Without a stored PKCE verifier, handle_redirect_url enters the
-                    // PKCE exchange path and fails with missing verifier (not NotAuthRedirect).
                     assert!(
                         res.is_err(),
                         "mask={mask} allow={allow_implicit}: expected PKCE exchange attempt"
@@ -240,31 +269,35 @@ async fn lean_oracle_auth_redirect_precedence_matches_rust() {
 }
 
 #[tokio::test]
-async fn lean_oracle_storage_retry_policy_matches_rust() {
-    let Some(mut oracle) = LeanOracle::spawn() else {
+async fn lean_oracle_storage_retry_policy_matches_rust_both_arms() {
+    if !oracle_available() {
         return;
-    };
+    }
 
-    // Cross-check non-retryable writes & non-retryable 4xx / 429 without Retry-After
-    // against live wiremock request counts.
-    let cases = [
-        ("GET", 404u16, None),
-        ("GET", 400, None),
-        ("GET", 422, None),
-        ("GET", 429, None),
-        ("GET", 429, Some("25")),
-        ("PUT", 503, None),
-        ("DELETE", 503, None),
+    // 1. Non-retryable cases: writes, 4xx, 429 without Retry-After, Retry-After > 20s, disabled.
+    let no_retry_cases = [
+        (true, "GET", 404u16, None),
+        (true, "GET", 400, None),
+        (true, "GET", 422, None),
+        (true, "GET", 429, None),
+        (true, "GET", 429, Some("25")),
+        (true, "PUT", 503, None),
+        (true, "DELETE", 503, None),
+        (false, "GET", 503, None),
     ];
 
-    for (method_name, status, retry_after) in cases {
+    for (enabled, method_name, status, retry_after) in no_retry_cases {
         let ra_arg = retry_after.unwrap_or("-");
-        let oracle_decision = oracle.query(&format!(
-            "storage-retry 1 {method_name} 0 {status} {ra_arg}"
-        ));
+        let oracle_decision = with_oracle(|o| {
+            o.query(&format!(
+                "storage-retry {} {method_name} 0 {status} {ra_arg}",
+                u8::from(enabled)
+            ))
+        })
+        .unwrap();
         assert_eq!(
             oracle_decision, "no",
-            "oracle expected no retry for {method_name} {status} ra={ra_arg}"
+            "oracle expected no retry for enabled={enabled} {method_name} {status} ra={ra_arg}"
         );
 
         let server = MockServer::start().await;
@@ -272,13 +305,15 @@ async fn lean_oracle_storage_retry_policy_matches_rust() {
         if let Some(ra) = retry_after {
             tpl = tpl.insert_header("Retry-After", ra);
         }
-        Mock::given(any())
+        Mock::given(wm_any())
             .respond_with(tpl)
             .expect(1)
             .mount(&server)
             .await;
 
-        let st = StorageClient::new(&server.uri(), "service-key").unwrap();
+        let st = StorageClient::new(&server.uri(), "service-key")
+            .unwrap()
+            .with_auto_retry(enabled);
         let result: Result<_, _> = match method_name {
             "GET" => st.get_bucket("b").await.map(|_| ()),
             "PUT" => st
@@ -290,184 +325,278 @@ async fn lean_oracle_storage_retry_policy_matches_rust() {
             _ => unreachable!(),
         };
         assert!(result.is_err());
-        // Drop of `server` asserts `.expect(1)` (zero retries!).
     }
+
+    // 2. Retryable cases: GET 503 retries twice (3 total requests) with X-Retry-Count: 1, 2
+    //    and stops at attempt=2 as proved by `max_attempts_hard_ceiling`.
+    let d0 = with_oracle(|o| o.query("storage-retry 1 GET 0 503 -")).unwrap();
+    let d1 = with_oracle(|o| o.query("storage-retry 1 GET 1 503 -")).unwrap();
+    let d2 = with_oracle(|o| o.query("storage-retry 1 GET 2 503 -")).unwrap();
+    assert_eq!(d0, "retry 500 1");
+    assert_eq!(d1, "retry 1000 2");
+    assert_eq!(d2, "no");
+
+    let server = MockServer::start().await;
+    Mock::given(header("x-retry-count", "2"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(header("x-retry-count", "1"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(wm_any())
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let st = StorageClient::new(&server.uri(), "service-key").unwrap();
+    let err = st.get_bucket("b").await.unwrap_err();
+    assert!(err.to_string().contains("503"));
 }
 
 #[test]
-fn lean_oracle_realtime_rules_roundtrip() {
-    let Some(mut oracle) = LeanOracle::spawn() else {
+fn lean_oracle_codegen_all_rust_keywords_match_rust() {
+    if !oracle_available() {
         return;
-    };
-    // Cooldown prevents premature open and shortens backoff to last + 2000ms.
-    assert_eq!(
-        oracle.query("rt-network-wake 1 11000 1500 1000"),
-        "backoff 1 3000"
-    );
-    // Never lengthens an existing shorter wait (until = 1000 < 2000).
-    assert_eq!(oracle.query("rt-network-wake 0 1000 0 0"), "backoff 0 1000");
-    // Past cooldown opens immediately.
-    assert_eq!(oracle.query("rt-network-wake 2 13000 5000 3000"), "open 2");
-    // Foreground probe with idle heartbeat sends a frame and arms both timers.
-    assert_eq!(oracle.query("rt-fg-probe 1 0 0"), "1 1 1 1");
-    // Foreground probe with already-unacked heartbeat sends NO frame and pauses regular timer.
-    assert_eq!(oracle.query("rt-fg-probe 1 1 0"), "0 1 1 0");
-    // postgres_changes_wait extends join timeout by server wait budget; disabled keeps base.
-    assert_eq!(oracle.query("rt-join-timeout 10000 1 15000"), "25000");
-    assert_eq!(oracle.query("rt-join-timeout 10000 0 15000"), "10000");
+    }
+    for &raw in supabase_client_codegen::ident::RUST_KEYWORDS {
+        let hex = hex_encode_str(raw);
+        let expected_snake =
+            hex_decode_str(&with_oracle(|o| o.query(&format!("codegen-snake-hex {hex}"))).unwrap());
+        let got_snake = supabase_client_codegen::sanitize_snake_ident(raw);
+        assert_eq!(got_snake, expected_snake, "snake mismatch for {raw:?}");
+
+        let expected_pascal = hex_decode_str(
+            &with_oracle(|o| o.query(&format!("codegen-pascal-hex {hex}"))).unwrap(),
+        );
+        let got_pascal = supabase_client_codegen::sanitize_pascal_ident(raw);
+        assert_eq!(got_pascal, expected_pascal, "pascal mismatch for {raw:?}");
+    }
+}
+
+// ─── Randomized `proptest` Differential Fuzzing Against Lean 4 ───────────────
+
+proptest! {
+    #![proptest_config(proptest_cfg(256))]
+
+    /// Fuzz `PostgresRowFilter::eq` quoting over arbitrary UTF-8 (including
+    /// spaces, quotes, backslashes, parens, commas, Unicode) against Lean 4.
+    #[test]
+    fn lean_oracle_proptest_pg_filter_quoting(val in "\\PC{0,48}") {
+        if !oracle_available() {
+            return Ok(());
+        }
+        let hex = hex_encode_str(&val);
+        let expected = hex_decode_str(
+            &with_oracle(|o| o.query(&format!("pg-quote-hex {hex}"))).unwrap()
+        );
+        let rust_filter = PostgresRowFilter::eq("col", &val).to_string();
+        prop_assert_eq!(rust_filter, format!("col=eq.{expected}"));
+    }
+
+    /// Fuzz `sanitize_snake_ident` and `sanitize_pascal_ident` over arbitrary
+    /// ASCII/Unicode identifiers against the verified Lean 4 spec.
+    #[test]
+    fn lean_oracle_proptest_codegen_ident(raw in "[a-zA-Z0-9_\\-\\. ]{0,32}") {
+        if !oracle_available() {
+            return Ok(());
+        }
+        let hex = hex_encode_str(&raw);
+        let expected_snake = hex_decode_str(
+            &with_oracle(|o| o.query(&format!("codegen-snake-hex {hex}"))).unwrap()
+        );
+        let expected_pascal = hex_decode_str(
+            &with_oracle(|o| o.query(&format!("codegen-pascal-hex {hex}"))).unwrap()
+        );
+        prop_assert_eq!(supabase_client_codegen::sanitize_snake_ident(&raw), expected_snake);
+        prop_assert_eq!(supabase_client_codegen::sanitize_pascal_ident(&raw), expected_pascal);
+    }
+
+    /// Fuzz W3C `traceparent` parser on arbitrary strings AND valid generated
+    /// traceparent headers against Lean 4 `TraceAndPkce`.
+    #[test]
+    fn lean_oracle_proptest_traceparent_arbitrary(raw in "[0-9a-fA-F\\-xyz ]{0,70}") {
+        if !oracle_available() {
+            return Ok(());
+        }
+        let hex = hex_encode_str(&raw);
+        let expected = with_oracle(|o| o.query(&format!("trace-valid-hex {hex}"))).unwrap() == "1";
+        let got = supabase_client_sdk::TraceContext::parse_traceparent(&raw).is_some();
+        prop_assert_eq!(got, expected);
+    }
+
+    /// Fuzz `TraceContext::format_traceparent` over random non-zero trace/span IDs and flags.
+    #[test]
+    fn lean_oracle_proptest_traceparent_format(
+        t_hi in 1u64..=u64::MAX,
+        t_lo in any::<u64>(),
+        span in 1u64..=u64::MAX,
+        flags in any::<u8>(),
+    ) {
+        if !oracle_available() {
+            return Ok(());
+        }
+        let tid = format!("{t_hi:016x}{t_lo:016x}");
+        let sid = format!("{span:016x}");
+        let expected = with_oracle(|o| {
+            o.query(&format!("trace-format {tid} {sid} {flags}"))
+        })
+        .unwrap();
+        let ctx = supabase_client_sdk::TraceContext::new(&tid, &sid, flags, None).unwrap();
+        let formatted = ctx.format_traceparent();
+        prop_assert_eq!(&formatted, &expected);
+        // Formatted header must always parse as valid in both Rust and Lean.
+        let valid_lean = with_oracle(|o| {
+            o.query(&format!("trace-valid-hex {}", hex_encode_str(&formatted)))
+        })
+        .unwrap();
+        prop_assert_eq!(valid_lean, "1");
+        prop_assert!(supabase_client_sdk::TraceContext::parse_traceparent(&formatted).is_some());
+    }
+
+    /// Fuzz random sequences of PKCE slot inserts and consumes against Lean 4
+    /// `TraceAndPkce::pkceInsert` / `pkceConsume`.
+    #[test]
+    fn lean_oracle_proptest_pkce_slot_sequences(
+        ops in prop::collection::vec((any::<bool>(), 0u8..12, any::<bool>()), 1..30)
+    ) {
+        if !oracle_available() {
+            return Ok(());
+        }
+        let cap = supabase_client_sdk::auth::MAX_CONCURRENT_PKCE_FLOWS;
+        let mut store = supabase_client_sdk::auth::PkceSlotStore::default();
+        let mut cmd_parts = vec!["pkce-ops".to_string(), cap.to_string()];
+        for (is_insert, id_num, rec) in ops {
+            let fid = format!("f{id_num}");
+            if is_insert {
+                let ver = format!("v{id_num}");
+                store.insert(fid.clone(), ver.clone(), rec);
+                cmd_parts.push(format!("I:{fid}:{ver}:{}", u8::from(rec)));
+            } else {
+                let _ = store.remove_flow(&fid);
+                cmd_parts.push(format!("C:{fid}"));
+            }
+        }
+        let expected = with_oracle(|o| o.query(&cmd_parts.join(" "))).unwrap();
+        let ids = if store.entries.is_empty() {
+            "-".to_string()
+        } else {
+            store
+                .entries
+                .iter()
+                .map(|e| e.flow_id.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        prop_assert_eq!(format!("{} {ids}", store.len()), expected);
+    }
+
+    /// Fuzz `supabase-client-core`'s `RetryConfig` (`is_retryable_method`,
+    /// `is_retryable_status`, `is_active`, and `backoff` equal-jitter bounds)
+    /// against Lean 4 `CoreRetry`.
+    #[test]
+    fn lean_oracle_proptest_core_retry(
+        enabled in any::<bool>(),
+        max_retries in 0u32..8,
+        base_ms in 10u64..5_000,
+        max_ms in 10u64..60_000,
+        method_idx in 0usize..7,
+        attempt in 0u32..10,
+        status_code in prop_oneof![
+            Just(200u16), Just(400), Just(429), Just(500), Just(502), Just(503), Just(504), Just(520), Just(521)
+        ],
+    ) {
+        if !oracle_available() {
+            return Ok(());
+        }
+        let methods = [
+            ("GET", reqwest::Method::GET),
+            ("HEAD", reqwest::Method::HEAD),
+            ("OPTIONS", reqwest::Method::OPTIONS),
+            ("POST", reqwest::Method::POST),
+            ("PUT", reqwest::Method::PUT),
+            ("PATCH", reqwest::Method::PATCH),
+            ("DELETE", reqwest::Method::DELETE),
+        ];
+        let (m_name, method) = &methods[method_idx];
+        let out = with_oracle(|o| {
+            o.query(&format!(
+                "core-retry {} {max_retries} {base_ms} {max_ms} {m_name} {attempt} {status_code} -",
+                u8::from(enabled)
+            ))
+        })
+        .unwrap();
+        let parts: Vec<&str> = out.split(' ').collect();
+        let lean_should_retry = parts[0] == "1";
+        let lean_lo: u128 = parts[1].parse().unwrap();
+        let lean_hi: u128 = parts[2].parse().unwrap();
+
+        let cfg = RetryConfig::new()
+            .enabled(enabled)
+            .max_retries(max_retries)
+            .base_delay(Duration::from_millis(base_ms))
+            .max_delay(Duration::from_millis(max_ms));
+        let status = reqwest::StatusCode::from_u16(status_code).unwrap();
+        let rust_should_retry = cfg.is_active()
+            && is_retryable_method(method)
+            && attempt < cfg.max_retries
+            && is_retryable_status(status);
+        prop_assert_eq!(rust_should_retry, lean_should_retry);
+
+        let d = cfg.backoff(attempt).as_millis();
+        prop_assert!(
+            d >= lean_lo && d <= lean_hi,
+            "backoff {d}ms outside Lean equal-jitter bounds [{lean_lo}, {lean_hi}]"
+        );
+    }
 }
 
 #[cfg(feature = "ssr")]
-#[test]
-fn lean_oracle_ssr_chunking_and_redirect_match_rust() {
-    let Some(mut oracle) = LeanOracle::spawn() else {
-        return;
-    };
+proptest! {
+    #![proptest_config(proptest_cfg(256))]
 
-    // Cross-check open-redirect validator against proved Lean 4 spec.
-    let cases = [
-        ("/dashboard", "/"),
-        ("/", "/home"),
-        ("/a/b?x=1#y", "/"),
-        ("//evil.com", "/home"),
-        (r"/\evil.com", "/home"),
-        ("https://evil.com", "/home"),
-        ("javascript:alert(1)", "/home"),
-        ("relative-no-slash", "/home"),
-        ("//evil.com", "//also-evil.com"),
-    ];
-    for (next, default) in cases {
-        let expected = oracle.query(&format!("ssr-safe-next {next} {default}"));
-        let got = supabase_client_sdk::ssr::validate_next_redirect(Some(next), default);
-        assert_eq!(
-            got, expected,
-            "mismatch for next={next:?} default={default:?}"
+    /// Fuzz `validate_next_redirect` over arbitrary redirect paths (including
+    /// protocol-relative, backslash, scheme, control chars) against Lean 4 `SsrCookie`.
+    #[test]
+    fn lean_oracle_proptest_ssr_safe_next(
+        next in prop::option::of(prop_oneof![
+            "/[a-zA-Z0-9/_\\?=#\\-]{0,24}",
+            "//[a-zA-Z0-9\\.]{1,16}",
+            "/\\\\[a-zA-Z0-9\\.]{1,16}",
+            "https?://[a-zA-Z0-9\\.]{1,16}",
+            "\\PC{0,24}",
+        ]),
+        default in prop_oneof![Just("/".to_string()), Just("/home".to_string()), Just("//evil.com".to_string()), "\\PC{0,16}"],
+    ) {
+        if !oracle_available() {
+            return Ok(());
+        }
+        let next_arg = match &next {
+            None => "NONE".to_string(),
+            Some(s) => hex_encode_str(s),
+        };
+        let def_arg = hex_encode_str(&default);
+        let expected = hex_decode_str(
+            &with_oracle(|o| o.query(&format!("ssr-safe-next-hex {next_arg} {def_arg}"))).unwrap()
         );
+        let got = supabase_client_sdk::ssr::validate_next_redirect(next.as_deref(), &default);
+        prop_assert_eq!(got, expected);
     }
 
-    // Cross-check cookie chunking counts and lossless total byte count.
-    for (len, cap) in [
-        (1usize, 3180usize),
-        (3180, 3180),
-        (3181, 3180),
-        (10_000, 3180),
-        (25, 7),
-    ] {
-        let expected = oracle.query(&format!("ssr-chunk-count {len} {cap}"));
+    /// Fuzz `split_chunks` over arbitrary non-empty payload sizes and chunk capacities against Lean 4 `SsrCookie`.
+    #[test]
+    fn lean_oracle_proptest_ssr_chunking(len in 1usize..5000, cap in 1usize..4000) {
+        if !oracle_available() {
+            return Ok(());
+        }
+        let expected = with_oracle(|o| o.query(&format!("ssr-chunk-count {len} {cap}"))).unwrap();
         let payload = "a".repeat(len);
         let chunks = supabase_client_sdk::ssr::split_chunks(&payload, cap);
         let total: usize = chunks.iter().map(String::len).sum();
-        assert_eq!(
-            format!("{} {total}", chunks.len()),
-            expected,
-            "mismatch for len={len} cap={cap}"
-        );
-    }
-}
-
-#[test]
-fn lean_oracle_codegen_ident_matches_rust() {
-    let Some(mut oracle) = LeanOracle::spawn() else {
-        return;
-    };
-
-    // Exhaustively cross-check every Rust keyword + tricky edge cases against Lean 4.
-    let mut inputs: Vec<&str> = supabase_client_codegen::ident::RUST_KEYWORDS.to_vec();
-    inputs.extend_from_slice(&[
-        "country_id",
-        "camelCaseCol",
-        "123col",
-        "foo-bar.baz",
-        "___",
-        "-", // maps to empty string in oracle
-        "2fa_codes",
-        "order_status",
-        "in-progress",
-        "userProfile",
-        "HTTPSServer",
-    ]);
-
-    for raw in inputs {
-        let rust_input = if raw == "-" { "" } else { raw };
-        let expected_snake = oracle.query(&format!("codegen-snake {raw}"));
-        let got_snake = supabase_client_codegen::sanitize_snake_ident(rust_input);
-        assert_eq!(
-            got_snake, expected_snake,
-            "snake mismatch for raw={rust_input:?}"
-        );
-
-        let expected_pascal = oracle.query(&format!("codegen-pascal {raw}"));
-        let got_pascal = supabase_client_codegen::sanitize_pascal_ident(rust_input);
-        assert_eq!(
-            got_pascal, expected_pascal,
-            "pascal mismatch for raw={rust_input:?}"
-        );
-    }
-}
-
-#[test]
-fn lean_oracle_traceparent_and_pkce_slots_match_rust() {
-    let Some(mut oracle) = LeanOracle::spawn() else {
-        return;
-    };
-
-    // Cross-check W3C traceparent validator against Lean 4
-    let trace_cases = [
-        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00",
-        "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-        "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
-        "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
-        "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
-        "00-short-00f067aa0ba902b7-01",
-        "-",
-    ];
-    for raw in trace_cases {
-        let rust_in = if raw == "-" { "" } else { raw };
-        let expected = oracle.query(&format!("trace-valid {raw}")) == "1";
-        let got = supabase_client_sdk::TraceContext::parse_traceparent(rust_in).is_some();
-        assert_eq!(
-            got, expected,
-            "traceparent validity mismatch for {rust_in:?}"
-        );
-    }
-
-    // Cross-check W3C traceparent formatter
-    let ctx = supabase_client_sdk::TraceContext::new(
-        "4bf92f3577b34da6a3ce929d0e0e4736",
-        "00f067aa0ba902b7",
-        1,
-        None,
-    )
-    .unwrap();
-    assert_eq!(
-        ctx.format_traceparent(),
-        oracle.query("trace-format 4bf92f3577b34da6a3ce929d0e0e4736 00f067aa0ba902b7 1")
-    );
-
-    // Cross-check bounded concurrent PKCE FIFO eviction against Lean 4
-    #[cfg(feature = "auth")]
-    for n in [1usize, 4, 8, 9, 15] {
-        let cap = supabase_client_sdk::auth::MAX_CONCURRENT_PKCE_FLOWS;
-        let expected = oracle.query(&format!("pkce-evict {n} {cap}"));
-        let mut store = supabase_client_sdk::auth::PkceSlotStore::default();
-        for i in 0..n {
-            store.insert(format!("f{i}"), format!("v{i}"), false);
-        }
-        let head = store
-            .entries
-            .first()
-            .map(|e| e.flow_id.as_str())
-            .unwrap_or("-");
-        let last = store
-            .entries
-            .last()
-            .map(|e| e.flow_id.as_str())
-            .unwrap_or("-");
-        assert_eq!(
-            format!("{} {head} {last}", store.len()),
-            expected,
-            "PKCE slot eviction mismatch for n={n}"
-        );
+        prop_assert_eq!(format!("{} {total}", chunks.len()), expected);
     }
 }

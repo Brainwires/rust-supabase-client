@@ -8,6 +8,8 @@ mod scenarios_route;
 
 // The proptest dev-dependency is native-only.
 #[cfg(not(target_arch = "wasm32"))]
+mod lean_oracle;
+#[cfg(not(target_arch = "wasm32"))]
 mod proptest_channel;
 #[cfg(not(target_arch = "wasm32"))]
 mod proptest_conn;

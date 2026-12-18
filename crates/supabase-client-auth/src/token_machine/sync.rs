@@ -145,6 +145,7 @@ impl TokenMachine {
     /// emitted only if `always_emit`. Returns whether the tokens changed.
     fn adopt(
         &mut self,
+        now: Now,
         incoming: Option<TokenSet>,
         event: AuthChangeEvent,
         always_emit: bool,
@@ -167,8 +168,11 @@ impl TokenMachine {
             }
             self.write_tokens(incoming.clone(), false);
             if incoming.is_some() {
-                // Another client could refresh: a back-off here is stale.
+                // Another client could refresh: a back-off here is stale,
+                // and if a prior sign-out cancelled the auto-refresh loop we
+                // must resume it now that a session is held again.
                 self.auto.reset_backoff();
+                self.resume_auto_refresh(now);
             }
         } else if let (Some(held), Some(new)) = (self.tokens.as_mut(), incoming) {
             // The same tokens: take the payload (a user updated elsewhere)
@@ -269,7 +273,7 @@ impl TokenMachine {
             } else {
                 AuthChangeEvent::SignedOut
             };
-            self.adopt(stored, event, false);
+            self.adopt(now, stored, event, false);
             // What the stored chain's callers got when the chain was
             // replaced or cleared under a request: the newer tokens, or
             // `NoSession`.
@@ -363,11 +367,11 @@ impl TokenMachine {
                 // what every later read returns; the subscribers here are
                 // told, since memory had a session).
                 if self.tokens.is_some() {
-                    self.adopt(None, AuthChangeEvent::SignedOut, false);
+                    self.adopt(now, None, AuthChangeEvent::SignedOut, false);
                 }
             }
             Ok(Some(set)) => {
-                self.adopt(Some(set), AuthChangeEvent::SignedIn, reload.announce);
+                self.adopt(now, Some(set), AuthChangeEvent::SignedIn, reload.announce);
                 let due = self
                     .tokens
                     .as_ref()
@@ -427,7 +431,7 @@ impl TokenMachine {
             // that read brings is stale and already gone from storage.
             self.load_clears.explicit = true;
         }
-        self.adopt(session, event, true);
+        self.adopt(now, session, event, true);
     }
 
     /// The tab was hidden or shown.
