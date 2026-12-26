@@ -9,7 +9,7 @@ name: Proptest nightly
 
 on:
   schedule:
-    - cron: "41 2 * * *" # daily 02:41 UTC
+    - cron: "41 2 * * 0" # weekly Sundays 02:41 UTC
   workflow_dispatch:
     inputs:
       cases:
