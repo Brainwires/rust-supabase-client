@@ -281,7 +281,7 @@ jobs:
           mkdir -p mutants-out/lean-oracle
           set +e
           cargo mutants \
-            --jobs 2 \
+            --jobs 4 \
             --timeout 180 \
             --build-timeout 600 \
             --output mutants-out/lean-oracle \
