@@ -130,7 +130,7 @@ jobs:
 
   mutants:
     name: cargo-mutants (${{ matrix.name }})
-    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.crate == 'all' || inputs.crate == matrix.name) }}
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     # runners-first: manual informational sweep, GitHub-hosted only (not in ci.yml's runner picker)
     runs-on: ubuntu-latest
     timeout-minutes: 240
@@ -204,16 +204,21 @@ jobs:
               -- --lib --test wiremock_tests
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        if: ${{ inputs.crate == 'all' || inputs.crate == matrix.name }}
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        if: ${{ inputs.crate == 'all' || inputs.crate == matrix.name }}
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ inputs.crate == 'all' || inputs.crate == matrix.name }}
         with:
           key: mutants-${{ matrix.name }}
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        if: ${{ inputs.crate == 'all' || inputs.crate == matrix.name }}
         with:
           tool: cargo-mutants
       - name: cargo mutants
+        if: ${{ inputs.crate == 'all' || inputs.crate == matrix.name }}
         # Exit codes: 0 = all caught, 2 = missed mutants, 3 = timeouts.
         # Any other exit code (e.g. 1 usage/IO error, 4 baseline test failure)
         # MUST fail the job loudly instead of silently reporting green.
@@ -242,7 +247,7 @@ jobs:
             echo "- Caught: $caught | Missed: $missed | Timeout: $timeout | Unviable: $unviable"
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (inputs.crate == 'all' || inputs.crate == matrix.name) }}
         with:
           name: mutants-${{ matrix.name }}
           path: mutants-out/${{ matrix.name }}/mutants.out

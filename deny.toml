@@ -7,7 +7,14 @@ all-features = true
 [advisories]
 # Unmaintained/unsound/yanked crates fail the check; vulnerabilities always do.
 yanked = "deny"
-ignore = []
+ignore = [
+    # zbus 4.4.0 D-Bus service disconnect DoS, pulled in transitively only by
+    # the optional `keyring-store` feature (`keyring 3.6.3` -> `secret-service
+    # 4.0.0`, which pins `zbus = "^4"`). supabase-client-auth acts only as a
+    # local desktop keyring client, not a system D-Bus service. Revisit once
+    # a stable `keyring` release moves to `zbus >= 5.18`.
+    "RUSTSEC-2026-0724",
+]
 
 [licenses]
 # Licenses compatible with distributing this crate under MIT OR Apache-2.0.
