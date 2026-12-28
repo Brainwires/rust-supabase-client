@@ -81,6 +81,9 @@ uuid = { workspace = true }
 wiremock.workspace = true
 supabase-client-codegen.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+proptest.workspace = true
+
 [[test]]
 name = "session_token"
 required-features = ["auth", "query", "storage", "functions", "graphql"]

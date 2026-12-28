@@ -378,5 +378,133 @@ mod tests {
                 }
             }
         }
+
+        fn with_oracle<R>(
+            f: impl FnOnce(
+                &mut std::process::ChildStdin,
+                &mut std::io::BufReader<std::process::ChildStdout>,
+            ) -> R,
+        ) -> Option<R> {
+            use std::io::{BufReader, Write};
+            use std::path::PathBuf;
+            use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+            use std::sync::{Mutex, OnceLock};
+
+            struct Oracle(Child, ChildStdin, BufReader<ChildStdout>);
+            impl Drop for Oracle {
+                fn drop(&mut self) {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+            }
+            static ORACLE: OnceLock<Mutex<Option<Oracle>>> = OnceLock::new();
+            let mutex = ORACLE.get_or_init(|| {
+                let bin = std::env::var_os("SUPABASE_LEAN_ORACLE")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                            .join("../../formal/lean/.lake/build/bin/supabase-oracle")
+                    });
+                if !bin.exists() {
+                    if std::env::var_os("SUPABASE_LEAN_ORACLE").is_some() {
+                        panic!("SUPABASE_LEAN_ORACLE set to {:?}, but file not found", bin);
+                    }
+                    return Mutex::new(None);
+                }
+                let mut child = Command::new(&bin)
+                    .arg("batch")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .expect("spawn supabase-oracle");
+                let stdin = child.stdin.take().unwrap();
+                let stdout = BufReader::new(child.stdout.take().unwrap());
+                let _ = Write::flush(&mut std::io::sink());
+                Mutex::new(Some(Oracle(child, stdin, stdout)))
+            });
+            let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_mut().map(|o| f(&mut o.1, &mut o.2))
+        }
+
+        fn query_oracle(cmd: &str) -> Option<String> {
+            use std::io::{BufRead, Write};
+            with_oracle(|stdin, stdout| {
+                writeln!(stdin, "{cmd}").unwrap();
+                stdin.flush().unwrap();
+                let mut line = String::new();
+                stdout.read_line(&mut line).unwrap();
+                line.trim_end_matches(['\r', '\n']).to_string()
+            })
+        }
+
+        fn hex_encode_str(s: &str) -> String {
+            if s.is_empty() {
+                return "-".to_string();
+            }
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut out = String::with_capacity(s.len() * 2);
+            for &b in s.as_bytes() {
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+            out
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(256))]
+
+            /// Fuzz `parse_retry_after` (delta-seconds & malformed headers) against Lean `StorageRetry`.
+            #[test]
+            fn lean_oracle_proptest_storage_retry_after_delta(
+                raw in prop_oneof![
+                    "[0-9]{0,6}",
+                    " {0,3}[0-9]{1,3} {0,3}",
+                    "[a-zA-Z\\-]{0,16}",
+                ]
+            ) {
+                let Some(lean) = query_oracle(&format!(
+                    "storage-retry-after-hex {}",
+                    hex_encode_str(&raw)
+                )) else {
+                    return Ok(());
+                };
+                let rust = match parse_retry_after(&raw, 1_700_000_000) {
+                    RetryAfter::Wait(d) => format!("wait {}", d.as_secs()),
+                    RetryAfter::TooLong => "too_long".to_string(),
+                    RetryAfter::Unusable => "unusable".to_string(),
+                };
+                prop_assert_eq!(rust, lean);
+            }
+
+            /// Fuzz `is_retryable_status` and `jittered_delay` cap bounds against Lean `StorageRetry`.
+            #[test]
+            fn lean_oracle_proptest_storage_status_and_jitter_bounds(
+                status_code in prop_oneof![
+                    200u16..206, 400u16..435, 500u16..535
+                ],
+                attempt in 0u32..4,
+            ) {
+                let Some(lean) = query_oracle(&format!(
+                    "storage-retry 1 GET {attempt} {status_code} -"
+                )) else {
+                    return Ok(());
+                };
+                let status = StatusCode::from_u16(status_code).unwrap();
+                let rust_retryable = attempt < MAX_RETRIES
+                    && is_retryable_status(status)
+                    && status != StatusCode::TOO_MANY_REQUESTS;
+                if rust_retryable {
+                    let parts: Vec<&str> = lean.split(' ').collect();
+                    prop_assert_eq!(parts[0], "retry");
+                    let lean_cap_ms: u128 = parts[1].parse().unwrap();
+                    let lean_hdr: u32 = parts[2].parse().unwrap();
+                    prop_assert_eq!(lean_hdr, attempt + 1);
+                    let d = jittered_delay(attempt + 1).as_millis();
+                    prop_assert!(d <= lean_cap_ms, "jittered delay {}ms exceeded Lean cap {}ms", d, lean_cap_ms);
+                } else {
+                    prop_assert_eq!(lean, "no");
+                }
+            }
+        }
     }
 }

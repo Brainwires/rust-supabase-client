@@ -17,7 +17,8 @@ fi
 echo "==> Building all Lean 4 proofs and supabase-oracle binary"
 lake build
 
-echo "==> Auditing axioms of all 62 headline theorems"
+THEOREM_COUNT="$(grep -c '^#print axioms ' check_axioms.lean)"
+echo "==> Auditing axioms of all ${THEOREM_COUNT} headline theorems"
 AXIOM_OUT="$(lake env lean check_axioms.lean 2>&1)"
 echo "$AXIOM_OUT"
 
@@ -40,4 +41,4 @@ if [ -n "$BAD_AXIOMS" ]; then
   exit 1
 fi
 
-echo "==> Lean 4 verification & axiom audit PASSED (62 theorems, 0 sorry, 0 custom axioms)"
+echo "==> Lean 4 verification & axiom audit PASSED (${THEOREM_COUNT} theorems, 0 sorry, 0 custom axioms)"

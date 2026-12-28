@@ -199,7 +199,7 @@ test-auth-machine-proptest:
 lean:
 	./formal/lean/verify.sh
 	SUPABASE_LEAN_ORACLE="$$PWD/formal/lean/.lake/build/bin/supabase-oracle" \
-		cargo test --locked -p supabase-client-sdk --all-features --test lean_oracle
+		cargo test --locked --workspace --all-features lean_oracle
 
 # Advisories, licenses, bans and sources (deny.toml).
 deny:

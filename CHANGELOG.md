@@ -9,7 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Realtime (`#24`, contributed by `@scadra`):** the client speaks Realtime protocol `2.0.0` (`vsn=2.0.0`), as supabase-js and supabase-swift do. Frames are Phoenix V2 JSON arrays (`[join_ref, ref, topic, event, payload]`), and the binary user broadcast frame the server uses for broadcasts sent from the database (`realtime.send`) or the single-message HTTP endpoint reaches `on_broadcast` callbacks like any other broadcast, with its `meta` when the frame has metadata. A user broadcast with a binary payload is dropped with a warning, as the callbacks take JSON. Persisting a broadcast over WebSocket is still refused locally; use `http_send_with_options`.
+- **Realtime (`#24`, `#42`, contributed by `@scadra`):** the client speaks Realtime protocol `2.0.0` (`vsn=2.0.0`), as supabase-js and supabase-swift do. Frames are Phoenix V2 JSON arrays (`[join_ref, ref, topic, event, payload]`), and the binary user broadcast frame the server uses for broadcasts sent from the database (`realtime.send`) or the single-message HTTP endpoint is decoded (including frame `meta` validation) and its JSON payload reaches `on_broadcast` callbacks like any other broadcast. A user broadcast with a binary payload is dropped with a warning, as the callbacks take JSON. Persisting a broadcast over WebSocket is still refused locally; use `http_send_with_options`.
+
+## [1.1.1] - 2026-12-18
+
+Patch release shipping three production bugfixes caught by our expanded live integration and Lean 4 differential fuzzing suites, alongside 111 machine-checked Lean 4 theorems and workspace-wide testing hardening (`#41`, `#43`).
+
+### Fixed
+
+- **Query (`supabase-client-query`):** Fixed `strip_nulls()` on array queries, mutations, and RPCs to send PostgREST's required `Accept: application/vnd.pgrst.array+json;nulls=stripped` header instead of `application/json;nulls=stripped` (caught by live `supabase start` integration testing).
+- **Auth (`supabase-client-auth`):** Fixed cross-tab session adoption (`token_machine/sync.rs::adopt`) to call `resume_auto_refresh(now)` when adopting a signed-in session from another tab or storage after a prior local sign-out had cancelled the auto-refresh task (caught by Lean 4 lockstep trace fuzzing).
+- **Functions (`supabase-client-functions`):** Fixed `SseParser::feed()` to treat empty `b""` chunks as a no-op so an empty chunk arriving between `\r` and `\n` never clears `skip_lf` and spuriously dispatches an incomplete SSE event mid-stream (caught by Lean 4 chunk-boundary invariance fuzzing).
+
+### Testing & Formal Verification
+
+- Expanded Lean 4 formal verification from 62 → **111 machine-checked theorems** (0 `sorry`, 0 custom axioms) across 12 modules (`StateMachineTraces`, `JwtVerify`, `StoragePathAndTus`, `SseFraming`, `CoreRetry`, plus extended `StorageRetry` and `QueryFilter`), coupled with **28 workspace differential tests** (`proptest` hex-framed fuzzing + multi-step lockstep Sans-IO state machine trace replay) and a nightly `mutants-lean-oracle` efficacy job.
+- Raised offline line coverage gate to **≥ 93%** (94.36% measured), expanded live `supabase start` integration coverage to 9 crates (adding `codegen`, `ssr`, and `graphql`), added OpenTelemetry in-memory span/metric assertions, `trybuild` compile-fail `Column<T, V>` UI tests, full WASM JS binding coverage (133 Node tests + Chrome/Firefox `BrowserPasskeyAuthenticator` tests), and CI compile checks for all 4 starter examples.
 
 ## [1.1.0] - 2026-12-17
 

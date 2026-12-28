@@ -1,28 +1,35 @@
 name: Formal Verification (Lean 4)
 
-# Machine-checked Lean 4 formal verification (formal/lean/) and Rust differential
-# oracle tests against supabase-client-realtime, supabase-client-auth, and
-# supabase-client-storage.
+# Machine-checked Lean 4 formal verification (formal/lean/, 111 theorems, 0 sorry,
+# 0 custom axioms) and Rust differential oracle tests (exhaustive, wiremock,
+# randomized proptest fuzzing, and multi-step lockstep Sans-IO state machine
+# trace replay) across all Lean-modeled crates.
 on:
   pull_request:
     paths:
       - 'formal/lean/**'
+      - 'crates/supabase-client-core/**'
       - 'crates/supabase-client-realtime/**'
       - 'crates/supabase-client-auth/**'
       - 'crates/supabase-client-storage/**'
+      - 'crates/supabase-client-functions/**'
       - 'crates/supabase-client-query/**'
       - 'crates/supabase-client-ssr/**'
+      - 'crates/supabase-client-codegen/**'
       - 'crates/supabase-client-sdk/tests/lean_oracle.rs'
       - '.github/workflows/formal-lean.yml'
   push:
     branches: [ main ]
     paths:
       - 'formal/lean/**'
+      - 'crates/supabase-client-core/**'
       - 'crates/supabase-client-realtime/**'
       - 'crates/supabase-client-auth/**'
       - 'crates/supabase-client-storage/**'
+      - 'crates/supabase-client-functions/**'
       - 'crates/supabase-client-query/**'
       - 'crates/supabase-client-ssr/**'
+      - 'crates/supabase-client-codegen/**'
       - 'crates/supabase-client-sdk/tests/lean_oracle.rs'
       - '.github/workflows/formal-lean.yml'
   workflow_dispatch:
@@ -63,8 +70,9 @@ jobs:
         with:
           key: formal-lean
 
-      - name: Run Rust differential tests against verified Lean 4 oracle
+      - name: Run all workspace Rust differential & lockstep trace tests against Lean 4 oracle
         env:
           SUPABASE_LEAN_ORACLE: ${{ github.workspace }}/formal/lean/.lake/build/bin/supabase-oracle
+          PROPTEST_CASES: "512"
         run: |
-          cargo test --locked -p supabase-client-sdk --all-features --test lean_oracle
+          cargo test --locked --workspace --all-features lean_oracle

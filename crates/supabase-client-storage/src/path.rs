@@ -260,4 +260,157 @@ mod tests {
             );
         }
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod lean_oracle_storage_path_tests {
+        use super::*;
+        use std::io::{BufRead, BufReader, Write};
+        use std::path::PathBuf;
+        use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+        use std::sync::{Mutex, OnceLock};
+
+        struct LeanOracle {
+            child: Child,
+            stdin: ChildStdin,
+            stdout: BufReader<ChildStdout>,
+        }
+
+        impl LeanOracle {
+            fn spawn() -> Option<Self> {
+                let bin = std::env::var_os("SUPABASE_LEAN_ORACLE")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                            .join("../../formal/lean/.lake/build/bin/supabase-oracle")
+                    });
+                if !bin.exists() {
+                    if std::env::var_os("SUPABASE_LEAN_ORACLE").is_some() {
+                        panic!("SUPABASE_LEAN_ORACLE set to {:?}, but file not found", bin);
+                    }
+                    return None;
+                }
+                let mut child = Command::new(&bin)
+                    .arg("batch")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .expect("spawn supabase-oracle");
+                let stdin = child.stdin.take().expect("oracle stdin");
+                let stdout = BufReader::new(child.stdout.take().expect("oracle stdout"));
+                Some(Self {
+                    child,
+                    stdin,
+                    stdout,
+                })
+            }
+
+            fn query(&mut self, cmd: &str) -> String {
+                writeln!(self.stdin, "{cmd}").expect("write to oracle");
+                self.stdin.flush().expect("flush oracle");
+                let mut line = String::new();
+                self.stdout.read_line(&mut line).expect("read from oracle");
+                line.trim_end_matches(['\r', '\n']).to_string()
+            }
+        }
+
+        impl Drop for LeanOracle {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+
+        fn with_oracle<R>(f: impl FnOnce(&mut LeanOracle) -> R) -> Option<R> {
+            static ORACLE: OnceLock<Mutex<Option<LeanOracle>>> = OnceLock::new();
+            let mutex = ORACLE.get_or_init(|| Mutex::new(LeanOracle::spawn()));
+            let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_mut().map(f)
+        }
+
+        fn oracle_available() -> bool {
+            with_oracle(|_| ()).is_some()
+        }
+
+        fn hex_encode_str(s: &str) -> String {
+            if s.is_empty() {
+                return "-".to_string();
+            }
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut out = String::with_capacity(s.len() * 2);
+            for &b in s.as_bytes() {
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+            out
+        }
+
+        fn hex_decode_str(hex: &str) -> String {
+            if hex == "-" {
+                return String::new();
+            }
+            let bytes: Vec<u8> = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect();
+            String::from_utf8(bytes).unwrap()
+        }
+
+        fn proptest_cfg() -> ProptestConfig {
+            let mut cfg = ProptestConfig::default();
+            if std::env::var_os("PROPTEST_CASES").is_none() {
+                cfg.cases = 256;
+            }
+            cfg
+        }
+
+        proptest! {
+            #![proptest_config(proptest_cfg())]
+
+            /// Fuzz `bucket_segment` against Lean `StoragePathAndTus.bucketSegment`.
+            #[test]
+            fn lean_oracle_proptest_storage_bucket_segment(
+                id in segment(),
+                slash in any::<bool>(),
+            ) {
+                if !oracle_available() {
+                    return Ok(());
+                }
+                let raw = if slash { format!("{id}/x") } else { id };
+                let lean = with_oracle(|o| {
+                    o.query(&format!("storage-bucket-hex {}", hex_encode_str(&raw)))
+                })
+                .unwrap();
+                let rust_ok = bucket_segment(&raw).is_ok();
+                prop_assert_eq!(rust_ok, lean == "ok", "bucket_segment mismatch for {:?}", raw);
+            }
+
+            /// Fuzz `normalize_object_path` against Lean `StoragePathAndTus.normalizeObjectPath`.
+            #[test]
+            fn lean_oracle_proptest_storage_object_path(
+                segs in prop::collection::vec(segment(), 0..6),
+                leading in "/{0,2}",
+                trailing in "/{0,2}",
+            ) {
+                if !oracle_available() {
+                    return Ok(());
+                }
+                let path = format!("{leading}{}{trailing}", segs.join("/"));
+                let lean = with_oracle(|o| {
+                    o.query(&format!("storage-obj-hex {}", hex_encode_str(&path)))
+                })
+                .unwrap();
+                match normalize_object_path(&path) {
+                    Ok(norm) => {
+                        let expected_hex = lean
+                            .strip_prefix("ok ")
+                            .expect("Lean should accept valid object path");
+                        prop_assert_eq!(norm, hex_decode_str(expected_hex));
+                    }
+                    Err(_) => {
+                        prop_assert_eq!(lean, "err", "Lean should reject invalid path {:?}", path);
+                    }
+                }
+            }
+        }
+    }
 }

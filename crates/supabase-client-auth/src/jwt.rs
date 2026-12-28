@@ -581,4 +581,283 @@ mod tests {
         assert!(!is_locally_verifiable("HS256"));
         assert!(!is_locally_verifiable("PS256"));
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod lean_oracle_jwt_tests {
+        use super::*;
+        use proptest::prelude::*;
+        use std::io::{BufRead, BufReader, Write};
+        use std::path::PathBuf;
+        use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+        use std::sync::{Mutex, OnceLock};
+
+        struct LeanOracle {
+            child: Child,
+            stdin: ChildStdin,
+            stdout: BufReader<ChildStdout>,
+        }
+
+        impl LeanOracle {
+            fn spawn() -> Option<Self> {
+                let bin = std::env::var_os("SUPABASE_LEAN_ORACLE")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                            .join("../../formal/lean/.lake/build/bin/supabase-oracle")
+                    });
+                if !bin.exists() {
+                    if std::env::var_os("SUPABASE_LEAN_ORACLE").is_some() {
+                        panic!("SUPABASE_LEAN_ORACLE set to {:?}, but file not found", bin);
+                    }
+                    return None;
+                }
+                let mut child = Command::new(&bin)
+                    .arg("batch")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .expect("spawn supabase-oracle");
+                let stdin = child.stdin.take().expect("oracle stdin");
+                let stdout = BufReader::new(child.stdout.take().expect("oracle stdout"));
+                Some(Self {
+                    child,
+                    stdin,
+                    stdout,
+                })
+            }
+
+            fn query(&mut self, cmd: &str) -> String {
+                writeln!(self.stdin, "{cmd}").expect("write to oracle");
+                self.stdin.flush().expect("flush oracle");
+                let mut line = String::new();
+                self.stdout.read_line(&mut line).expect("read from oracle");
+                line.trim_end_matches(['\r', '\n']).to_string()
+            }
+        }
+
+        impl Drop for LeanOracle {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+
+        fn with_oracle<R>(f: impl FnOnce(&mut LeanOracle) -> R) -> Option<R> {
+            static ORACLE: OnceLock<Mutex<Option<LeanOracle>>> = OnceLock::new();
+            let mutex = ORACLE.get_or_init(|| Mutex::new(LeanOracle::spawn()));
+            let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_mut().map(f)
+        }
+
+        fn oracle_available() -> bool {
+            with_oracle(|_| ()).is_some()
+        }
+
+        fn hex_encode_str(s: &str) -> String {
+            if s.is_empty() {
+                return "-".to_string();
+            }
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut out = String::with_capacity(s.len() * 2);
+            for &b in s.as_bytes() {
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+            out
+        }
+
+        fn proptest_cfg() -> ProptestConfig {
+            let mut cfg = ProptestConfig::default();
+            if std::env::var_os("PROPTEST_CASES").is_none() {
+                cfg.cases = 256;
+            }
+            cfg
+        }
+
+        proptest! {
+            #![proptest_config(proptest_cfg())]
+
+            /// Fuzz `is_locally_verifiable` over known + arbitrary alg strings against Lean `JwtVerify`.
+            #[test]
+            fn lean_oracle_proptest_jwt_alg_allowlist(
+                alg in prop_oneof![
+                    Just("RS256".to_string()),
+                    Just("ES256".to_string()),
+                    Just("EdDSA".to_string()),
+                    Just("HS256".to_string()),
+                    Just("HS384".to_string()),
+                    Just("HS512".to_string()),
+                    Just("none".to_string()),
+                    Just("NONE".to_string()),
+                    Just("PS256".to_string()),
+                    Just("".to_string()),
+                    "[a-zA-Z0-9_\\-]{0,12}",
+                ]
+            ) {
+                if !oracle_available() {
+                    return Ok(());
+                }
+                let expected = with_oracle(|o| o.query(&format!("jwt-alg-hex {}", hex_encode_str(&alg)))).unwrap() == "1";
+                prop_assert_eq!(is_locally_verifiable(&alg), expected);
+            }
+
+            /// Fuzz `validate_times` around `exp` and `nbf` leeway boundaries against Lean `JwtVerify`.
+            #[test]
+            fn lean_oracle_proptest_jwt_validate_times(
+                now in 1_000_000i64..2_000_000i64,
+                exp_delta in prop::option::of(-20i64..20i64),
+                nbf_mode in 0u8..4,
+                nbf_delta in -20i64..20i64,
+            ) {
+                if !oracle_available() {
+                    return Ok(());
+                }
+                let mut map = serde_json::Map::new();
+                let exp_arg = match exp_delta {
+                    None => "-".to_string(),
+                    Some(d) => {
+                        let e = now + d;
+                        map.insert("exp".to_string(), serde_json::json!(e));
+                        e.to_string()
+                    }
+                };
+                let nbf_arg = match nbf_mode {
+                    0 => "none".to_string(),
+                    1 => {
+                        map.insert("nbf".to_string(), serde_json::Value::Null);
+                        "none".to_string()
+                    }
+                    2 => {
+                        map.insert("nbf".to_string(), serde_json::json!("not-an-int"));
+                        "bad".to_string()
+                    }
+                    _ => {
+                        let n = now + nbf_delta;
+                        map.insert("nbf".to_string(), serde_json::json!(n));
+                        format!("int:{n}")
+                    }
+                };
+                let expected = with_oracle(|o| {
+                    o.query(&format!("jwt-times {exp_arg} {nbf_arg} {now}"))
+                })
+                .unwrap() == "1";
+                let got = validate_times(&serde_json::Value::Object(map), now).is_ok();
+                prop_assert_eq!(got, expected);
+            }
+
+            /// Fuzz `validate_options` (`iss` & string/array `aud`) against Lean `JwtVerify`.
+            #[test]
+            fn lean_oracle_proptest_jwt_validate_options(
+                exp_iss in prop::option::of(prop_oneof![Just("issA"), Just("issB")]),
+                act_iss in prop::option::of(prop_oneof![Just("issA"), Just("issB"), Just("issC")]),
+                exp_aud in prop::option::of(prop_oneof![Just("aud1"), Just("aud2")]),
+                aud_as_array in any::<bool>(),
+                act_auds in prop::collection::vec(prop_oneof![Just("aud1"), Just("aud2"), Just("aud3")], 0..3),
+            ) {
+                if !oracle_available() {
+                    return Ok(());
+                }
+                let mut map = serde_json::Map::new();
+                if let Some(i) = act_iss {
+                    map.insert("iss".to_string(), serde_json::json!(i));
+                }
+                let lean_auds: Vec<&str> = if aud_as_array {
+                    map.insert("aud".to_string(), serde_json::json!(act_auds));
+                    act_auds.clone()
+                } else if let Some(&first) = act_auds.first() {
+                    map.insert("aud".to_string(), serde_json::json!(first));
+                    vec![first]
+                } else {
+                    vec![]
+                };
+                let mut opts = JwtVerifyOptions::new();
+                if let Some(i) = exp_iss {
+                    opts = opts.issuer(i);
+                }
+                if let Some(a) = exp_aud {
+                    opts = opts.audience(a);
+                }
+                let auds_csv = if lean_auds.is_empty() {
+                    "-".to_string()
+                } else {
+                    lean_auds.join(",")
+                };
+                let expected = with_oracle(|o| {
+                    o.query(&format!(
+                        "jwt-iss-aud {} {} {} {auds_csv}",
+                        exp_iss.unwrap_or("-"),
+                        act_iss.unwrap_or("-"),
+                        exp_aud.unwrap_or("-"),
+                    ))
+                })
+                .unwrap() == "1";
+                let got = validate_options(&serde_json::Value::Object(map), &opts).is_ok();
+                prop_assert_eq!(got, expected);
+            }
+        }
+
+        #[cfg(feature = "jwt-verify")]
+        proptest! {
+            #![proptest_config(proptest_cfg())]
+
+            /// Fuzz JWK metadata & algorithm/key-type rejection in `verify_signature`
+            /// against Lean `JwtVerify::jwkCompatible`: whenever Lean rejects a
+            /// JWK/alg combination, Rust MUST reject it before crypto verification!
+            #[test]
+            fn lean_oracle_proptest_jwt_jwk_guards(
+                alg in prop_oneof![Just("RS256"), Just("ES256"), Just("EdDSA"), Just("HS256"), Just("none")],
+                kty in prop_oneof![Just("RSA"), Just("EC"), Just("OKP"), Just("oct")],
+                crv in prop::option::of(prop_oneof![Just("P-256"), Just("P-384"), Just("Ed25519")]),
+                use_ in prop::option::of(prop_oneof![Just("sig"), Just("enc")]),
+                ops_mode in 0u8..4,
+                jwk_alg in prop::option::of(prop_oneof![Just("RS256"), Just("ES256"), Just("EdDSA"), Just("HS256")]),
+            ) {
+                if !oracle_available() {
+                    return Ok(());
+                }
+                let (key_ops, ops_arg) = match ops_mode {
+                    0 => (None, "-"),
+                    1 => (Some(vec![]), "EMPTY"),
+                    2 => (Some(vec!["sign".to_string()]), "sign"),
+                    _ => (Some(vec!["verify".to_string()]), "verify"),
+                };
+                let lean_compat = with_oracle(|o| {
+                    o.query(&format!(
+                        "jwt-jwk {alg} {kty} {} {} {ops_arg} {}",
+                        crv.unwrap_or("-"),
+                        use_.unwrap_or("-"),
+                        jwk_alg.unwrap_or("-"),
+                    ))
+                })
+                .unwrap() == "1";
+
+                let jwk: crate::types::Jwk = serde_json::from_value(serde_json::json!({
+                    "kty": kty,
+                    "crv": crv,
+                    "use": use_,
+                    "key_ops": key_ops,
+                    "alg": jwk_alg,
+                }))
+                .unwrap();
+
+                let res = verify_signature(alg, &jwk, b"h.p", b"sig");
+                if !lean_compat {
+                    // Fail-closed: whenever Lean says incompatible, Rust MUST return Err
+                    // AND not with a "missing field" key-material error (metadata guard fires first).
+                    let err_msg = res.unwrap_err().to_string();
+                    prop_assert!(
+                        !err_msg.contains("is missing the"),
+                        "metadata guard should reject before key material check: {err_msg}"
+                    );
+                } else {
+                    // Compatible metadata proceeds to key-material extraction (missing n/x/y).
+                    let err_msg = res.unwrap_err().to_string();
+                    prop_assert!(
+                        err_msg.contains("is missing the"),
+                        "expected key-material check after passing metadata guards, got: {err_msg}"
+                    );
+                }
+            }
+        }
+    }
 }

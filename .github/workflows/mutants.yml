@@ -1,15 +1,41 @@
 name: Mutation testing
 
-# Nightly cargo-mutants run over the crates whose logic is most covered by
-# offline tests: PostgREST query building, the auth client, the realtime
-# wire protocol, and the storage, functions and GraphQL HTTP clients. Informational only: missed mutants (and timeouts) never fail
-# the workflow; read the `mutants-*` artifacts (mutants.out/missed.txt,
-# caught.txt, timeout.txt, unviable.txt, outcomes.json) instead.
+# Two modes:
+# 1. Pull requests touching `crates/**/*.rs`: runs a fast `--in-diff` mutation
+#    check over only the lines changed by the PR (typically 2-5 min).
+# 2. Manual `workflow_dispatch`: runs the full-crate sweep across all 11 crate
+#    targets + the Lean 4 differential oracle efficacy suite (or a single
+#    selected target via the `crate` input).
+#
+# No daily cron: `cargo-mutants` is deterministic, so re-running full-crate
+# sweeps every night on unchanged `main` produces no new signal.
 
 on:
-  schedule:
-    - cron: "17 3 * * *" # daily 03:17 UTC
+  pull_request:
+    paths:
+      - "crates/**/*.rs"
+      - ".github/workflows/mutants.yml"
   workflow_dispatch:
+    inputs:
+      crate:
+        description: "Target to sweep (or 'all')"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - core
+          - ssr
+          - codegen
+          - query
+          - auth
+          - realtime-protocol
+          - realtime-machine
+          - auth-token-machine
+          - storage
+          - functions
+          - graphql
+          - lean-oracle
 
 permissions:
   contents: read
@@ -27,9 +53,85 @@ env:
 # resolves to), with the same pins as ci.yml.
 
 jobs:
+  mutants-pr:
+    name: cargo-mutants (PR diff)
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+      - name: Generate PR Rust diff
+        id: diff
+        run: |
+          git diff "origin/${{ github.base_ref }}...HEAD" -- 'crates/**/*.rs' > pr.diff
+          if [ -s pr.diff ]; then
+            echo "has_diff=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_diff=false" >> "$GITHUB_OUTPUT"
+            echo "No Rust source changes under crates/; skipping mutation check." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        if: steps.diff.outputs.has_diff == 'true'
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.diff.outputs.has_diff == 'true'
+        with:
+          key: mutants-pr
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        if: steps.diff.outputs.has_diff == 'true'
+        with:
+          tool: cargo-mutants
+      - name: cargo mutants (--in-diff)
+        if: steps.diff.outputs.has_diff == 'true'
+        run: |
+          mkdir -p mutants-out/pr
+          set +e
+          cargo mutants \
+            --in-diff pr.diff \
+            --jobs 2 \
+            --timeout 120 \
+            --build-timeout 600 \
+            --output mutants-out/pr \
+            --workspace --all-features -- --lib
+          rc=$?
+          set -e
+          echo "cargo-mutants (PR diff) exited with status $rc"
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ] && [ "$rc" -ne 3 ]; then
+            exit "$rc"
+          fi
+          out_dir="mutants-out/pr/mutants.out"
+          caught=$(wc -l < "$out_dir/caught.txt" 2>/dev/null || echo 0)
+          missed=$(wc -l < "$out_dir/missed.txt" 2>/dev/null || echo 0)
+          timeout=$(wc -l < "$out_dir/timeout.txt" 2>/dev/null || echo 0)
+          unviable=$(wc -l < "$out_dir/unviable.txt" 2>/dev/null || echo 0)
+          {
+            echo "### cargo-mutants (PR diff)"
+            echo "- Caught: $caught | Missed: $missed | Timeout: $timeout | Unviable: $unviable"
+            if [ "$missed" -gt 0 ]; then
+              echo ""
+              echo "#### Missed mutants"
+              echo '```'
+              cat "$out_dir/missed.txt"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$missed" -gt 0 ]; then
+            echo "::warning::cargo-mutants found $missed missed mutant(s) in this PR diff — see job summary."
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.diff.outputs.has_diff == 'true' }}
+        with:
+          name: mutants-pr
+          path: mutants-out/pr/mutants.out
+          if-no-files-found: warn
+
   mutants:
     name: cargo-mutants (${{ matrix.name }})
-    # runners-first: nightly informational job, GitHub-hosted only (not in ci.yml's runner picker)
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.crate == 'all' || inputs.crate == matrix.name) }}
+    # runners-first: manual informational sweep, GitHub-hosted only (not in ci.yml's runner picker)
     runs-on: ubuntu-latest
     timeout-minutes: 240
     strategy:
@@ -144,4 +246,70 @@ jobs:
         with:
           name: mutants-${{ matrix.name }}
           path: mutants-out/${{ matrix.name }}/mutants.out
+          if-no-files-found: error
+
+  mutants-lean-oracle:
+    name: cargo-mutants (lean-oracle efficacy)
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.crate == 'all' || inputs.crate == 'lean-oracle') }}
+    # Proves our formally verified Lean 4 differential oracles actually kill
+    # injected Rust logic bugs on Lean-modeled modules when run in isolation.
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Install elan & pinned Lean 4 toolchain
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$(cat formal/lean/lean-toolchain)"
+      - name: Build Lean 4 supabase-oracle
+        run: ./formal/lean/verify.sh
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: mutants-lean-oracle
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: cargo-mutants
+      - name: cargo mutants against Lean 4 differential oracle
+        env:
+          SUPABASE_LEAN_ORACLE: ${{ github.workspace }}/formal/lean/.lake/build/bin/supabase-oracle
+        run: |
+          mkdir -p mutants-out/lean-oracle
+          set +e
+          cargo mutants \
+            --jobs 4 \
+            --timeout 180 \
+            --build-timeout 600 \
+            --output mutants-out/lean-oracle \
+            --file crates/supabase-client-storage/src/path.rs \
+            --file crates/supabase-client-functions/src/stream.rs \
+            --file crates/supabase-client-auth/src/jwt.rs \
+            --file crates/supabase-client-core/src/trace.rs \
+            --file crates/supabase-client-ssr/src/chunking.rs \
+            --file crates/supabase-client-codegen/src/ident.rs \
+            -- --workspace --all-features lean_oracle
+          rc=$?
+          set -e
+          echo "cargo-mutants (lean-oracle) exited with status $rc"
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ] && [ "$rc" -ne 3 ]; then
+            exit "$rc"
+          fi
+          out_dir="mutants-out/lean-oracle/mutants.out"
+          caught=$(wc -l < "$out_dir/caught.txt" 2>/dev/null || echo 0)
+          missed=$(wc -l < "$out_dir/missed.txt" 2>/dev/null || echo 0)
+          timeout=$(wc -l < "$out_dir/timeout.txt" 2>/dev/null || echo 0)
+          unviable=$(wc -l < "$out_dir/unviable.txt" 2>/dev/null || echo 0)
+          {
+            echo "### cargo-mutants (lean-oracle efficacy)"
+            echo "- Caught: $caught | Missed: $missed | Timeout: $timeout | Unviable: $unviable"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: mutants-lean-oracle
+          path: mutants-out/lean-oracle/mutants.out
           if-no-files-found: error
