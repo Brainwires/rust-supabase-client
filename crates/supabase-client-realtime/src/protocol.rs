@@ -318,7 +318,7 @@ pub(crate) fn encode_text(msg: &PhoenixMessage) -> String {
 }
 
 /// Decode a text frame: the JSON array `[join_ref, ref, topic, event,
-/// payload]`. A ref that is not a string reads as `None`.
+/// payload]`. Each ref must be a JSON string or `null`.
 pub(crate) fn decode_text(text: &str) -> Result<PhoenixMessage, String> {
     let value: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let Value::Array(items) = value else {
@@ -331,13 +331,14 @@ pub(crate) fn decode_text(text: &str) -> Result<PhoenixMessage, String> {
         Value::String(text) => Ok(text),
         _ => Err(format!("expected a string for {field}")),
     };
-    let reference = |value: Value| match value {
-        Value::String(text) => Some(text),
-        _ => None,
+    let reference = |value: Value, field: &str| match value {
+        Value::Null => Ok(None),
+        Value::String(text) => Ok(Some(text)),
+        _ => Err(format!("expected a string or null for {field}")),
     };
     Ok(PhoenixMessage {
-        join_ref: reference(join_ref),
-        msg_ref: reference(msg_ref),
+        join_ref: reference(join_ref, "join_ref")?,
+        msg_ref: reference(msg_ref, "ref")?,
         topic: string(topic, "topic")?,
         event: string(event, "event")?,
         payload,
@@ -553,6 +554,14 @@ pub(crate) mod tests {
     fn rejects_a_topic_or_an_event_that_is_not_a_string() {
         assert!(decode_text(r#"[null,null,1,"broadcast",{}]"#).is_err());
         assert!(decode_text(r#"[null,null,"realtime:room",2,{}]"#).is_err());
+    }
+
+    #[test]
+    fn rejects_a_ref_that_is_not_a_string_or_null() {
+        assert!(decode_text(r#"[7,null,"realtime:room","broadcast",{}]"#).is_err());
+        assert!(decode_text(r#"[null,7,"realtime:room","broadcast",{}]"#).is_err());
+        assert!(decode_text(r#"[true,null,"realtime:room","broadcast",{}]"#).is_err());
+        assert!(decode_text(r#"[null,{},"realtime:room","broadcast",{}]"#).is_err());
     }
 
     #[test]

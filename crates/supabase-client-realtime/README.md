@@ -23,7 +23,7 @@ Realtime WebSocket client for supabase-client.
 - **`rustls`** (default) — TLS for `wss://` via rustls (`aws-lc-rs`, OS trust store).
 - **`native-tls`** — TLS via OpenSSL / SChannel / Secure Transport.
 - Disabling both TLS features allows plain `ws://` / `http://` only (`wss://` fails).
-- **API key in WebSocket URL:** per the Supabase Realtime protocol, the project `api_key` is sent in the WebSocket query string (`?apikey=...&vsn=1.0.0`), which may appear in proxy/server access logs and browser DevTools. Never use a `service_role` / `sb_secret_` key in browser/WASM clients.
+- **API key in WebSocket URL:** per the Supabase Realtime protocol, the project `api_key` is sent in the WebSocket query string (`?apikey=...&vsn=2.0.0`), which may appear in proxy/server access logs and browser DevTools. Never use a `service_role` / `sb_secret_` key in browser/WASM clients.
 
 ## Usage
 
