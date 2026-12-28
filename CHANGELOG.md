@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-28
+
 ### Changed
 
 - **Realtime (`#24`, `#42`, contributed by `@scadra`):** the client speaks Realtime protocol `2.0.0` (`vsn=2.0.0`), as supabase-js and supabase-swift do. Frames are Phoenix V2 JSON arrays (`[join_ref, ref, topic, event, payload]`), and the binary user broadcast frame the server uses for broadcasts sent from the database (`realtime.send`) or the single-message HTTP endpoint is decoded (including frame `meta` validation) and its JSON payload reaches `on_broadcast` callbacks like any other broadcast. A user broadcast with a binary payload is dropped with a warning, as the callbacks take JSON. Persisting a broadcast over WebSocket is still refused locally; use `http_send_with_options`.
