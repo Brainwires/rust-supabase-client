@@ -790,4 +790,51 @@ mod integration_0_4_1 {
         sender.remove_all_channels().await.unwrap();
         sender.disconnect().await.unwrap();
     }
+
+    /// A broadcast sent from the database with `realtime.send` reaches a
+    /// subscription: protocol 2.0.0 delivers it as a binary user broadcast
+    /// frame, with its metadata.
+    #[tokio::test]
+    async fn database_broadcast_received_as_a_binary_frame() {
+        if !should_run() {
+            return;
+        }
+        let topic = unique_topic("db-send");
+
+        let client = RealtimeClient::new(get_url(), get_key()).unwrap();
+        client.connect().await.unwrap();
+        let (msg_tx, mut msg_rx) = mpsc::channel(10);
+        let _ch = client
+            .channel(&topic)
+            .on_broadcast("chat", move |payload| {
+                let _ = msg_tx.try_send(payload);
+            })
+            .subscribe(|_, _| {})
+            .await
+            .unwrap();
+
+        let db_url = "postgres://postgres:postgres@127.0.0.1:64322/postgres";
+        let pool = sqlx::PgPool::connect(db_url).await.unwrap();
+        // The database broadcast listener can take a few seconds to start on
+        // a fresh stack: resend until one arrives.
+        let mut received = None;
+        for _ in 0..15 {
+            sqlx::query("SELECT realtime.send($1, 'chat', $2, false)")
+                .bind(json!({"msg": "from the database"}))
+                .bind(&topic)
+                .execute(&pool)
+                .await
+                .unwrap();
+            if let Ok(payload) = tokio::time::timeout(Duration::from_secs(2), msg_rx.recv()).await {
+                received = payload;
+                break;
+            }
+        }
+        pool.close().await;
+        let received = received.expect("no database broadcast received");
+        assert_eq!(received["msg"], "from the database");
+
+        client.remove_all_channels().await.unwrap();
+        client.disconnect().await.unwrap();
+    }
 }

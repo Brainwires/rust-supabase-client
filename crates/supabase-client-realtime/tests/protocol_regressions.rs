@@ -49,8 +49,30 @@ fn status_list(statuses: &Statuses) -> Vec<SubscriptionStatus> {
     statuses.lock().unwrap().iter().map(|(s, _)| *s).collect()
 }
 
+/// A frame as the server writes it: the protocol 2.0.0 array of the
+/// `{join_ref, ref, topic, event, payload}` object a test builds.
+fn to_wire(v: &Value) -> String {
+    json!([
+        v["join_ref"],
+        v["ref"],
+        v["topic"],
+        v["event"],
+        v["payload"]
+    ])
+    .to_string()
+}
+
+/// A frame the client wrote (a protocol 2.0.0 array), read back as the
+/// `{join_ref, ref, topic, event, payload}` object the tests check.
+fn from_wire(text: &str) -> Value {
+    let items: Vec<Value> = serde_json::from_str(text).expect("a JSON array frame");
+    let [join_ref, msg_ref, topic, event, payload]: [Value; 5] =
+        items.try_into().expect("a frame of 5 elements");
+    json!({"join_ref": join_ref, "ref": msg_ref, "topic": topic, "event": event, "payload": payload})
+}
+
 async fn send_json(ws: &mut Ws, v: Value) {
-    ws.send(Message::Text(v.to_string().into())).await.unwrap();
+    ws.send(Message::Text(to_wire(&v).into())).await.unwrap();
 }
 
 /// Read frames for `dur`; answer heartbeats when `ack_heartbeats` is set.
@@ -60,7 +82,7 @@ async fn drain(ws: &mut Ws, dur: Duration, ack_heartbeats: bool) -> (Vec<Value>,
     let (mut msgs, mut hb) = (vec![], 0);
     while let Ok(Some(Ok(m))) = tokio::time::timeout_at(end.into(), ws.next()).await {
         if let Message::Text(t) = m {
-            let v: Value = serde_json::from_str(&t).unwrap();
+            let v = from_wire(&t);
             if v["event"] == "heartbeat" {
                 hb += 1;
                 if ack_heartbeats {
@@ -87,7 +109,7 @@ async fn next_frame(ws: &mut Ws, what: &str) -> Value {
             .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
         match frame {
             Some(Ok(Message::Text(t))) => {
-                let v: Value = serde_json::from_str(&t).unwrap();
+                let v = from_wire(&t);
                 if v["event"] == "heartbeat" {
                     reply(ws, &v, json!({})).await;
                 }
@@ -145,7 +167,7 @@ async fn reply(ws: &mut Ws, req: &Value, response: Value) {
         "join_ref": req["join_ref"],
         "payload": {"status": "ok", "response": response},
     });
-    ws.send(Message::Text(r.to_string().into())).await.unwrap();
+    ws.send(Message::Text(to_wire(&r).into())).await.unwrap();
 }
 
 async fn setup(heartbeat: Duration) -> (TcpListener, RealtimeClient) {
@@ -366,7 +388,7 @@ async fn postgres_changes_routing_survives_rejoin() {
             }
         }
     });
-    ws2.send(Message::Text(change.to_string().into()))
+    ws2.send(Message::Text(to_wire(&change).into()))
         .await
         .unwrap();
     // Every binding of one event is dispatched in the same pass, so once b
@@ -456,9 +478,7 @@ async fn channel_lifecycle_and_double_connect() {
         "join_ref": join["join_ref"],
         "payload": {"status": "error", "response": {"reason": "unauthorized"}},
     });
-    ws1.send(Message::Text(err.to_string().into()))
-        .await
-        .unwrap();
+    ws1.send(Message::Text(to_wire(&err).into())).await.unwrap();
     assert!(sub.await.unwrap().is_err());
     assert!(client.channels().is_empty(), "failed join left the channel");
 
@@ -1609,7 +1629,7 @@ async fn drain_until_closed(ws: &mut Ws) -> Vec<Value> {
     let deadline = Instant::now() + WAIT;
     loop {
         match tokio::time::timeout_at(deadline.into(), ws.next()).await {
-            Ok(Some(Ok(Message::Text(t)))) => frames.push(serde_json::from_str(&t).unwrap()),
+            Ok(Some(Ok(Message::Text(t)))) => frames.push(from_wire(&t)),
             Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => return frames,
             Ok(Some(Ok(_))) => {}
             Err(_) => panic!("connection not closed"),

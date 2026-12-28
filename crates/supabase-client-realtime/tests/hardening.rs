@@ -76,8 +76,30 @@ async fn accept_recording(l: &TcpListener) -> (Ws, Handshake) {
     (ws, h)
 }
 
+/// A frame as the server writes it: the protocol 2.0.0 array of the
+/// `{join_ref, ref, topic, event, payload}` object a test builds.
+fn to_wire(v: &Value) -> String {
+    json!([
+        v["join_ref"],
+        v["ref"],
+        v["topic"],
+        v["event"],
+        v["payload"]
+    ])
+    .to_string()
+}
+
+/// A frame the client wrote (a protocol 2.0.0 array), read back as the
+/// `{join_ref, ref, topic, event, payload}` object the tests check.
+fn from_wire(text: &str) -> Value {
+    let items: Vec<Value> = serde_json::from_str(text).expect("a JSON array frame");
+    let [join_ref, msg_ref, topic, event, payload]: [Value; 5] =
+        items.try_into().expect("a frame of 5 elements");
+    json!({"join_ref": join_ref, "ref": msg_ref, "topic": topic, "event": event, "payload": payload})
+}
+
 async fn send_json(ws: &mut Ws, v: Value) {
-    ws.send(Message::Text(v.to_string().into())).await.unwrap();
+    ws.send(Message::Text(to_wire(&v).into())).await.unwrap();
 }
 
 async fn send_raw(ws: &mut Ws, text: &str) {
@@ -96,7 +118,7 @@ async fn next_frame(ws: &mut Ws, what: &str) -> Value {
             .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
         match frame {
             Some(Ok(Message::Text(t))) => {
-                let v: Value = serde_json::from_str(&t).unwrap();
+                let v = from_wire(&t);
                 if v["event"] == "heartbeat" {
                     reply(ws, &v, json!({})).await;
                 }
@@ -135,7 +157,7 @@ async fn frames_within(ws: &mut Ws, dur: Duration) -> Vec<Value> {
     let mut out = vec![];
     while let Ok(Some(Ok(m))) = tokio::time::timeout_at(end.into(), ws.next()).await {
         if let Message::Text(t) = m {
-            let v: Value = serde_json::from_str(&t).unwrap();
+            let v = from_wire(&t);
             if v["event"] == "heartbeat" {
                 reply(ws, &v, json!({})).await;
             } else {
@@ -1121,6 +1143,45 @@ async fn incoming_broadcast_matching() {
     client.disconnect().await.unwrap();
 }
 
+/// A user broadcast frame as the server writes it (protocol 2.0.0, kind 4)
+/// with a JSON payload.
+fn user_broadcast_frame(topic: &str, event: &str, meta: &str, payload: Value) -> Vec<u8> {
+    let mut frame = vec![4, topic.len() as u8, event.len() as u8, meta.len() as u8, 1];
+    frame.extend(topic.as_bytes());
+    frame.extend(event.as_bytes());
+    frame.extend(meta.as_bytes());
+    frame.extend(payload.to_string().as_bytes());
+    frame
+}
+
+/// A binary user broadcast, as the server sends a database or HTTP
+/// broadcast, reaches the broadcast callbacks; one with a binary payload is
+/// dropped and the connection stays up.
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_user_broadcast_reaches_the_broadcast_callback() {
+    let (l, client) = setup().await;
+    let mut ws = connect(&client, &l).await;
+    let (got, cb) = value_recorder();
+    let (builder, sync) = with_sync(client.channel("room").on_broadcast("chat", cb));
+    let _ = subscribe_ok(&mut ws, builder, json!({})).await;
+    let t = "realtime:room";
+
+    let frame = user_broadcast_frame(t, "chat", r#"{"id":"7"}"#, json!({"x": 1}));
+    ws.send(Message::Binary(frame.into())).await.unwrap();
+    let mut binary_payload = user_broadcast_frame(t, "chat", "", json!({}));
+    binary_payload[4] = 0;
+    ws.send(Message::Binary(binary_payload.into()))
+        .await
+        .unwrap();
+    let frame = user_broadcast_frame(t, "chat", "", json!({"x": 2}));
+    ws.send(Message::Binary(frame.into())).await.unwrap();
+    server_sync(&mut ws, t, &sync).await;
+
+    assert_eq!(snap(&got), vec![json!({"x": 1}), json!({"x": 2})]);
+    assert!(client.is_connected());
+    client.disconnect().await.unwrap();
+}
+
 /// A broadcast on an `Errored` channel (still connected) goes over HTTP.
 #[tokio::test(flavor = "multi_thread")]
 async fn broadcast_on_errored_channel_uses_http() {
@@ -1983,13 +2044,14 @@ async fn heartbeat_ack_with_wrong_ref_triggers_reconnect() {
     let wrong = tokio::spawn(async move {
         while let Some(Ok(m)) = ws1.next().await {
             if let Message::Text(t) = m {
-                let v: Value = serde_json::from_str(&t).unwrap();
+                let v = from_wire(&t);
                 if v["event"] == "heartbeat" {
                     let _ = ws1
                         .send(Message::Text(
-                            json!({"event": "phx_reply", "topic": "phoenix", "ref": "bogus",
-                                   "join_ref": null, "payload": {"status": "ok", "response": {}}})
-                            .to_string()
+                            to_wire(
+                                &json!({"event": "phx_reply", "topic": "phoenix", "ref": "bogus",
+                                   "join_ref": null, "payload": {"status": "ok", "response": {}}}),
+                            )
                             .into(),
                         ))
                         .await;
@@ -2113,6 +2175,12 @@ async fn malformed_frames_do_not_kill_the_reader() {
         "{\"event\":\"broadcast\",\"topic\":\"realtime:room\",\"ref\":null}",
         "{\"event\":1,\"topic\":\"realtime:room\",\"payload\":{},\"ref\":null}",
         "{\"event\":\"broadcast\",\"topic\":\"realtime:room\",\"payload\":{},\"ref\":7}",
+        // Protocol 2.0.0 arrays of the wrong shape.
+        "[]",
+        "[null,null,\"realtime:room\",\"broadcast\"]",
+        "[null,null,\"realtime:room\",\"broadcast\",{},{}]",
+        "[null,null,1,\"broadcast\",{}]",
+        "[null,null,\"realtime:room\",2,{}]",
     ] {
         send_raw(&mut ws, raw).await;
     }
@@ -2267,7 +2335,7 @@ async fn panicking_callbacks_of_every_kind_are_contained() {
 
 // ── Connection setup ─────────────────────────────────────────────────────────
 
-/// The handshake goes to `{path}/realtime/v1/websocket?apikey=..&vsn=1.0.0`
+/// The handshake goes to `{path}/realtime/v1/websocket?apikey=..&vsn=2.0.0`
 /// (a path prefix in the base URL is kept) with the configured headers.
 #[tokio::test(flavor = "multi_thread")]
 async fn handshake_url_and_custom_headers() {
@@ -2281,7 +2349,7 @@ async fn handshake_url_and_custom_headers() {
     r.unwrap();
     assert_eq!(
         hs.uri,
-        "/project-x/realtime/v1/websocket?apikey=anon+key&vsn=1.0.0"
+        "/project-x/realtime/v1/websocket?apikey=anon+key&vsn=2.0.0"
     );
     assert_eq!(
         hs.headers.get("x-client-info").map(String::as_str),

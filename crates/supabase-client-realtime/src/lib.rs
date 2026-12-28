@@ -1,6 +1,7 @@
 //! Supabase Realtime WebSocket client.
 //!
-//! This crate implements the Phoenix Channels v1.0.0 protocol to provide
+//! This crate implements the Realtime protocol 2.0.0 (Phoenix Channels V2
+//! with Realtime's binary broadcast frames) to provide
 //! real-time subscriptions for Postgres changes, broadcast messages, and
 //! presence tracking.
 //!

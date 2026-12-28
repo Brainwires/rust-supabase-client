@@ -7,7 +7,8 @@ use serde_json::Value;
 
 // ── Phoenix Protocol ──────────────────────────────────────────────────────────
 
-/// A Phoenix Channels protocol message (v1.0.0).
+/// A Phoenix Channels protocol message. On the wire (protocol 2.0.0) it is
+/// the JSON array `[join_ref, ref, topic, event, payload]`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PhoenixMessage {
     /// Event name (e.g. `phx_join`, `phx_reply`, `broadcast`, `heartbeat`).

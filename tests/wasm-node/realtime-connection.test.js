@@ -53,7 +53,7 @@ describe('Realtime client against a Phoenix server', () => {
 
     assert.equal(realtime.isConnected(), true);
     assert.equal(conn.query.apikey, TEST_KEY);
-    assert.equal(conn.query.vsn, '1.0.0');
+    assert.equal(conn.query.vsn, '2.0.0');
     assert.equal(conn.closed, false);
     assert.equal(mock.connections.length, 1);
   });

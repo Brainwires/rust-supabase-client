@@ -710,7 +710,7 @@ pub(crate) fn build_ws_url(base_url: &str, api_key: &str) -> Result<String, Real
     parsed
         .query_pairs_mut()
         .append_pair("apikey", api_key)
-        .append_pair("vsn", "1.0.0");
+        .append_pair("vsn", "2.0.0");
 
     Ok(parsed.to_string())
 }
@@ -799,7 +799,7 @@ mod tests {
         let url = build_ws_url("http://localhost:54321", "test-key").unwrap();
         assert_eq!(
             url,
-            "ws://localhost:54321/realtime/v1/websocket?apikey=test-key&vsn=1.0.0"
+            "ws://localhost:54321/realtime/v1/websocket?apikey=test-key&vsn=2.0.0"
         );
     }
 
@@ -808,7 +808,7 @@ mod tests {
         let url = build_ws_url("https://example.supabase.co", "anon-key").unwrap();
         assert_eq!(
             url,
-            "wss://example.supabase.co/realtime/v1/websocket?apikey=anon-key&vsn=1.0.0"
+            "wss://example.supabase.co/realtime/v1/websocket?apikey=anon-key&vsn=2.0.0"
         );
     }
 

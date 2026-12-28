@@ -7,7 +7,7 @@ Realtime WebSocket client for supabase-client.
 ## Key Features
 
 - **`SupabaseClientRealtimeExt`** extension trait — adds `.realtime()` to `SupabaseClient`
-- **`RealtimeClient`** — Phoenix Channels v1.0.0 protocol over WebSocket
+- **`RealtimeClient`** — Realtime protocol 2.0.0 over WebSocket
 - **Postgres Changes**: listen for INSERT, UPDATE, DELETE events with table/column filters
 - **Broadcast**: send/receive ephemeral messages between clients (`"*"` wildcard bindings, optional server acknowledgement, HTTP fallback while the channel is not joined)
 - **Presence**: track and sync online user state with join/leave callbacks
@@ -23,7 +23,7 @@ Realtime WebSocket client for supabase-client.
 - **`rustls`** (default) — TLS for `wss://` via rustls (`aws-lc-rs`, OS trust store).
 - **`native-tls`** — TLS via OpenSSL / SChannel / Secure Transport.
 - Disabling both TLS features allows plain `ws://` / `http://` only (`wss://` fails).
-- **API key in WebSocket URL:** per the Supabase Realtime protocol, the project `api_key` is sent in the WebSocket query string (`?apikey=...&vsn=1.0.0`), which may appear in proxy/server access logs and browser DevTools. Never use a `service_role` / `sb_secret_` key in browser/WASM clients.
+- **API key in WebSocket URL:** per the Supabase Realtime protocol, the project `api_key` is sent in the WebSocket query string (`?apikey=...&vsn=2.0.0`), which may appear in proxy/server access logs and browser DevTools. Never use a `service_role` / `sb_secret_` key in browser/WASM clients.
 
 ## Usage
 

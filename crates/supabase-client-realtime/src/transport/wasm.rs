@@ -79,6 +79,7 @@ struct WsClosures {
 /// Platform-neutral WebSocket message type.
 pub(crate) enum WsMessage {
     Text(String),
+    Binary(Vec<u8>),
     Close,
 }
 
@@ -110,8 +111,12 @@ pub(crate) async fn connect_ws(
     // onmessage callback
     let tx_msg = tx.clone();
     let on_message = Closure::<dyn FnMut(_)>::new(move |event: web_sys::MessageEvent| {
-        if let Ok(text) = event.data().dyn_into::<js_sys::JsString>() {
-            let _ = tx_msg.send(Ok(WsMessage::Text(String::from(text))));
+        let data = event.data();
+        if let Some(text) = data.as_string() {
+            let _ = tx_msg.send(Ok(WsMessage::Text(text)));
+        } else if let Ok(buffer) = data.dyn_into::<js_sys::ArrayBuffer>() {
+            let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+            let _ = tx_msg.send(Ok(WsMessage::Binary(bytes)));
         }
     });
     ws.set_onmessage(Some(on_message.as_ref().unchecked_ref()));

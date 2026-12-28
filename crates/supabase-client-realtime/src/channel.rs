@@ -439,9 +439,10 @@ impl RealtimeChannel {
     /// Per the Supabase Realtime broadcast persistence specification:
     /// - `persist` on a public channel fails locally with
     ///   [`RealtimeError::InvalidConfig`] without sending any frame.
-    /// - `persist` over WebSocket protocol `v1.0.0` (which cannot carry frame
-    ///   metadata) fails locally with [`RealtimeError::InvalidConfig`] without
-    ///   sending any frame or falling back to the batch HTTP endpoint. Use
+    /// - `persist` over WebSocket fails locally with
+    ///   [`RealtimeError::InvalidConfig`] without sending any frame or falling
+    ///   back to the batch HTTP endpoint: it needs the binary broadcast push
+    ///   frame of protocol `2.0.0`, which this crate does not send yet. Use
     ///   [`http_send_with_options`](Self::http_send_with_options) to persist
     ///   broadcasts over HTTP.
     pub async fn send_broadcast_with_options(
@@ -460,7 +461,7 @@ impl RealtimeChannel {
             ));
         }
         Err(RealtimeError::InvalidConfig(
-            "persisted broadcast over WebSocket requires Realtime protocol v2.0.0; use http_send_with_options() to persist broadcasts over HTTP".to_string(),
+            "persisted broadcast over WebSocket is not supported yet; use http_send_with_options() to persist broadcasts over HTTP".to_string(),
         ))
     }
 

@@ -160,17 +160,15 @@ pub(crate) async fn send_close(sink: &mut WsSink) -> Result<(), RealtimeError> {
 /// Receive the next message from the WebSocket stream.
 ///
 /// Returns `None` when the stream ends.
-/// Ping, pong, binary and raw frames are skipped: they are not end of
-/// stream, and tungstenite answers pings itself while the stream is read.
+/// Ping, pong and raw frames are skipped: they are not end of stream, and
+/// tungstenite answers pings itself while the stream is read.
 pub(crate) async fn recv_message(read: &mut WsRead) -> Option<Result<WsMessage, RealtimeError>> {
     loop {
         return match read.next().await? {
             Ok(Message::Text(text)) => Some(Ok(WsMessage::Text(text.to_string()))),
+            Ok(Message::Binary(data)) => Some(Ok(WsMessage::Binary(data.to_vec()))),
             Ok(Message::Close(_)) => Some(Ok(WsMessage::Close)),
-            Ok(Message::Ping(_))
-            | Ok(Message::Pong(_))
-            | Ok(Message::Binary(_))
-            | Ok(Message::Frame(_)) => continue,
+            Ok(Message::Ping(_)) | Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => continue,
             Err(e) => Some(Err(RealtimeError::WebSocket(e))),
         };
     }
@@ -179,6 +177,7 @@ pub(crate) async fn recv_message(read: &mut WsRead) -> Option<Result<WsMessage, 
 /// Platform-neutral WebSocket message type.
 pub(crate) enum WsMessage {
     Text(String),
+    Binary(Vec<u8>),
     Close,
 }
 
@@ -196,7 +195,7 @@ mod connect_tests {
     async fn black_hole() -> (TcpListener, String) {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
-        let url = format!("ws://127.0.0.1:{port}/realtime/v1/websocket?apikey=k&vsn=1.0.0");
+        let url = format!("ws://127.0.0.1:{port}/realtime/v1/websocket?apikey=k&vsn=2.0.0");
         (l, url)
     }
 

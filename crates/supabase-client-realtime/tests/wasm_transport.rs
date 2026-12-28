@@ -7,7 +7,8 @@
 //!
 //! The test cannot call the server, so server pushes are triggered with the
 //! mock's magic broadcast events: `mock:echo` (push the payload back as
-//! `mock:echoed`), `mock:frames` (push back what this connection received),
+//! `mock:echoed`), `mock:binary` (the same, as a binary user broadcast),
+//! `mock:frames` (push back what this connection received),
 //! `mock:heartbeats` (the same, once n heartbeats arrived) and `mock:close`
 //! (close the socket). Every wait is on an event, bounded
 //! by `WAIT`.
@@ -147,6 +148,14 @@ async fn subscribe_broadcast_ack_and_server_push() {
         .await
         .expect("acked echo request");
     assert_eq!(recv(&mut echo_rx, "mock:echoed").await, json!({ "n": 42 }));
+
+    // A binary user broadcast (protocol 2.0.0, as the server sends a
+    // database or HTTP broadcast) reaches the same binding.
+    channel
+        .send_broadcast("mock:binary", json!({ "n": 43 }))
+        .await
+        .expect("acked binary request");
+    assert_eq!(recv(&mut echo_rx, "mock:echoed").await, json!({ "n": 43 }));
 
     // The server saw the join and both broadcasts on this topic.
     let frames = mock_frames(&channel, &mut frames_rx).await;
